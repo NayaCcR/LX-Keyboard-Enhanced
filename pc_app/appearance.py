@@ -142,7 +142,7 @@ def build(app):
     label(config_heading,'键盘需切至 USB 模式并接线',size=10,muted=True).pack(anchor='w',pady=(px(2),0))
     tabs=frame(app.config_navigation);tabs.pack(side='right')
     app.nav_buttons={}
-    for name,title,glyph in [('network','配网','wifi'),('voice','小智','mic'),('keys','按键','keyboard'),('lighting','灯光','sun')]:
+    for name,title,glyph in [('network','配网','wifi'),('voice','小智','mic'),('keys','按键','keyboard'),('lighting','灯光','sun'),('power','电源','battery')]:
         button=Button(tabs,text=title,icon=glyph,kind='nav',height=38,width=104,command=lambda p=name:app.navigate(p))
         button.pack(side='left',padx=(px(6),0));app.nav_buttons[name]=button
     viewport=frame(root);viewport.pack(fill='both',expand=True)
@@ -194,4 +194,6 @@ def build(app):
     app.custom_keys_page=CustomKeysPage(app,app.pages['keys'])
     from lighting import LightingPage
     app.lighting_page=LightingPage(app,app.pages['lighting'])
+    from power import PowerPage
+    app.power_page=PowerPage(app,app.pages['power'])
     app.navigate('network')

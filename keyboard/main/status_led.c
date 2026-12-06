@@ -1,5 +1,7 @@
 #include "status_led.h"
 #include "usb_keys.h"
+#include "voice_capture.h"
+#include "esp_timer.h"
 
 /* 状态灯颜色（沿用旧版 app_led.c）。 */
 #define CAPS_LED_INDEX   80
@@ -14,6 +16,7 @@
 #define COMM_LED_WIFI    0x434D00   /* WiFi 黄（沿用旧版 UDP 颜色） */
 #define COMM_LED_ESPNOW  0x004D00   /* ESP-NOW 绿 */
 #define COMM_LED_SLE     0x2D4D4D   /* SLE 青 */
+#define COMM_LED_VOICE   0x4D4D4D   /* 白（语音活动闪烁提示） */
 
 static uint8_t s_mode;
 
@@ -42,6 +45,10 @@ void status_led_overlay(uint8_t pixels[BOARD_LED_COUNT][3])
         case 3: comm = COMM_LED_ESPNOW; break;
         case 4: comm = COMM_LED_SLE;    break;
         default: comm = 0x000000;        break;
+    }
+    /* 语音录音/识别/对话时，模式灯以约 4 Hz 白闪，用户无需看串口即可感知状态。 */
+    if (voice_capture_active() && ((esp_timer_get_time() / 250000) & 1)) {
+        comm = COMM_LED_VOICE;
     }
     set_pixel(pixels, COMM_LED_INDEX, comm);
 }

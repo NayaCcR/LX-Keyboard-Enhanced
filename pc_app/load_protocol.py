@@ -11,9 +11,11 @@ def identity(payload):
     return {'mode':payload[2],'mac':payload[4:],'serial':'LXKBDEV'+payload[4:].hex().upper()}
 
 def stats_payload(values,peer):
-    if any(type(values.get(k)) is not int or not 0<=values[k]<=100 for k in ('cpu','gpu','ram')):
+    cpu,gpu,ram=values['cpu'],values['gpu'],values['ram']
+    if any(type(v) is not int for v in (cpu,gpu,ram)):raise ValueError('Invalid load sample')
+    if not (0<=cpu<=100 and 0<=ram<=100 and (0<=gpu<=100 or gpu==0xFF)):
         raise ValueError('Invalid load sample')
-    return bytes([33,values['cpu'],values['gpu'],values['ram']])+peer['mac']
+    return bytes([33,cpu,gpu,ram])+peer['mac']
 
 def confirm(payload,peer):
     reply=identity(payload)

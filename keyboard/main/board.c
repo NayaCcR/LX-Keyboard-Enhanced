@@ -20,6 +20,9 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 
+/* 临时标定：1 = 每 8 颗灯一组依次点亮，用于建立灯珠序号与键位映射。 */
+#define BOARD_LED_CALIBRATION 0
+
 static spi_device_handle_t s_scan;
 static i2c_master_bus_handle_t s_audio_bus, s_power_bus;
 static i2c_master_dev_handle_t s_ina;
@@ -288,7 +291,7 @@ esp_err_t board_knob_power(bool on)
 done:
     xSemaphoreGive(s_knob_lock);return rc;
 }
-static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
+static esp_err_t led_pixels(uint8_t (*pixels)[3],uint8_t battery_v)
 {
     if(power_policy_shutting_down()) {
         gpio_set_level(PIN_RGB_POWER,1);side_led_off();
@@ -296,7 +299,7 @@ static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
         return ESP_OK;
     }
     bool idle=power_policy_dark();
-    if(idle)r=g=b=0;
+    if(idle)memset(pixels,0,BOARD_LED_COUNT*3);
     if (!s_led) {
         led_strip_config_t config={.strip_gpio_num=PIN_RGB_DATA,.max_leds=BOARD_LED_COUNT,
             .led_pixel_format=LED_PIXEL_FORMAT_GRB,.led_model=LED_MODEL_WS2812};
@@ -310,8 +313,6 @@ static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
         printf("LX_LED transport=spi_dma host=3 frame_bytes=%u pixels=%u\n",
                (unsigned)BOARD_LED_COUNT*9,(unsigned)BOARD_LED_COUNT);
     }
-    uint8_t pixels[BOARD_LED_COUNT][3];
-    for(unsigned i=0;i<BOARD_LED_COUNT;i++) { pixels[i][0]=r;pixels[i][1]=g;pixels[i][2]=b; }
     battery_led_frame_t frame;
     if(!idle)activation_ui_overlay(pixels,BOARD_LED_COUNT);
     battery_led_overlay(pixels,battery_v,&frame);
@@ -323,6 +324,21 @@ static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
         vTaskDelay(pdMS_TO_TICKS(2)+1);s_led_powered=true;
     }
     if(frame.blocked || idle)side_led_off();
+#if BOARD_LED_CALIBRATION
+    {
+        int64_t cal_now=esp_timer_get_time();
+        unsigned group=(unsigned)((cal_now/2000000)%(BOARD_LED_COUNT/8));
+        static unsigned cal_last=~0u;
+        if(group!=cal_last) {
+            cal_last=group;
+            printf("LX_CAL group=%u leds=%u-%u\n",group,group*8,group*8+7);
+        }
+        for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
+            uint8_t cal=(i/8==group)?0x20:0;
+            pixels[i][0]=pixels[i][1]=pixels[i][2]=cal;
+        }
+    }
+#endif
     for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
         esp_err_t result=led_strip_set_pixel(s_led,i,pixels[i][0],pixels[i][1],pixels[i][2]);
         if(result!=ESP_OK) { battery_led_result(result,&frame);return result; }
@@ -335,10 +351,21 @@ static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
     battery_led_result(result,&frame);
     return result;
 }
+static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
+{
+    uint8_t pixels[BOARD_LED_COUNT][3];
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++) { pixels[i][0]=r;pixels[i][1]=g;pixels[i][2]=b; }
+    return led_pixels(pixels,battery_v);
+}
 esp_err_t board_led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
 {
     if(xSemaphoreTake(s_led_lock,pdMS_TO_TICKS(200))!=pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t result=led_rgb(r,g,b,battery_v);xSemaphoreGive(s_led_lock);return result;
+}
+esp_err_t board_led_pixels(uint8_t (*pixels)[3],uint8_t battery_v)
+{
+    if(xSemaphoreTake(s_led_lock,pdMS_TO_TICKS(200))!=pdTRUE) return ESP_ERR_TIMEOUT;
+    esp_err_t result=led_pixels(pixels,battery_v);xSemaphoreGive(s_led_lock);return result;
 }
 void board_led_test(void)
 {

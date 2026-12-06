@@ -70,7 +70,7 @@ static bool s_menu_cal_suppress_auto;
 static const uint32_t kBootSplashFadeMs = 500;
 static const uint32_t kBootSplashHoldMs = 2000;
 
-static const char *const kBootSplashWelcome = "Welcome!";
+static const char *const kBootSplashWelcome = "欢迎！";
 
 enum {
     CAL_MENU_PHASE_CAPTION = 0,
@@ -93,12 +93,12 @@ static const int kConnImgSrcSize = 128;
 static const uint32_t kConnFocusAnimMs = 200;
 
 static const char *const kMenuCaptions[] = {
-    "Remote Link",
-    "LED Light",
-    "Audio",
-    "Standby",
-    "Dial",
-    "Strain Cal",
+    "连接",
+    "灯光",
+    "音频",
+    "待机",
+    "拨盘",
+    "校准",
 };
 
 static int32_t ui_menu_visual_size_for_distance(uint32_t dist)
@@ -1083,7 +1083,7 @@ void ui_screens_show(ui_screen_t screen)
         ui_screens_hide_surface_dial_locked();
         ui_screens_hide_all();
         lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(s_title, "Remote Link");
+        lv_label_set_text(s_title, "连接");
         lv_obj_clear_flag(s_connection, LV_OBJ_FLAG_HIDDEN);
         ui_screens_bind_connection_items();
         break;

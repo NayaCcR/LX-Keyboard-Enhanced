@@ -10,6 +10,8 @@ void voice_audio_enable(bool enabled);
 bool voice_audio_ready(void);
 bool voice_busy(void);
 bool voice_audio_stopped(void);
+/* True while recording / recognizing / chatting (for LED/user feedback). */
+bool voice_capture_active(void);
 void voice_ptt(bool down);
 void voice_cancel(void);
 void voice_suspend(void);

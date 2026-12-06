@@ -3,6 +3,7 @@
 #include "user_controls.h"
 #include "board.h"
 #include "voice_capture.h"
+#include "link_control.h"
 #include "power_policy.h"
 #include "battery_led.h"
 #include "activation_ui.h"
@@ -51,7 +52,7 @@ esp_err_t user_controls_lighting_get(user_lighting_t *out)
 }
 esp_err_t user_controls_lighting_set(const user_lighting_t *value)
 {
-    if(!value || value->mode>5 || value->speed<1 || value->speed>100)return ESP_ERR_INVALID_ARG;
+    if(!value || value->mode>14 || value->speed<1 || value->speed>100)return ESP_ERR_INVALID_ARG;
     if(power_policy_shutting_down() || !s_lock || xSemaphoreTake(s_lock,pdMS_TO_TICKS(1000))!=pdTRUE)return ESP_ERR_INVALID_STATE;
     preferences_t next=s_p;
     next.mode=value->mode;next.h=value->h;next.s=value->s;next.v=value->v;
@@ -71,6 +72,179 @@ static void rgb(unsigned h,unsigned s,unsigned v,uint8_t out[3])
     const uint8_t colors[6][3]={{v,c,a},{b,v,a},{a,v,c},{a,b,v},{c,a,v},{v,a,b}};
     memcpy(out,colors[sector],3);
 }
+#define FLOW_BAND 16
+static uint8_t s_flow[BOARD_LED_COUNT][3];
+static int64_t s_flow_at;
+#define RIPPLE_MAX 6
+#define RIPPLE_TOP 128          /* 峰值 255/255 */
+#define RIPPLE_LIFE_US 450000LL
+#define RIPPLE_WIDTH 12         /* 光斑半径（颗），二次衰减 */
+typedef struct { unsigned center;int64_t start;unsigned amp; } ripple_t;
+static ripple_t s_ripples[RIPPLE_MAX];
+static unsigned s_ripple_next;
+static unsigned s_ripple_seed=0x1234567u;
+static unsigned s_level_avg;
+static int64_t s_beat_at;
+static void ripple_spawn(unsigned level,unsigned base,int64_t now)
+{
+    s_ripple_seed=s_ripple_seed*1664525u+1013904223u;
+    ripple_t *r=&s_ripples[s_ripple_next];
+    r->center=(s_ripple_seed>>8)%BOARD_LED_COUNT;
+    r->start=now;
+    r->amp=(RIPPLE_TOP-base)*level/255;
+    s_ripple_next=(s_ripple_next+1)%RIPPLE_MAX;
+}
+/* B 方案：鼓点从随机位置向外推开一圈亮环，环外回到 50 的底亮。 */
+static void ripple_pixels(unsigned h,unsigned s,unsigned level,unsigned base,int64_t now,int rainbow,unsigned shift)
+{
+    if(base>RIPPLE_TOP) base=RIPPLE_TOP;
+    s_level_avg=(s_level_avg*7+level)/8;
+    if(level>40 && level*10>s_level_avg*12 && now-s_beat_at>80000) {
+        s_beat_at=now;
+        ripple_spawn(level,base,now);
+    }
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
+        unsigned value=base;
+        for(unsigned k=0;k<RIPPLE_MAX;k++) {
+            ripple_t *r=&s_ripples[k];
+            if(!r->amp) continue;
+            int64_t age=now-r->start;
+            if(age<0 || age>=RIPPLE_LIFE_US) { r->amp=0;continue; }
+            unsigned dist=i>r->center?i-r->center:r->center-i;
+            if(dist>=RIPPLE_WIDTH) continue;
+            unsigned fall=RIPPLE_WIDTH-dist;
+            uint64_t add=(uint64_t)r->amp*fall*fall/(RIPPLE_WIDTH*RIPPLE_WIDTH);
+            add=add*(RIPPLE_LIFE_US-age)/RIPPLE_LIFE_US;
+            value+= (unsigned)add;
+        }
+        if(value>RIPPLE_TOP) value=RIPPLE_TOP;
+        if(rainbow) {
+            /* 色相沿灯带铺满一圈，再按时间整体流动；涟漪只调制亮度。 */
+            unsigned hue=(h*360/256+(unsigned)i*360/BOARD_LED_COUNT+shift)%360;
+            rgb((hue*256/360)&255,255,value,s_flow[i]);
+        } else rgb(h,s,value,s_flow[i]);
+    }
+}
+
+/* 彩虹渐变：色相在 96 颗灯上铺满一整圈（24 段色轮，每段 15°），
+ * 三种过渡共用同一底色，只是逐像素的色相偏移不同。 */
+static void hue_color(unsigned hue,unsigned value,uint8_t out[3])
+{
+    rgb((hue*256/360)&255,255,value,out);
+}
+static unsigned base_hue(const preferences_t *p,unsigned i)
+{
+    return ((unsigned)p->h*360/256+(unsigned)i*360/BOARD_LED_COUNT)%360;
+}
+/* 模式 6/7：整条渐变按 shift 平移，shift 跨 360° 时首尾同色，看不出接缝。 */
+static void rainbow_flow(const preferences_t *p,unsigned value,unsigned shift)
+{
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++)
+        hue_color((base_hue(p,i)+shift)%360,value,s_flow[i]);
+}
+/* 模式 8：每次整体前进 15°，用一个从左向右的过渡带把新旧色刷过去。 */
+static void rainbow_wipe(const preferences_t *p,unsigned value,unsigned long step,unsigned front)
+{
+    unsigned base_add=(unsigned)((step*15)%360);
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
+        unsigned t=front>i?(front-i):0;
+        if(t>FLOW_BAND)t=FLOW_BAND;
+        hue_color((base_hue(p,i)+base_add+t*15/FLOW_BAND)%360,value,s_flow[i]);
+    }
+}
+
+/* 灯珠序号 -> 键位坐标（半键单位）。80-95 为电源显示区，坐标置远不参与灯效。 */
+static const int8_t s_key_xy[BOARD_LED_COUNT][2] = {
+    {0,0}, {4,0}, {6,0}, {8,0}, {10,0}, {13,0}, {15,0}, {17,0},
+    {19,0}, {22,0}, {24,0}, {26,0}, {28,0}, {27,2}, {24,2}, {22,2},
+    {20,2}, {18,2}, {16,2}, {14,2}, {12,2}, {10,2}, {8,2}, {6,2},
+    {4,2}, {2,2}, {0,2}, {0,4}, {3,4}, {5,4}, {7,4}, {9,4},
+    {11,4}, {13,4}, {15,4}, {17,4}, {19,4}, {21,4}, {23,4}, {25,4},
+    {27,4}, {26,6}, {23,6}, {21,6}, {19,6}, {17,6}, {15,6}, {13,6},
+    {11,6}, {9,6}, {7,6}, {5,6}, {3,6}, {0,6}, {0,8}, {3,8},
+    {5,8}, {7,8}, {9,8}, {11,8}, {13,8}, {15,8}, {17,8}, {19,8},
+    {21,8}, {24,8}, {21,10}, {24,10}, {17,10}, {20,10}, {11,10}, {4,10},
+    {2,10}, {0,10}, {27,6}, {29,6}, {27,8}, {25,8}, {27,10}, {29,10},
+    {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40},
+    {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40}, {40,40},
+};
+/* 区域涟漪的色相偏移由上位机下拉框给定，默认 30°，让光斑和底色区分开。 */
+static int8_t s_ripple_xy[RIPPLE_MAX][2];
+
+static void ripple2d_spawn(unsigned level,unsigned base,int64_t now)
+{
+    s_ripple_seed=s_ripple_seed*1664525u+1013904223u;
+    unsigned k=s_ripple_next;
+    unsigned idx=(s_ripple_seed>>8)%80;
+    s_ripples[k].center=idx;
+    s_ripples[k].start=now;
+    s_ripples[k].amp=(RIPPLE_TOP-base)*level/255;
+    s_ripple_xy[k][0]=s_key_xy[idx][0];
+    s_ripple_xy[k][1]=s_key_xy[idx][1];
+    s_ripple_next=(s_ripple_next+1)%RIPPLE_MAX;
+}
+
+/* 区域涟漪：鼓点在随机键位炸开，按物理距离衰减，不沿灯带顺序。 */
+static void ripple2d_pixels(unsigned h,unsigned s,unsigned level,unsigned base,int64_t now)
+{
+    if(base>RIPPLE_TOP) base=RIPPLE_TOP;
+    unsigned radius=link_control_ripple_radius();
+    unsigned r2=radius*radius;
+    unsigned shifted=((h*360/256+link_control_ripple_hue_shift())%360)*256/360;
+    s_level_avg=(s_level_avg*7+level)/8;
+    if(level>40 && level*10>s_level_avg*12 && now-s_beat_at>80000) {
+        s_beat_at=now;
+        ripple2d_spawn(level,base,now);
+    }
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
+        unsigned value=base,added=0;
+        if(i<80) {
+            for(unsigned k=0;k<RIPPLE_MAX;k++) {
+                ripple_t *r=&s_ripples[k];
+                if(!r->amp) continue;
+                int64_t age=now-r->start;
+                if(age<0 || age>=RIPPLE_LIFE_US) { r->amp=0;continue; }
+                long dx=(long)s_key_xy[i][0]-s_ripple_xy[k][0];
+                long dy=(long)s_key_xy[i][1]-s_ripple_xy[k][1];
+                long d2=dx*dx+dy*dy;
+                if(d2>=(long)r2) continue;
+                uint64_t add=(uint64_t)r->amp*(r2-d2)/r2;
+                add=add*(RIPPLE_LIFE_US-age)/RIPPLE_LIFE_US;
+                value+= (unsigned)add;added+= (unsigned)add;
+            }
+            if(value>RIPPLE_TOP) value=RIPPLE_TOP;
+        }
+        rgb(added>16?shifted:h,s,value,s_flow[i]);
+    }
+}
+
+
+/* 8 段频谱：横向分频段（左低右高），纵向以底边为基底向上生长。 */
+static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int flip)
+{
+    unsigned shifted=((h*360/256+180)%360)*256/360;
+    for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
+        unsigned value=base,hue=h;
+        if(i<80) {
+            int x=s_key_xy[i][0],y=s_key_xy[i][1];
+            unsigned band=(unsigned)x*8/30;
+            if(band>7) band=7;
+            unsigned level=link_control_band(band);
+            /* y 从 0（顶排）到 10（底排）；电平越高，亮到的行越高。 */
+            unsigned rows=level*11/255;
+            bool lit=(unsigned)y>=11-rows && rows>0;
+            if(flip) {
+                if(lit && level>64) hue=shifted;
+                value=base+(lit?level*(top-base)/255:0);
+            } else {
+                value=lit?level*top/255:0;
+            }
+            if(value>RIPPLE_TOP) value=RIPPLE_TOP;
+        }
+        rgb(hue,s,value,s_flow[i]);
+    }
+}
+
 static void controls_task(void *arg)
 {
     (void)arg;int64_t dirty=0;uint8_t previous[3]={255,255,255};bool dark=false,off=false;uint32_t activation_rev=0;
@@ -98,6 +272,7 @@ static void controls_task(void *arg)
         if(p.mode==4) { peak[0]=p.v*128/255;peak[1]=peak[0];peak[2]=peak[0]*(255-p.s)/255; }
         uint32_t setting=((uint32_t)p.mode<<24)|((uint32_t)p.h<<16)|((uint32_t)p.s<<8)|p.v;
         battery_led_tick(!next_dark && !power_policy_shutting_down(),setting,(unsigned)peak[0]+peak[1]+peak[2]);
+        battery_led_display_save();
         board_side_led_tick();
         if(power_policy_shutting_down()) {
             if(!off) { if(board_lights_off()==ESP_OK)off=true;else s_errors++; }
@@ -125,10 +300,62 @@ static void controls_task(void *arg)
             hue=(p.h+phase*256/period_ms)%256;
         } else if(p.mode==5) {
             value=0;
+        } else if(p.mode==9) {
+            /* 电脑推送的音乐电平（0..255）。 */
+            value=value*link_control_audio_level()/255;
         }
         uint8_t color[3];rgb(hue,p.s,value,color);
         /* Also restore the selected effect after a temporary LED diagnostic. */
-        if(activation_rev!=next_activation_rev || battery_led_refresh_needed() || memcmp(previous,color,3) || now-s_last_audio>=500000) {
+        bool redraw=activation_rev!=next_activation_rev || battery_led_refresh_needed() || memcmp(previous,color,3) || now-s_last_audio>=500000;
+        if(p.mode>=6 && p.mode<=8) {
+            /* 彩虹渐变逐像素刷新，按 25 fps 重绘，其余模式仍按颜色变化触发。 */
+            if(redraw || now-s_flow_at>=40000) {
+                unsigned long ms=(unsigned long)(now/1000);
+                if(p.mode==6) rainbow_flow(&p,value,(unsigned)(ms%period_ms)*360/period_ms);
+                else if(p.mode==7) rainbow_flow(&p,value,(unsigned)(ms%(period_ms*6))*360/(period_ms*6));
+                else rainbow_wipe(&p,value,ms/period_ms,(unsigned)(ms%period_ms)*BOARD_LED_COUNT/period_ms);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) {
+                    memcpy(previous,color,3);activation_rev=next_activation_rev;s_flow_at=now;
+                } else s_errors++;
+                s_last_audio=now;
+            }
+        } else if(p.mode==10) {
+            /* 音乐涟漪：底亮固定，鼓点随机位置向外扩散。 */
+            if(redraw || now-s_flow_at>=40000) {
+                ripple_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now,0,0);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                else s_errors++;
+            }
+        } else if(p.mode==11) {
+            /* 彩虹涟漪：整条彩虹缓慢流动，鼓点再叠亮度。 */
+            if(redraw || now-s_flow_at>=40000) {
+                unsigned shift=(unsigned)((now/1000)%period_ms)*360/period_ms;
+                ripple_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now,1,shift);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                else s_errors++;
+            }
+        } else if(p.mode==12) {
+            /* 区域涟漪：按物理键位二维扩散。 */
+            if(redraw || now-s_flow_at>=40000) {
+                ripple2d_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                else s_errors++;
+            }
+        } else if(p.mode==13) {
+            /* 频谱·渐进：整条不亮，按段一个个亮起。 */
+            if(redraw || now-s_flow_at>=40000) {
+                spectrum_pixels(p.h,p.s,0,RIPPLE_TOP,0);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                else s_errors++;
+            }
+        } else if(p.mode==14) {
+            /* 频谱·翻转：底亮常驻，激活段颜色翻转。 */
+            if(redraw || now-s_flow_at>=40000) {
+                spectrum_pixels(p.h,p.s,link_control_ripple_base_pct()*RIPPLE_TOP/100,RIPPLE_TOP,1);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                else s_errors++;
+            }
+        } else if(redraw) {
             if(board_led_rgb(color[0],color[1],color[2],p.v*128/255)==ESP_OK) { memcpy(previous,color,3);activation_rev=next_activation_rev; }
             else s_errors++;
             s_last_audio=now;
@@ -141,7 +368,7 @@ esp_err_t user_controls_start(void)
     nvs_handle_t h;
     if(nvs_open("lx_ui",NVS_READONLY,&h)==ESP_OK) {
         preferences_t p;size_t n=sizeof(p);
-        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=5 && p.mute<=1) s_p=p;
+        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=14 && p.mute<=1) s_p=p;
         uint8_t speed=60;
         if(nvs_get_u8(h,"led_speed",&speed)==ESP_OK && speed>=1 && speed<=100)s_speed=speed;
         nvs_close(h);

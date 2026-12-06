@@ -17,8 +17,25 @@ def main():
     parser.add_argument('--load-sync-check',type=Path,help='Three real telemetry samples; no typing or configuration')
     parser.add_argument('--load-channel',choices=('auto','usb','ble','wifi','now'),default='auto',help='Channel for diagnostic load check only')
     parser.add_argument('--startup',action='store_true',help='Launch at Windows user logon')
+    parser.add_argument('--audio-check',type=Path,help='Capture 0.2 s of system audio and write a JSON report')
     args=parser.parse_args()
     logging.getLogger('lx.lifecycle').info('launch startup=%s',args.startup)
+    if args.audio_check:
+        import music
+        report={'devices':music.loopback_devices(),'error':None,'level':None}
+        try:
+            import numpy as np
+            import soundcard as sc
+            mic=sc.get_microphone(id=str(sc.default_speaker().name),include_loopback=True)
+            with mic.recorder(samplerate=music.SAMPLE_RATE,channels=2,blocksize=music.BLOCK) as recorder:
+                data=recorder.record(numframes=music.BLOCK*10)
+            rms=float(np.sqrt(np.mean(np.square(data,dtype=np.float64))))
+            db=20*np.log10(max(rms,1e-6))
+            report['level']=int(max(0.0,min(1.0,(db-music.FLOOR_DB)/-music.FLOOR_DB))*255)
+        except Exception as error:
+            report['error']=repr(error)
+        args.audio_check.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
+        return
     if args.load_sync_check:
         from load_routes import LoadRoutes
         from metrics import Metrics,wire_values
@@ -57,6 +74,7 @@ def main():
 class App:
     def __init__(self,args):
         self.args=args;self.root=tk.Tk()
+        self.root.report_callback_exception=lambda *a: logging.getLogger('lx.lifecycle').exception('tk callback failed')
         self.start_hidden=bool(getattr(args,'startup',False) and not args.ui_smoke_output)
         if self.start_hidden:self.root.withdraw()
         self.scale=self.root.winfo_fpixels('1i')/96
@@ -66,6 +84,9 @@ class App:
         self.tray=None;self.hidden_children=[]
         self.jobs=queue.Queue();self.work_thread=None;self.working=False;self.closing=False
         self.device_lock=threading.Lock();self.load_events=queue.Queue();self.load_thread=None
+        self.load_lock=threading.Lock()  # 负载同步专用，不与配置抢同一把锁
+        from bus import KeyboardBus
+        self.bus=KeyboardBus();self.bus_session=self.bus.session
         self.load_stop=threading.Event();self.load_enabled=threading.Event();self.load_enabled.set()
         from load_monitor import ChannelSelection
         self.load_selection=ChannelSelection()
@@ -162,16 +183,28 @@ class App:
         self.working=True
         for widget in self.action_widgets:widget['state']='disabled'
         def run():
+            log=logging.getLogger('lx.lifecycle')
             try:
-                with self.device_lock:task()
-            finally:self.jobs.put({'done':True})
+                log.info('job wait lock')
+                # 排队等锁：配置操作只与其它配置互斥，不再被负载同步拖住。
+                with self.device_lock:
+                    log.info('job lock acquired; pause bus')
+                    self.bus.pause()  # 配置期间让出共享串口
+                    try:task()
+                    finally:
+                        self.bus.resume()
+                        log.info('job done; bus resumed')
+            except Exception:
+                log.exception('job failed')
+            finally:
+                self.jobs.put({'done':True})
         self.work_thread=threading.Thread(target=run,daemon=True);self.work_thread.start()
 
     def start_monitor(self):
         if self.alive(self.load_thread):return
         from load_monitor import run
         self.load_stop.clear()
-        self.load_thread=threading.Thread(target=run,args=(self.load_stop,self.load_events,self.device_lock,self.load_enabled,self.load_selection),daemon=True)
+        self.load_thread=threading.Thread(target=run,args=(self.load_stop,self.load_events,self.load_lock,self.load_enabled,self.load_selection,self.bus_session),daemon=True)
         self.load_thread.start()
 
     def toggle_load(self):
@@ -252,6 +285,12 @@ class App:
         self.closing=True;self.load_stop.set()
         if self.alive(self.work_thread) or self.alive(self.load_thread):self.root.after(100,self.close)
         else:
+            page=getattr(self,'lighting_page',None)
+            if page is not None and getattr(page,'music_session',None):
+                try:page.stop_music()
+                except Exception:pass
+            try:self.bus.close()
+            except Exception:pass
             if self.tray:self.tray.stop()
             logging.getLogger('lx.lifecycle').info('exit completed')
             self.root.destroy()
@@ -270,9 +309,9 @@ class App:
                 import sys
                 forbidden=[name for name in ('wifi_server','input_win','identity','ble_control','mode_control') if name in sys.modules]
                 ui_output.write_text(json.dumps({'pages':visited,'errors':errors,'forbidden_modules':forbidden,
-                    'scope':'UI only; no device commands or input','passed':not errors and not forbidden and len(visited)==4},ensure_ascii=False,indent=2),encoding='utf8')
+                    'scope':'UI only; no device commands or input','passed':not errors and not forbidden and len(visited)==5},ensure_ascii=False,indent=2),encoding='utf8')
                 self.close()
-            for i,page in enumerate(('network','voice','keys','lighting')):self.root.after(350*(i+1),lambda p=page:visit(p))
+            for i,page in enumerate(('network','voice','keys','lighting','power')):self.root.after(350*(i+1),lambda p=page:visit(p))
             def check_selector():
                 from load_routes import CHANNELS
                 for key,label in CHANNELS.items():

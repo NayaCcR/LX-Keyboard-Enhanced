@@ -79,6 +79,10 @@ class Dropdown(ttk.Combobox):
         popup.configure(bg='white')
         anchor = getattr(self, 'field_surface', self)
         width = anchor.winfo_width()
+        # A narrow field must not clip menu entries: size to the widest label.
+        probe = tkfont.Font(self, font=font(self, 12))
+        widest = max(probe.measure(self.option_label(value)) for value in self.options)
+        width = max(width, widest + round((52 + 24) * self.s))
         height = self.visible*self.row_height + 2*self.pad
         x = anchor.winfo_rootx()
         y = anchor.winfo_rooty()+anchor.winfo_height()+round(4*self.s)

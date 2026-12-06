@@ -212,7 +212,7 @@ static void scan_task(void *arg)
     }
     lx_input_init(&input,true); /* FPC9: six switches at raw bits 82..87. */
     lx_input_set_v1_top_row(&input, board_hw_version()==BOARD_HW_V1_SW6224);
-    bool last_power_preview=false,last_ptt_activity=false;
+    bool last_power_preview=false,last_ptt_activity=false,last_battery_toggle=false;
     lx_key_report_t last={0};
     uint32_t sequence=0;
     lx_unicode_t unicode={0};
@@ -248,8 +248,9 @@ static void scan_task(void *arg)
             if (board_hw_version() == BOARD_HW_V1_SW6224) {
                 board_knob_comm_ctrl((raw[10] & 0x08) ? 1 : 0);
             }
-            if(key_changed || input.report.modifiers || input.report.keys[0] || input.ptt || input.power_preview ||
-               input.ptt!=last_ptt_activity || input.power_preview!=last_power_preview) power_policy_activity();
+            /* 只按变化沿计活动：一直按着的键（含卡键）不应无限刷新空闲计时。 */
+            if(key_changed || input.ptt!=last_ptt_activity || input.power_preview!=last_power_preview)
+                power_policy_activity();
             last_ptt_activity=input.ptt;
         }
         if(result==ESP_OK && !s_switching) {
@@ -257,6 +258,18 @@ static void scan_task(void *arg)
             if(input.power_preview!=last_power_preview) {
                 last_power_preview=input.power_preview;
                 knob_power_preview(input.power_preview);
+            }
+            if(input.mode_request<4 && input.mode_request!=s_mode) {
+                printf("LX_MODE_KEY mode=%u\n",input.mode_request);
+                request_mode(input.mode_request);
+            }
+            if(input.battery_toggle!=last_battery_toggle) {
+                last_battery_toggle=input.battery_toggle;
+                if(input.battery_toggle) {
+                    battery_led_display_toggle();
+                    power_policy_activity();
+                    printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled());
+                }
             }
             lx_key_report_t report=input.report;
 #if ROCKER_ENABLED
@@ -414,6 +427,7 @@ static void host_packet(const lx_packet_t *packet,void *arg)
     (void)arg;
     if(packet->type==LX_MSG_CUSTOM_KEYS) custom_keys_receive(packet);
     else if(packet->type==LX_MSG_LIGHTING) lighting_settings_receive(packet);
+    else if(packet->type==LX_MSG_POWER) power_settings_receive(packet);
     else if(packet->type==LX_MSG_ACTIVATION) activation_ui_receive(packet);
     else if(packet->type==LX_MSG_CONTROL) link_control_receive(LX_CONTROL_USB,packet);
     else if(packet->type==LX_MSG_HOST_STATS && packet->length==3) {
@@ -543,6 +557,7 @@ void app_main(void)
     device_setup_init(false);
     custom_keys_init();
     lighting_settings_init();
+    battery_led_display_init();
     if(s_mode>4) s_mode=0;
     ESP_ERROR_CHECK(link_control_start(false,s_mode));
     /* Wi-Fi -> PC bypasses this generator. Keep the receiver HID route at
@@ -599,7 +614,7 @@ void app_main(void)
         line[strcspn(line,"\r\n")]=0;
         if(!strcmp(line,"scan")) print_scan();
         else if(!strcmp(line,"power")) power_policy_stats();
-        else if(!strcmp(line,"customkeys")) custom_keys_print();
+        else if(!strcmp(line,"customkeys")) { custom_keys_print();printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled()); }
         else if(!strcmp(line,"power test")) printf("LX_POWER_TEST failures=%u hardware_cut=0\n",power_policy_selftest());
         else if(!strcmp(line,"power lights test")) { power_policy_lights_test();puts("LX_POWER_TEST lights_off_lease_ms=10000 hardware_cut=0"); }
         else if(!strcmp(line,"power wake")) { power_policy_activity();puts("LX_POWER_TEST activity=1"); }

@@ -2,7 +2,7 @@
 
 /**
  * @file strain_cal_text.h
- * @brief 应变校准文案单点定义（英文，圆屏 Montserrat）
+ * @brief 应变校准文案单点定义（中文，圆屏中文字库）
  */
 
 extern const char STRAIN_CAL_CAPTION[];

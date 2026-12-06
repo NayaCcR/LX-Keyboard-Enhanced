@@ -40,18 +40,26 @@ class Device:
             if response.payload.decode()!=self.role:raise RuntimeError('Unexpected device identity')
         except Exception:self.close();raise
     def exchange(self,kind,payload,reply_kind,timeout=1.5):
+        import logging,time as _time
+        started=_time.monotonic()
         self.sequence=(self.sequence+1)&0xffffffff
         self.serial.write(encode(Packet(kind,self.sequence,0,payload)))
         until=time.monotonic()+timeout
         while time.monotonic()<until:
             for packet in self.decoder.feed(self.serial.read(256)):
-                if packet.sequence==self.sequence and packet.type==reply_kind:return packet
+                if packet.sequence==self.sequence and packet.type==reply_kind:
+                    elapsed=_time.monotonic()-started
+                    if elapsed>0.5:
+                        logging.getLogger('lx.lifecycle').warning('slow exchange kind=%s %.2fs port=%s',kind,elapsed,self.port)
+                    return packet
         raise TimeoutError(f'{self.port}: no reply')
     def configure(self,field,value=None):
         check_config_reply(self.exchange(CONFIG,config_payload(field,value),ACK))
     def stats(self,values):
-        if any(type(values.get(k)) is not int or not 0<=values[k]<=100 for k in ('cpu','gpu','ram')):
+        cpu,gpu,ram=values['cpu'],values['gpu'],values['ram']
+        if any(type(v) is not int for v in (cpu,gpu,ram)):raise ValueError('Invalid load sample')
+        if not (0<=cpu<=100 and 0<=ram<=100 and (0<=gpu<=100 or gpu==0xFF)):
             raise ValueError('Invalid load sample')
-        reply=self.exchange(HOST_STATS,bytes(values[k] for k in ('cpu','gpu','ram')),ACK)
+        reply=self.exchange(HOST_STATS,bytes((cpu,gpu,ram)),ACK)
         if reply.payload:raise RuntimeError('负载同步响应不匹配')
     def close(self):self.serial.close()

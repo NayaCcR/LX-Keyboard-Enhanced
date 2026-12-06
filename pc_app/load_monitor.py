@@ -36,14 +36,14 @@ def forward(values,lock,routes,channel='auto'):
         return message if channel=='auto' else CHANNELS[channel]+' · '+message
     finally:lock.release()
 
-def run(stop,updates,lock,enabled,selection=None):
+def run(stop,updates,lock,enabled,selection=None,session=None):
     selection=selection or ChannelSelection()
     sampler=None;sender=None;latest=queue.Queue(maxsize=1)
     status_lock=threading.Lock();last_status=['正在确认键盘连接…',time.monotonic(),-1]
     def send_latest():
         routes=None
         try:
-            routes=LoadRoutes()
+            routes=LoadRoutes(session=session)
             while not stop.is_set():
                 try:values=latest.get(timeout=.1)
                 except queue.Empty:continue

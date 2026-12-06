@@ -48,7 +48,8 @@ static bool send_frame(uint8_t type,const uint8_t *payload,size_t n)
 }
 void knob_host_stats(const uint8_t values[3])
 {
-    if(values[0]>100 || values[1]>100 || values[2]>100) return;
+    /* GPU 0xFF means "no sample"; forward it so the knob can show "--". */
+    if(values[0]>100 || values[2]>100 || (values[1]>100 && values[1]!=0xFF)) return;
     if(s_stats_queue) xQueueOverwrite(s_stats_queue,values);
 }
 void knob_power_preview(bool pressed)

@@ -60,9 +60,9 @@ static lv_obj_t *s_standby_caption;
 static uint8_t s_standby_caption_pending_idx;
 
 static const char *const kStandbyCaptions[] = {
-    "Astronaut",
-    "Dashboard",
-    "Power",
+    "宇航员",
+    "仪表",
+    "电量",
 };
 
 static lv_obj_t *s_power;
@@ -206,6 +206,9 @@ static lv_obj_t *ui_sub_instrument_create_stat_row(lv_obj_t *parent, const char 
 
 static int32_t ui_sub_inst_pct_to_arc(uint8_t pct)
 {
+    if (pct > 100) {
+        pct = 0; /* 0xFF sentinel = no sample -> empty ring */
+    }
     return kInstArcMin + ((int32_t)pct * (kInstArcMax - kInstArcMin)) / 100;
 }
 
@@ -292,7 +295,11 @@ static void ui_sub_instrument_apply_label_texts(void)
         lv_label_set_text_fmt(s_instrument_cpu_val_lbl, "%u", (unsigned)s_inst_target_pct[0]);
     }
     if (s_instrument_gpu_val_lbl != NULL) {
-        lv_label_set_text_fmt(s_instrument_gpu_val_lbl, "%u%%", (unsigned)s_inst_target_pct[1]);
+        if (s_inst_target_pct[1] == 0xFF) {
+            lv_label_set_text(s_instrument_gpu_val_lbl, "--");
+        } else {
+            lv_label_set_text_fmt(s_instrument_gpu_val_lbl, "%u%%", (unsigned)s_inst_target_pct[1]);
+        }
     }
     if (s_instrument_ram_val_lbl != NULL) {
         lv_label_set_text_fmt(s_instrument_ram_val_lbl, "%u%%", (unsigned)s_inst_target_pct[2]);
@@ -438,9 +445,9 @@ static uint8_t s_led_focus_idx;
 static uint8_t s_led_caption_pending_idx;
 
 static const char *const kLedCaptions[] = {
-    "Solid On",
-    "Breathing",
-    "Rhythm",
+    "常亮",
+    "呼吸",
+    "律动",
 };
 
 static int32_t ui_sub_hsv_wrap_hue(int32_t pos);
@@ -1563,7 +1570,7 @@ static void ui_screen_sub_build(void)
     lv_obj_center(s_audio_switch);
     lv_obj_clear_flag(s_audio_switch, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *au_hint = lv_label_create(s_audio);
-    lv_label_set_text(au_hint, "Mute / Unmute");
+    lv_label_set_text(au_hint, "静音 / 恢复");
     lv_obj_align(au_hint, LV_ALIGN_BOTTOM_MID, 0, -24);
 
     s_standby = ui_sub_create_panel();

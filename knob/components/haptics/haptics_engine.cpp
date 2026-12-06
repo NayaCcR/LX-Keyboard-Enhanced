@@ -925,6 +925,8 @@ static void haptics_task(void *arg)
                     haptic_pulse(s_config.max_position < 0 ? 8.0f : 5.0f);
                 } else if (s_haptic_pulse == 2) {
                     haptic_pulse(s_config.max_position < 0 ? 3.0f : 1.5f);
+                } else if (s_haptic_pulse == 3) {
+                    haptic_pulse(s_config.max_position < 0 ? 12.0f : 7.0f);
                 }
                 s_last_haptic_exec_ms = now_ms;
                 s_haptic_pulse = 0;
@@ -1176,6 +1178,17 @@ void haptics_on_release_edge(void)
 
     s_haptic_pulse = 2;
 
+}
+
+
+
+void haptics_on_long_press(void)
+
+{
+    if (!s_motor_ready || !s_brake_enabled) {
+        return;
+    }
+    s_haptic_pulse = 3;
 }
 
 

@@ -26,7 +26,8 @@ esp_err_t link_control_apply(const uint8_t *data,size_t length,uint8_t reply[10]
     uint8_t mac[6];esp_read_mac(mac,ESP_MAC_WIFI_STA);
     if(s_receiver) result=ESP_ERR_NOT_SUPPORTED;
     else if(length && data[0]==33) {
-        if(length!=10 || data[1]>100 || data[2]>100 || data[3]>100) result=ESP_ERR_INVALID_ARG;
+        /* GPU may be 0xFF to mean "no sample"; CPU/RAM stay 0..100. */
+        if(length!=10 || data[1]>100 || data[3]>100 || (data[2]>100 && data[2]!=0xFF)) result=ESP_ERR_INVALID_ARG;
         else if(memcmp(data+4,mac,6)) result=ESP_ERR_INVALID_STATE;
         else if(!s_stats_handler) result=ESP_ERR_NOT_SUPPORTED;
         else s_stats_handler(data+1); /* Latest-value queue; never block HID or BLE callbacks. */

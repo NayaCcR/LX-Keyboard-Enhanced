@@ -56,6 +56,7 @@ static QueueHandle_t s_replay;
 static volatile bool s_replaying;
 static volatile bool s_chat_request;
 bool voice_busy(void) { return s_ptt || s_chat_request || s_state!=LX_VOICE_IDLE; }
+bool voice_capture_active(void) { return s_state != LX_VOICE_IDLE; }
 bool voice_audio_stopped(void)
 { return !atomic_load(&s_audio_requested) && !atomic_load(&s_audio_ready) && atomic_load(&s_audio_generation)==atomic_load(&s_audio_applied); }
 esp_err_t voice_chat_request(void) { if(!voice_audio_ready() || s_state!=LX_VOICE_IDLE) return ESP_ERR_INVALID_STATE;power_policy_activity();s_chat_request=true;return ESP_OK; }
@@ -216,6 +217,46 @@ static esp_err_t live_read(void *context,int16_t *pcm,size_t *samples)
     }
     return ESP_ERR_INVALID_STATE;
 }
+/* Sentence chunking: submit one sentence at a time so the IME commits each
+ * before the next, reducing 多字/乱码 on long dictations. Chunks are stored
+ * null-terminated inside a static buffer; the voice task drains them as the
+ * previous chunk finishes typing. */
+static char s_text_buf[512];
+static const char *s_text_chunks[24];
+static unsigned s_text_chunk_count,s_text_chunk_idx;
+
+static unsigned sentence_end_len(const unsigned char *p)
+{
+    if(*p=='.' || *p=='!' || *p=='?' || *p==';' || *p=='\n' || *p=='\r') return 1;
+    if(p[0]==0xe3 && p[1]==0x80 && p[2]==0x82) return 3; /* 。 */
+    if(p[0]==0xef && p[1]==0xbc && (p[2]==0x81 || p[2]==0x9f || p[2]==0x9b)) return 3; /* ！？； */
+    return 0;
+}
+
+static bool submit_text_chunked(const char *text)
+{
+    const unsigned char *p=(const unsigned char*)text;
+    unsigned n=0;bool have=false;
+    s_text_chunk_count=0;s_text_chunk_idx=0;
+    s_text_chunks[0]=s_text_buf;
+    while(*p && n<sizeof(s_text_buf)-4 && s_text_chunk_count<24) {
+        unsigned elen=sentence_end_len(p);
+        unsigned clen=elen?elen:(*p<0x80?1:(*p<0xe0?2:3));
+        if(n+clen>=sizeof(s_text_buf)-1) break;
+        for(unsigned i=0;i<clen;i++) s_text_buf[n++]=(char)p[i];
+        p+=clen;have=true;
+        if(elen) {
+            s_text_buf[n++]=0;
+            s_text_chunk_count++;
+            s_text_chunks[s_text_chunk_count]=s_text_buf+n;
+        }
+    }
+    if(!have) return false;
+    if(n==0 || s_text_buf[n-1]!=0) { s_text_buf[n++]=0;s_text_chunk_count++; }
+    s_text_chunk_idx=1; /* chunk 0 is submitted now; the rest are drained later. */
+    return s_text_submit && s_text_submit(s_text_chunks[0]);
+}
+
 static bool live_submit(void *context,const char *text)
 {
     live_ptt_t *p=context;
@@ -225,9 +266,9 @@ static bool live_submit(void *context,const char *text)
         for(const unsigned char *c=(const unsigned char*)text;*c;c++) printf("%02x",*c);
         puts("");
     }
-    if(!cancelled() && s_text_submit) p->accepted=s_text_submit(text);
-    printf("LX_ASR_LATENCY release_to_queue_ms=%lld text_queued=%u\n",
-        (esp_timer_get_time()-p->released_us)/1000,p->accepted);
+    if(!cancelled()) p->accepted=submit_text_chunked(text);
+    printf("LX_ASR_LATENCY release_to_queue_ms=%lld text_queued=%u chunks=%u\n",
+        (esp_timer_get_time()-p->released_us)/1000,p->accepted,s_text_chunk_count);
     return p->accepted;
 }
 static bool recognize_live(int64_t deadline)
@@ -459,7 +500,13 @@ static void voice_task(void *arg)
         } else if(state==LX_VOICE_RECOGNIZING) {
             if(diagnostic) { puts("LX_VOICE diagnostic_complete cloud_upload=0");lx_voice_event(&state,LX_VOICE_DONE);diagnostic=false; }
             else if(waiting_text) {
-                if(!s_text_busy || !s_text_busy()) { waiting_text=false;lx_voice_event(&state,LX_VOICE_DONE); }
+                if(!s_text_busy || !s_text_busy()) {
+                    if(s_text_chunk_idx<s_text_chunk_count && s_text_submit && s_text_submit(s_text_chunks[s_text_chunk_idx++])) {
+                        /* keep waiting for the next sentence chunk */
+                    } else {
+                        waiting_text=false;lx_voice_event(&state,LX_VOICE_DONE);
+                    }
+                }
             } else lx_voice_event(&state,LX_VOICE_DONE);
         } else if(state==LX_VOICE_CHAT) {
             s_state=state;wake_word_suspend();esp_err_t result=interruptible_chat(false);

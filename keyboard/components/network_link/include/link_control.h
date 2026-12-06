@@ -6,6 +6,16 @@ esp_err_t link_control_start(bool receiver,uint8_t mode);
 /* Empty reads identity; 32 changes mode; 33 submits CPU/GPU/RAM + target MAC. */
 void link_control_set_stats_handler(void (*handler)(const uint8_t values[3]));
 esp_err_t link_control_apply(const uint8_t *data,size_t length,uint8_t reply[10]);
+/* 电脑推送的音乐电平（0..255），超过 300ms 无数据自动衰减到 0。 */
+unsigned link_control_audio_level(void);
+/* 音乐涟漪的底色亮度百分比（0..40），由上位机随电平一起下发。 */
+unsigned link_control_ripple_base_pct(void);
+/* 区域涟漪半径（半键单位，4..20），由上位机下发。 */
+unsigned link_control_ripple_radius(void);
+/* 区域涟漪相对选定颜色的色相偏移（度，0..180）。 */
+unsigned link_control_ripple_hue_shift(void);
+/* 8 段频谱电平（0..255），超过 200ms 无数据自动衰减。 */
+unsigned link_control_band(unsigned index);
 void link_control_receive(unsigned route,const lx_packet_t *packet);
 void link_control_forward(unsigned route,const lx_packet_t *packet);
 size_t link_control_take(unsigned route,uint8_t bytes[LX_PACKET_MAX]);

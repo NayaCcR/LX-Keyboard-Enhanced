@@ -10,7 +10,8 @@ enum { LX_MSG_KEYBOARD=1,LX_MSG_ACK=2,LX_MSG_KEEPALIVE=3,LX_MSG_LED_STATE=4,
        LX_MSG_CONTROL=12,LX_MSG_CONTROL_REPLY=13,LX_MSG_SETUP=14,LX_MSG_SETUP_REPLY=15,
        LX_MSG_ACTIVATION=16,LX_MSG_ACTIVATION_REPLY=17,
        LX_MSG_CUSTOM_KEYS=18,LX_MSG_CUSTOM_KEYS_REPLY=19,
-       LX_MSG_LIGHTING=20,LX_MSG_LIGHTING_REPLY=21 };
+       LX_MSG_LIGHTING=20,LX_MSG_LIGHTING_REPLY=21,
+       LX_MSG_POWER=22,LX_MSG_POWER_REPLY=23 };
 typedef struct { uint8_t type; uint16_t length; uint32_t sequence,session; const uint8_t *payload; } lx_packet_t;
 size_t lx_packet_encode(uint8_t *out,size_t capacity,uint8_t type,uint32_t sequence,
                         uint32_t session,const void *payload,uint16_t length);

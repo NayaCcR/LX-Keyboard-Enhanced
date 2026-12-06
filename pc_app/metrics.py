@@ -3,10 +3,12 @@ import ctypes as C
 from ctypes import wintypes as W
 import re
 
+GPU_NA = 0xFF  # Sentinel for "no GPU sample"; the knob shows "--" instead of 0%.
+
 def wire_values(values):
-    """Legacy knob has no N/A code; keep measured CPU/RAM with GPU=0 placeholder."""
+    """CPU/RAM must be valid; a missing GPU is sent as GPU_NA, never a fake 0."""
     if not values or values.get('cpu') is None or values.get('ram') is None:return None
-    return {'cpu':values['cpu'],'gpu':0 if values.get('gpu') is None else values['gpu'],'ram':values['ram']}
+    return {'cpu':values['cpu'],'gpu':GPU_NA if values.get('gpu') is None else values['gpu'],'ram':values['ram']}
 
 kernel=C.WinDLL('kernel32',use_last_error=True)
 class MEMORY(C.Structure):

@@ -31,6 +31,9 @@ idf_component_register(
          "assets/tkr11.c"
          "assets/tkr12.c"
          "assets/tkr13.c"
+         "assets/fonts/lx_font_zh_14.c"
+         "assets/fonts/lx_font_zh_20.c"
+         "assets/fonts/lx_font_zh_34.c"
     INCLUDE_DIRS "include"
     REQUIRES display event board battery_monitor haptics host_link input_strain lvgl freertos heap nvs_flash project_build_id
 )

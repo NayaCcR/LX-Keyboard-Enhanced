@@ -7,7 +7,7 @@ from lx_protocol import CUSTOM_KEYS,CUSTOM_KEYS_REPLY
 ACTIONS=((0x46,'PrtSc · 截屏'),(0x47,'Scroll Lock · 滚动锁定'),(0x48,'Pause · 暂停'),
          (0x49,'Insert · 插入'),(0x4a,'Home · 行首'),(0x4b,'Page Up · 上翻页'),
          (0x4c,'Delete · 删除'),(0x4d,'End · 行尾'),(0x4e,'Page Down · 下翻页'),
-         (0,'旋钮显示电量'))
+         (0,'旋钮显示电量'),(0x01,'键盘电量显示 · 开关'))
 LABELS=dict(ACTIONS)
 VALUES={label:value for value,label in ACTIONS}
 DEFAULTS=(0x4c,0)

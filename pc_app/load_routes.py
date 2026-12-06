@@ -5,19 +5,27 @@ from load_protocol import identity,confirm,stats_payload,SyncUnavailable,Ambiguo
 
 CHANNELS={'auto':'自动选择','usb':'USB','ble':'蓝牙','wifi':'接收器 Wi-Fi','now':'接收器 ESP-NOW'}
 
+def _route_channel(route):
+    if route=='USB':return 'usb'
+    if route=='蓝牙':return 'ble'
+    if route=='接收器 Wi-Fi':return 'wifi'
+    return 'now'
+
 class LoadRoutes:
-    def __init__(self,ble=None):
+    def __init__(self,ble=None,session=None):
         if ble is None:
             from ble_load import BleLoad
             ble=BleLoad()
         self.ble=ble
+        self.session=session
+        self.last_ok=None
 
     def close(self):self.ble.close()
 
     def usb_send(self,candidate,values,channel='auto'):
         device=None
         try:
-            device=Device(candidate['port'])
+            device=self.session(candidate['port'],candidate['role']) if self.session else Device(candidate['port'])
             peer=identity(device.exchange(CONTROL,b'',CONTROL_REPLY,timeout=1.25).payload)
             if candidate['role']=='keyboard':
                 if peer['mode']!=0 or peer['serial']!=candidate['serial'].upper():
@@ -35,6 +43,7 @@ class LoadRoutes:
             # Packet sequence + target MAC + keyboard reply confirms acceptance.
             reply=device.exchange(CONTROL,stats_payload(values,peer),CONTROL_REPLY,timeout=1.25)
             confirm(reply.payload,peer)
+            self.last_ok=_route_channel(route)
             return '键盘已接收 · '+route
         finally:
             if device:
@@ -47,6 +56,7 @@ class LoadRoutes:
             peer=self.ble.probe()
             if not peer:return '等待蓝牙连接 · 请确认键盘已配对并处于蓝牙模式'
             self.ble.send(values,peer)
+            self.last_ok='ble'
             return '键盘已接收 · 蓝牙'
         candidates=devices();keyboards=[d for d in candidates if d['role']=='keyboard']
         receivers=[d for d in candidates if d['role']=='receiver']
@@ -57,13 +67,23 @@ class LoadRoutes:
             if not selected:return '等待连接 · '+CHANNELS[channel]
             return self.usb_send(selected[0],values,channel)
         if len(keyboards)>1:raise AmbiguousTarget('检测到多台键盘 USB，请仅连接要同步的一台')
-        if keyboards:
-            self.ble.disconnect()
-            return self.usb_send(keyboards[0],values)
-        peer=self.ble.probe()
-        if peer:
-            self.ble.send(values,peer)
-            return '键盘已接收 · 蓝牙'
         if len(receivers)>1:raise AmbiguousTarget('检测到多个接收器，请仅连接要同步的一个')
-        if receivers:return self.usb_send(receivers[0],values)
+        # Auto: prefer the last-confirmed route, then fall back USB -> BLE -> receiver.
+        def usb_route():
+            if not keyboards:return None
+            self.ble.disconnect();return self.usb_send(keyboards[0],values)
+        def ble_route():
+            peer=self.ble.probe()
+            if not peer:return None
+            self.ble.send(values,peer);self.last_ok='ble'
+            return '键盘已接收 · 蓝牙'
+        def receiver_route():
+            if not receivers:return None
+            self.ble.disconnect();return self.usb_send(receivers[0],values)
+        order=[usb_route,ble_route,receiver_route]
+        if self.last_ok=='ble':order=[ble_route,usb_route,receiver_route]
+        elif self.last_ok in ('wifi','now'):order=[receiver_route,usb_route,ble_route]
+        for attempt in order:
+            result=attempt()
+            if result:return result
         return '等待键盘连接 · 支持 USB、蓝牙及接收器'

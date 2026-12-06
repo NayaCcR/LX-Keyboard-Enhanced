@@ -2,6 +2,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "lx_protocol.h"
+/* 空闲秒数；0 表示该动作关闭（从不熄灯 / 从不自动关机）。 */
+typedef struct { uint32_t lights_off_s,shutdown_s; uint8_t low_battery_percent; } power_settings_t;
+esp_err_t power_settings_get(power_settings_t *out);
+esp_err_t power_settings_set(const power_settings_t *value);
+void power_settings_receive(const lx_packet_t *packet);
 void power_policy_init(uint8_t mode,esp_err_t (*shutdown_request)(void));
 void power_policy_activity(void);
 void power_policy_mouse(bool held,bool moved);

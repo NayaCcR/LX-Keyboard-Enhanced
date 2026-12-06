@@ -32,6 +32,8 @@ void board_led_test(void);
 void board_side_led_tick(void);
 void board_side_led_stats(void);
 esp_err_t board_led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v);
+/* 逐像素渲染：调用方填好 96 颗像素，叠加电量/状态层后一次性输出。 */
+esp_err_t board_led_pixels(uint8_t (*pixels)[3],uint8_t battery_v);
 esp_err_t board_lights_off(void);
 void board_power_off(void);
 esp_err_t board_power_read(uint16_t *mv,int16_t *ma);

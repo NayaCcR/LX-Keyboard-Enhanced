@@ -73,7 +73,10 @@ class SetupWizard:
         self.update_controls()
         def run():
             try:
-                with self.app.device_lock:action()
+                with self.app.device_lock:
+                    self.app.bus.pause()  # 配网期间让出共享串口
+                    try:action()
+                    finally:self.app.bus.resume()
             except Exception as error:self.events.put(('status',str(error)))
             finally:self.events.put(('done',None))
         threading.Thread(target=run,daemon=True).start()

@@ -34,6 +34,8 @@ void haptics_set_cpu_load(float cpu_pct);
 void haptics_set_instrument_cpu_arc(float arc_pos);
 void haptics_on_press_edge(bool pressed);
 void haptics_on_release_edge(void);
+/** @brief 长按达到阈值时的独立脉冲（区别于短按确认/松开） */
+void haptics_on_long_press(void);
 /** @brief false=零力矩且无棘轮脉冲（如低电量、校准等待旋转） */
 void haptics_set_brake_enabled(bool enabled);
 bool haptics_brake_enabled(void);

@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include "input_core.h"
 
@@ -20,7 +21,7 @@ static const uint8_t usage[LX_KEY_COUNT] = {
     0,0,0x4c,0x52,0,0x50,0x51,0x4f,
 };
 uint8_t lx_key_usage(unsigned bit) { return bit<LX_KEY_COUNT?usage[bit]:0; }
-bool lx_custom_key_valid(uint8_t action) { return action==LX_CUSTOM_POWER_PREVIEW || (action>=0x46 && action<=0x4e); }
+bool lx_custom_key_valid(uint8_t action) { return action==LX_CUSTOM_POWER_PREVIEW || action==LX_CUSTOM_BATTERY_TOGGLE || (action>=0x46 && action<=0x4e); }
 bool lx_input_set_custom(lx_input_t *s,const uint8_t actions[LX_CUSTOM_KEY_COUNT])
 {
     if(!actions || !lx_custom_key_valid(actions[0]) || !lx_custom_key_valid(actions[1])) return false;
@@ -39,6 +40,7 @@ void lx_input_init(lx_input_t *s,bool extra_keys)
     memset(s->stable,0xff,sizeof(s->stable));
     s->extra_keys=extra_keys;
     s->custom_keys[0]=0x4c;s->custom_keys[1]=LX_CUSTOM_POWER_PREVIEW;
+    s->mode_request=0xFF;
 }
 void lx_input_set_v1_top_row(lx_input_t *s,bool v1) { s->v1_top_row=v1; }
 bool lx_input_scan(lx_input_t *s,const uint8_t raw[LX_SCAN_BYTES],uint32_t now)
@@ -53,22 +55,66 @@ bool lx_input_scan(lx_input_t *s,const uint8_t raw[LX_SCAN_BYTES],uint32_t now)
         if(value!=down(s->stable,bit) && (uint32_t)(now-s->changed_at[bit])>=LX_DEBOUNCE_US)
             set(s->stable,bit,value);
     }
+    /* 两段采样判定上电常闭：20ms 记候选，200ms 仍按着才屏蔽。
+     * 上电毛刺和操作者刚按下的键都不会被误判，松开一次后立即恢复。 */
+    s->boot_scans++;
+    if(!s->boot_candidate_ready && s->boot_scans>=40) {
+        for(unsigned bit=0;bit<LX_KEY_COUNT;bit++)
+            if(down(s->stable,bit)) s->boot_candidate[bit/8]|=0x80u>>(bit%8);
+        s->boot_candidate_ready=true;
+    }
+    if(!s->boot_latched && s->boot_scans>=400) {
+        for(unsigned bit=0;bit<LX_KEY_COUNT;bit++)
+            if(down(s->stable,bit)) s->boot_held[bit/8]|=s->boot_candidate[bit/8]&(0x80u>>(bit%8));
+        s->boot_latched=true;
+    }
+    for(unsigned bit=0;bit<LX_KEY_COUNT;bit++)
+        if(!down(s->stable,bit)) s->boot_held[bit/8]&=~(0x80u>>(bit%8));
     s->ptt=down(s->stable,67);
     s->fn=down(s->stable,69);
+    /* FN+数字行 1..4 = 切换连接模式（1=USB 2=BLE 3=Wi-Fi 4=ESP-NOW）。
+     * 组合里的数字键不再作为 HID 上报，数字键松开后才解除屏蔽。 */
+    uint8_t digits=0;
+    for(unsigned bit=0;bit<74;bit++) {
+        uint8_t digit=usage[bit];
+        if(digit>=0x1e && digit<=0x21 && down(s->stable,bit) &&
+           !(s->boot_held[bit/8]&(0x80u>>(bit%8)))) digits|=1u<<(digit-0x1e);
+    }
+    s->mode_latched&=digits;
+    s->mode_request=0xFF;
+    if(s->fn) {
+        uint8_t fresh=digits&~s->mode_combo;
+        if(fresh) {
+            unsigned index=0;while(!(fresh&(1u<<index))) index++;
+            s->mode_latched|=1u<<index;
+            s->mode_request=(uint8_t)index;
+        }
+    }
+    s->mode_combo=digits;
     s->power_preview=false;
+    s->battery_toggle=false;
     for(unsigned i=0;i<LX_CUSTOM_KEY_COUNT;i++) {
         bool pressed=s->extra_keys && down(s->stable,82+i*2);
         /* Saving while held only affects the next press: always release the
          * original HID usage or power-preview action, never switch mid-hold. */
         if(pressed && !was_down[i]) s->held_custom_keys[i]=s->custom_keys[i];
         if(pressed && s->held_custom_keys[i]==LX_CUSTOM_POWER_PREVIEW) s->power_preview=true;
+        /* 电量显示开关只在按下沿触发一次，长按不会反复切换。 */
+        if(pressed && !was_down[i] && s->held_custom_keys[i]==LX_CUSTOM_BATTERY_TOGGLE) s->battery_toggle=true;
     }
     lx_key_report_t next={0};
     unsigned count=0;
     for(unsigned bit=0;bit<(s->extra_keys?LX_KEY_COUNT:74);bit++) {
         uint8_t key=usage[bit];
         if(s->v1_top_row && bit>=8 && bit<=11) key=usage[19-bit];
-        if(bit==82 || bit==84) key=s->held_custom_keys[(bit-82)/2];
+        if(bit==82 || bit==84) {
+            key=s->held_custom_keys[(bit-82)/2];
+            if(key==LX_CUSTOM_BATTERY_TOGGLE) continue; /* 虚拟动作不产生 HID 按键。 */
+        }
+        /* boot_held 用 1 表示屏蔽，与矩阵的 0=按下 相反，不能套 down()。 */
+        if(s->boot_held[bit/8]&(0x80u>>(bit%8))) continue;
+        /* FN 组合或刚松开 FN 但仍按着的数字键，都不能漏出 HID。 */
+        if(key>=0x1e && key<=0x21 && (s->fn || (s->mode_latched&(1u<<(key-0x1e))))) continue;
         if(!key || !down(s->stable,bit)) continue;
         if(key>=0xe0 && key<=0xe7) next.modifiers|=1u<<(key-0xe0);
         else {
@@ -164,6 +210,24 @@ unsigned lx_input_selftest(void)
     CHECK(s.report.keys[0]==0);
     uint8_t invalid[]={0xe0,0x4c};CHECK(!lx_input_set_custom(&s,invalid) && s.custom_keys[0]==0x4a);
     CHECK(!lx_custom_key_valid(0x45) && !lx_custom_key_valid(0x4f));
+    /* 电量显示开关：虚拟动作只置标志，不产生 HID 输入；松开后标志清零。 */
+    lx_input_init(&s,true);memset(raw,0xff,sizeof(raw));
+    uint8_t toggle_map[]={LX_CUSTOM_BATTERY_TOGGLE,0x4c};
+    CHECK(lx_input_set_custom(&s,toggle_map));
+    set(raw,82,true);lx_input_scan(&s,raw,1000);
+    CHECK(lx_input_scan(&s,raw,6000) && s.battery_toggle && s.report.keys[0]==0 && s.report.modifiers==0);
+    CHECK(!lx_input_scan(&s,raw,7000) && !s.battery_toggle);
+    set(raw,82,false);lx_input_scan(&s,raw,8000);lx_input_scan(&s,raw,13000);
+    CHECK(!s.battery_toggle && s.report.keys[0]==0);
+    CHECK(!lx_custom_key_valid(0x02) && lx_custom_key_valid(LX_CUSTOM_BATTERY_TOGGLE));
+    /* FN+1：只请求切模式，不产生数字键；松开后请求清空。 */
+    lx_input_init(&s,false);memset(raw,0xff,sizeof(raw));
+    set(raw,69,true);set(raw,25,true); /* bit69=Fn，bit25=HID 0x1e（数字 1） */
+    lx_input_scan(&s,raw,1000);
+    CHECK(lx_input_scan(&s,raw,6000) && s.fn && s.mode_request==0 && s.report.keys[0]==0);
+    CHECK(!lx_input_scan(&s,raw,7000) && s.mode_request==0xFF);
+    set(raw,25,false);lx_input_scan(&s,raw,8000);lx_input_scan(&s,raw,13000);
+    CHECK(s.mode_request==0xFF && s.report.keys[0]==0);
     /* V1 魔改硬件将 F8..F11 在移位寄存器上的连接顺序反转。 */
     const uint8_t v1_top[]={0x44,0x43,0x42,0x41}; /* bits 8..11 -> F11,F10,F9,F8 */
     for(unsigned i=0;i<4;i++) {

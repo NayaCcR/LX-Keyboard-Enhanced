@@ -39,7 +39,7 @@ static void host_packet(const lx_packet_t *packet,void *arg)
     (void)arg;
     if(packet->type==LX_MSG_CONTROL) link_control_forward(wifi_input_active()?LX_CONTROL_WIFI:radio_input_active()?LX_CONTROL_RADIO:0,packet);
     else if(packet->type==LX_MSG_HOST_STATS && packet->length==3 &&
-        packet->payload[0]<=100 && packet->payload[1]<=100 && packet->payload[2]<=100) {
+        packet->payload[0]<=100 && packet->payload[2]<=100 && (packet->payload[1]<=100 || packet->payload[1]==0xFF)) {
         radio_host_stats(packet->payload);wifi_host_stats(packet->payload);bringup_usb_packet(LX_MSG_ACK,packet->sequence,NULL,0);
     } else if(packet->type==LX_MSG_SETUP) {
         device_setup_receive(packet);

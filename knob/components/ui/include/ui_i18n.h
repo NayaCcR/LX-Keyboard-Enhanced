@@ -8,9 +8,14 @@
 #include "lvgl.h"
 #include "strain_cal_text.h"
 
-#define UI_FONT_MENU_CAPTION &lv_font_montserrat_14
-#define UI_FONT_CAL_PROMPT &lv_font_montserrat_20
-#define UI_FONT_CAL_COUNTDOWN &lv_font_montserrat_34
+/* 中文字库由 scripts/gen_knob_font.py 一次性生成到 assets/fonts/。 */
+LV_FONT_DECLARE(lx_font_zh_14);
+LV_FONT_DECLARE(lx_font_zh_20);
+LV_FONT_DECLARE(lx_font_zh_34);
+
+#define UI_FONT_MENU_CAPTION &lx_font_zh_14
+#define UI_FONT_CAL_PROMPT &lx_font_zh_20
+#define UI_FONT_CAL_COUNTDOWN &lx_font_zh_34
 #define UI_STR_CAL_CAPTION STRAIN_CAL_CAPTION
 #define UI_STR_CAL_COUNTDOWN STRAIN_CAL_COUNTDOWN_FMT
 #define UI_STR_CAL_ROTATE_TO_START STRAIN_CAL_ROTATE_TO_START

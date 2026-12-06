@@ -159,6 +159,7 @@ static void app_handle_event(const knob_event_t *event)
         if (app_battery_blocks_press(event->type) || app_boot_splash_blocks_press(event->type)) {
             break;
         }
+        haptics_on_long_press();
         if (s_current_mode == APP_MODE_SURFACE_DIAL) {
             ESP_LOGI(TAG, "Dial long press -> exit");
             knob_event_t exit_evt = { .type = KNOB_EVT_MODE_EXIT };

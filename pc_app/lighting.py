@@ -2,9 +2,12 @@
 import colorsys
 import math
 import queue
+import time
 import tkinter as tk
 from device import Device,device_present
 from lx_protocol import LIGHTING,LIGHTING_REPLY
+from music import DEFAULT_DEVICE,loopback_devices
+MUSIC_HUES=('同色 0°','+15°','+30°','+45°','+60°','+90°','+120°','+180°')
 
 def request(device,enabled=None):
     if device.role!='keyboard':raise ValueError('灯光设置只能写入键盘。')
@@ -35,8 +38,8 @@ def transfer(candidate,enabled=None,*,factory=Device,present=device_present):
     finally:device.close()
 
 # Wire IDs are stable: removing menu entries must not renumber saved modes.
-MODE_LABELS=('常亮','呼吸','律动','旧闪烁效果','旧渐变效果','关闭装饰灯')
-AVAILABLE_MODES=(0,1,2,5)
+MODE_LABELS=('常亮','呼吸','律动','旧闪烁效果','旧渐变效果','关闭装饰灯','彩虹·流动','彩虹·漂移','彩虹·擦除','音乐律动','音乐涟漪','彩虹涟漪','区域涟漪','频谱·渐进','频谱·翻转')
+AVAILABLE_MODES=(0,1,2,6,7,8,9,10,11,12,13,14,5)
 EFFECTS=tuple(MODE_LABELS[mode] for mode in AVAILABLE_MODES)
 
 def validate_effect(value):
@@ -218,7 +221,7 @@ class LightingPage:
         self.effect.trace_add('write',lambda *_:self.update())
         tk.Frame(card.body,bg=LINE,height=1).pack(fill='x',pady=(0,px(6)))
         row=frame(card.body);row.pack(fill='x')
-        label(row,'低电量自动关闭灯光',size=12,bold=True).pack(side='left')
+        label(row,'低电压保护（防掉电）',size=12,bold=True).pack(side='left')
         self.toggle=Button(row,text='',kind='toggle',width=114,height=28,command=self.change)
         self.toggle.configure(on=True,state='disabled');self.toggle.pack(side='right')
         self.status=tk.StringVar()
@@ -227,6 +230,62 @@ class LightingPage:
             if self.status.get():self.status_label.pack(anchor='w',pady=(px(4),0))
             else:self.status_label.pack_forget()
         self.status.trace_add('write',show_status)
+        music=Surface(page,radius=16,padding=(26,14));music.pack(fill='x',pady=(px(14),0))
+        section_header(music.body,'音乐律动','mic')
+        label(music.body,'采集电脑正在播放的声音，实时驱动“音乐律动”灯效。\n先把上方效果选为“音乐律动”，再打开下面的开关。',muted=True,wrap=px(580)).pack(anchor='w',pady=(px(10),px(14)))
+        music_row=frame(music.body);music_row.pack(fill='x')
+        self.music_toggle=Button(music_row,text='',kind='toggle',width=114,height=28,command=self.toggle_music)
+        self.music_toggle.configure(on=False,text='开启');self.music_toggle.pack(side='right')
+        label(music_row,'跟随电脑音频',size=12,bold=True).pack(side='left')
+        device_row=frame(music.body);device_row.pack(fill='x',pady=(px(12),0))
+        label(device_row,'音频设备',size=11,muted=True).pack(side='left',padx=(0,px(12)))
+        self.music_device=tk.StringVar(value=DEFAULT_DEVICE)
+        device_box=Surface(device_row,radius=9,padding=(7,2));device_box.pack(side='left')
+        self.music_device_box=Dropdown(device_box.body,textvariable=self.music_device,values=loopback_devices(),state='readonly',style='Load.TCombobox',width=40)
+        self.music_device_box.field_surface=device_box;self.music_device_box.pack(fill='x')
+        gain_row=frame(music.body);gain_row.pack(fill='x',pady=(px(12),0))
+        label(gain_row,'灵敏度',size=11,muted=True).pack(side='left',padx=(0,px(12)))
+        self.music_gain=tk.IntVar(value=50);self.music_gain_text=tk.StringVar(value='1.00x')
+        label(gain_row,variable=self.music_gain_text,size=10,muted=True).pack(side='right',padx=(px(8),0))
+        self.music_gain_slider=Slider(gain_row,self.music_gain,0,self.music_gain_changed)
+        self.music_gain_slider.configure(state='normal')
+        self.music_gain_slider.pack(side='left',fill='x',expand=True)
+        self.music_gain_ref=[1.0]
+        self.music_gain_changed()
+        base_row=frame(music.body);base_row.pack(fill='x',pady=(px(10),0))
+        label(base_row,'基色亮度',size=11,muted=True).pack(side='left',padx=(0,px(12)))
+        self.music_base=tk.IntVar(value=25);self.music_base_text=tk.StringVar(value='10%')
+        label(base_row,variable=self.music_base_text,size=10,muted=True).pack(side='right',padx=(px(8),0))
+        self.music_base_slider=Slider(base_row,self.music_base,0,self.music_base_changed)
+        self.music_base_slider.configure(state='normal')
+        self.music_base_slider.pack(side='left',fill='x',expand=True)
+        self.music_base_ref=[10]
+        self.music_base_changed()
+        size_row=frame(music.body);size_row.pack(fill='x',pady=(px(10),0))
+        label(size_row,'光斑大小',size=11,muted=True).pack(side='left',padx=(0,px(12)))
+        self.music_size=tk.IntVar(value=50);self.music_size_text=tk.StringVar(value='5.0 键')
+        label(size_row,variable=self.music_size_text,size=10,muted=True).pack(side='right',padx=(px(8),0))
+        self.music_size_slider=Slider(size_row,self.music_size,0,self.music_size_changed)
+        self.music_size_slider.configure(state='normal')
+        self.music_size_slider.pack(side='left',fill='x',expand=True)
+        self.music_radius_ref=[10]
+        self.music_size_changed()
+        hue_row=frame(music.body);hue_row.pack(fill='x',pady=(px(10),0))
+        label(hue_row,'光斑色相',size=11,muted=True).pack(side='left',padx=(0,px(12)))
+        self.music_hue=tk.StringVar(value=MUSIC_HUES[2])
+        hue_box=Surface(hue_row,radius=9,padding=(7,2));hue_box.pack(side='left')
+        self.music_hue_box=Dropdown(hue_box.body,textvariable=self.music_hue,values=MUSIC_HUES,state='readonly',style='Load.TCombobox',width=10)
+        self.music_hue_box.field_surface=hue_box;self.music_hue_box.pack(fill='x')
+        self.music_hue_box.bind('<<ComboboxSelected>>',lambda e:self.music_hue_changed())
+        self.music_hue_ref=[30]
+        self.music_hue_changed()
+        self.music_status=tk.StringVar()
+        label(music.body,variable=self.music_status,muted=True,size=10,wrap=px(640)).pack(anchor='w',pady=(px(10),0))
+        self.music_session=None
+        self.music_connected=''
+        self.music_last_level_at=0
+        self.music_paused_load=False
+        self.music_level=0
         self.update();app.root.after(150,self.poll)
 
     def candidate(self):
@@ -242,9 +301,9 @@ class LightingPage:
         self.read_button.configure(state='normal' if ready else 'disabled')
         self.toggle.configure(state='normal' if ready else 'disabled')
         self.effect_box.configure(state='readonly' if ready else 'disabled')
-        self.wheel.enabled=ready and mode in (0,1,2)
-        self.sliders[0].configure(state='normal' if ready and mode in (0,1,2) else 'disabled')
-        self.sliders[1].configure(state='normal' if ready and mode==1 else 'disabled')
+        self.wheel.enabled=ready and mode in (0,1,2,6,7,8,9,10,11,12,13,14)
+        self.sliders[0].configure(state='normal' if ready and mode in (0,1,2,6,7,8,9,10,11,12,13,14) else 'disabled')
+        self.sliders[1].configure(state='normal' if ready and mode in (1,6,7,8,11) else 'disabled')
         self.save_button.configure(state='normal' if ready and mode in AVAILABLE_MODES and (not self.candidate() or self.selection()!=self.effect_saved) else 'disabled')
     def choose_color(self,h,s):
         self.h=h;self.s=s
@@ -280,7 +339,71 @@ class LightingPage:
             except Exception as error:self.events.put({'error':str(error)})
             finally:self.events.put({'done':True})
         self.app.begin_job(work)
+    def music_gain_changed(self):
+        value=self.music_gain.get()
+        gain=2**((value-50)/25)
+        self.music_gain_ref[0]=gain
+        self.music_gain_text.set(f'{gain:.2f}x')
+
+    def music_base_changed(self):
+        pct=round(self.music_base.get()*40/100)
+        self.music_base_ref[0]=pct
+        self.music_base_text.set(f'{pct}%')
+
+    def music_size_changed(self):
+        radius=4+round(self.music_size.get()*12/100)
+        self.music_radius_ref[0]=radius
+        self.music_size_text.set(f'{radius/2:.1f} 键')
+
+    def music_hue_changed(self):
+        digits=''.join(ch for ch in self.music_hue.get().split(' ')[-1] if ch.isdigit())
+        self.music_hue_ref[0]=int(digits) if digits else 30
+
+    def toggle_music(self):
+        if self.music_session:
+            self.music_session.stop();self.music_session=None
+            self.music_toggle.configure(on=False,text='开启');self.music_status.set('已停止')
+            return
+        device=self.music_device.get()
+        from music import MusicSession
+        self.music_session=MusicSession(None if device==DEFAULT_DEVICE else device,session_factory=self.app.bus_session,gain_ref=self.music_gain_ref,base_ref=self.music_base_ref,radius_ref=self.music_radius_ref,hue_ref=self.music_hue_ref)
+        self.music_session.start()
+        self.music_toggle.configure(on=True,text='已开启')
+        self.music_status.set('正在连接…')
+
+    def stop_music(self):
+        if self.music_session:
+            self.toggle_music()
+
+    def poll_music(self):
+        if not self.music_session:return
+        now=time.monotonic()
+        while True:
+            try:kind,value=self.music_session.events.get_nowait()
+            except queue.Empty:break
+            if kind=='connected':
+                self.music_connected=value;self.music_last_level_at=now
+                self.music_status.set('已连接 · '+value+'，正在推送电平')
+            elif kind=='level':
+                self.music_last_level_at=now;self.music_level=value
+                self.music_status.set(f'已连接 · {getattr(self,"music_connected","")}，电平 {value}/255')
+            elif kind=='error':self.music_status.set(value)
+        mode=MODE_LABELS.index(self.effect.get())
+        if mode not in (9,10,11,12):
+            self.music_status.set('当前效果不是音乐类灯效：请先在“效果”里选“音乐律动 / 音乐涟漪 / 彩虹涟漪 / 区域涟漪”并保存')
+        elif getattr(self,'music_last_level_at',0) and now-self.music_last_level_at>2.5:
+            self.music_status.set('已连接但没有声音：检查音频设备与系统音量，或把灵敏度往右调')
+
     def poll(self):
+        try:self._poll_once()
+        except Exception:
+            import logging
+            logging.getLogger('lx.lifecycle').exception('lighting poll failed')
+        finally:
+            if not self.app.closing:self.app.root.after(150,self.poll)
+
+    def _poll_once(self):
+        self.poll_music()
         while not self.events.empty():
             event=self.events.get_nowait()
             if 'device' in event:
@@ -301,5 +424,4 @@ class LightingPage:
             self.loaded=None;self.saved=None;self.effect_saved=None;self.protection_value=True
             self.toggle.configure(on=True,text='');self.status.set('')
         self.update()
-        if not self.app.closing:self.app.root.after(150,self.poll)
 
