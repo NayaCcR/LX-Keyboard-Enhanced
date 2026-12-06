@@ -1,3 +1,7 @@
+# Machine-local agent instructions and development helpers
+/AGENTS.md
+/tools/
+
 # Local build products and device data
 artifacts/
 pc_app/dist/

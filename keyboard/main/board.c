@@ -4,8 +4,10 @@
 #include <stdatomic.h>
 #include "board.h"
 #include "battery_led.h"
+#include "status_led.h"
 #include "activation_ui.h"
 #include "power_policy.h"
+#include "bsp_sw6224.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
@@ -21,6 +23,7 @@
 static spi_device_handle_t s_scan;
 static i2c_master_bus_handle_t s_audio_bus, s_power_bus;
 static i2c_master_dev_handle_t s_ina;
+static board_hw_version_t s_hw = BOARD_HW_V0_INA219;
 static led_strip_handle_t s_led;
 static SemaphoreHandle_t s_led_lock;
 static SemaphoreHandle_t s_knob_lock;
@@ -144,20 +147,29 @@ esp_err_t board_init(bool usb_host)
     ESP_RETURN_ON_ERROR(gpio_set_pull_mode(PIN_KNOB_TX,GPIO_PULLUP_ONLY),TAG,"UART TX idle");
     ESP_RETURN_ON_ERROR(i2c_bus(0,PIN_POWER_SDA,PIN_POWER_SCL,&s_power_bus),TAG,"power I2C");
     ESP_RETURN_ON_ERROR(i2c_bus(1,PIN_AUDIO_SDA,PIN_AUDIO_SCL,&s_audio_bus),TAG,"audio I2C");
-    i2c_device_config_t ina = {.dev_addr_length=I2C_ADDR_BIT_LEN_7, .device_address=0x40,
-        .scl_speed_hz=100000};
-    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_power_bus,&ina,&s_ina),TAG,"INA219");
+    /* 硬件版本自动识别：V1 魔改版用 SW6224(0x3C)，V0 原版用 INA219(0x40)。 */
+    if (i2c_master_probe(s_power_bus, SW6224_ADDR, 50) == ESP_OK) {
+        s_hw = BOARD_HW_V1_SW6224;
+        ESP_RETURN_ON_ERROR(bsp_sw6224_init(s_power_bus), TAG, "SW6224");
+    } else {
+        i2c_device_config_t ina = {.dev_addr_length=I2C_ADDR_BIT_LEN_7, .device_address=0x40,
+            .scl_speed_hz=100000};
+        ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_power_bus,&ina,&s_ina),TAG,"INA219");
+        /* Continuous shunt + bus, 32 V range, 320 mV shunt, 12-bit samples. */
+        const uint8_t ina_config[]={0,0x39,0x9f};
+        ESP_RETURN_ON_ERROR(i2c_master_transmit(s_ina,ina_config,sizeof(ina_config),50),TAG,"INA config");
+    }
     s_led_lock=xSemaphoreCreateMutex();
     s_knob_lock=xSemaphoreCreateMutex();
     if(!s_led_lock || !s_knob_lock) return ESP_ERR_NO_MEM;
-    /* Continuous shunt + bus, 32 V range, 320 mV shunt, 12-bit samples. */
-    const uint8_t ina_config[]={0,0x39,0x9f};
-    ESP_RETURN_ON_ERROR(i2c_master_transmit(s_ina,ina_config,sizeof(ina_config),50),TAG,"INA config");
     side_led_init();
     return ESP_OK;
 }
 esp_err_t board_power_read(uint16_t *mv,int16_t *ma)
 {
+    if (s_hw == BOARD_HW_V1_SW6224) {
+        return bsp_sw6224_read_power(mv, ma);
+    }
     uint8_t reg=2,bytes[2];
     esp_err_t result=i2c_master_transmit_receive(s_ina,&reg,1,bytes,2,30);
     if(result!=ESP_OK) return result;
@@ -170,6 +182,22 @@ esp_err_t board_power_read(uint16_t *mv,int16_t *ma)
     if(result==ESP_OK) *ma=(int16_t)(((uint16_t)bytes[0]<<8)|bytes[1]);
     return result;
 }
+uint8_t board_battery_percent(void)
+{
+    if (s_hw == BOARD_HW_V1_SW6224) return bsp_sw6224_percent();
+    /* V0 (INA219)：电压粗略估算百分比（无充电状态）。 */
+    uint16_t mv=0;int16_t ma=0;
+    if (board_power_read(&mv,&ma)!=ESP_OK) return 0;
+    if (mv<=3600) return 0;
+    if (mv>=4200) return 100;
+    return (uint8_t)((mv-3600)*100/600);
+}
+bool board_battery_charging(void)
+{
+    return s_hw==BOARD_HW_V1_SW6224 && bsp_sw6224_is_charging();
+}
+board_hw_version_t board_hw_version(void) { return s_hw; }
+i2c_master_bus_handle_t board_power_bus(void) { return s_power_bus; }
 esp_err_t board_scan(uint8_t data[BOARD_SCAN_BYTES])
 {
     spi_transaction_t transfer = {.length=BOARD_SCAN_BYTES*8, .rx_buffer=data};
@@ -183,12 +211,19 @@ i2c_master_bus_handle_t board_audio_bus(void) { return s_audio_bus; }
 void board_print_i2c(void)
 {
     esp_err_t codec = i2c_master_probe(s_audio_bus,0x18,50);
-    esp_err_t ina = i2c_master_probe(s_power_bus,0x40,50);
-    uint8_t reg=2, bytes[2]={0};
-    esp_err_t voltage = i2c_master_transmit_receive(s_ina,&reg,1,bytes,2,50);
-    unsigned mv = (((unsigned)bytes[0]<<8 | bytes[1])>>3)*4;
-    printf("LX_M0 i2c codec_0x18=%s ina219_0x40=%s bus_mv=%u read=%s\n",
-           esp_err_to_name(codec),esp_err_to_name(ina),mv,esp_err_to_name(voltage));
+    if (s_hw == BOARD_HW_V1_SW6224) {
+        uint16_t mv=0; int16_t ma=0;
+        esp_err_t read=board_power_read(&mv,&ma);
+        printf("LX_M0 i2c codec_0x18=%s sw6224_0x3c=OK bus_mv=%u ma=%d percent=%u charging=%u read=%s hw=V1\n",
+               esp_err_to_name(codec),mv,ma,bsp_sw6224_percent(),bsp_sw6224_is_charging(),esp_err_to_name(read));
+    } else {
+        esp_err_t ina = i2c_master_probe(s_power_bus,0x40,50);
+        uint8_t reg=2, bytes[2]={0};
+        esp_err_t voltage = i2c_master_transmit_receive(s_ina,&reg,1,bytes,2,50);
+        unsigned mv = (((unsigned)bytes[0]<<8 | bytes[1])>>3)*4;
+        printf("LX_M0 i2c codec_0x18=%s ina219_0x40=%s bus_mv=%u read=%s hw=V0\n",
+               esp_err_to_name(codec),esp_err_to_name(ina),mv,esp_err_to_name(voltage));
+    }
     printf("LX_M0 audio_adc_0x40=%s bus=1\n",
            esp_err_to_name(i2c_master_probe(s_audio_bus,0x40,50)));
 }
@@ -211,6 +246,13 @@ void board_print_uart(void)
 }
 bool board_knob_powered(void) { return atomic_load(&s_knob_on); }
 int board_knob_power_level(void) { return gpio_get_level(PIN_KNOB_POWER); }
+/* 旋钮通讯控制（V1 硬件）：GPIO45 拉低=下载调试(可烧录)，拉高=键盘控制。
+ * 与 PIN_POWER 同引脚；V1 硬件上该引脚是旋钮通讯模式切换，非主电源，
+ * 主电源由 SW6224 控制。上电默认拉高即「键盘控制」模式。 */
+void board_knob_comm_ctrl(uint8_t mode)
+{
+    gpio_set_level(PIN_POWER, mode ? 1 : 0);
+}
 int board_knob_write(const void *data,size_t size)
 {
     if(xSemaphoreTake(s_knob_lock,pdMS_TO_TICKS(50))!=pdTRUE) return -1;
@@ -273,6 +315,7 @@ static esp_err_t led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v)
     battery_led_frame_t frame;
     if(!idle)activation_ui_overlay(pixels,BOARD_LED_COUNT);
     battery_led_overlay(pixels,battery_v,&frame);
+    status_led_overlay(pixels);
     frame.idle=idle;
     if(!s_led_powered) {
         gpio_set_level(PIN_RGB_POWER,0);
@@ -319,6 +362,10 @@ esp_err_t board_lights_off(void)
 void board_power_off(void)
 {
     board_knob_power(false);
+    if (s_hw == BOARD_HW_V1_SW6224) {
+        /* V1：先让 SW6224 关断输出，再释放物理锁存。 */
+        bsp_sw6224_power_off();
+    }
     /* Same physical latch release order as the original bsp_power_off(). */
     gpio_set_level(PIN_KNOB_POWER,1);
     gpio_set_level(PIN_POWER,0);

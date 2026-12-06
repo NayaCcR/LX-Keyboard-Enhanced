@@ -40,6 +40,7 @@ void lx_input_init(lx_input_t *s,bool extra_keys)
     s->extra_keys=extra_keys;
     s->custom_keys[0]=0x4c;s->custom_keys[1]=LX_CUSTOM_POWER_PREVIEW;
 }
+void lx_input_set_v1_top_row(lx_input_t *s,bool v1) { s->v1_top_row=v1; }
 bool lx_input_scan(lx_input_t *s,const uint8_t raw[LX_SCAN_BYTES],uint32_t now)
 {
     bool was_down[]={down(s->stable,82),down(s->stable,84)};
@@ -66,6 +67,7 @@ bool lx_input_scan(lx_input_t *s,const uint8_t raw[LX_SCAN_BYTES],uint32_t now)
     unsigned count=0;
     for(unsigned bit=0;bit<(s->extra_keys?LX_KEY_COUNT:74);bit++) {
         uint8_t key=usage[bit];
+        if(s->v1_top_row && bit>=8 && bit<=11) key=usage[19-bit];
         if(bit==82 || bit==84) key=s->held_custom_keys[(bit-82)/2];
         if(!key || !down(s->stable,bit)) continue;
         if(key>=0xe0 && key<=0xe7) next.modifiers|=1u<<(key-0xe0);
@@ -162,6 +164,14 @@ unsigned lx_input_selftest(void)
     CHECK(s.report.keys[0]==0);
     uint8_t invalid[]={0xe0,0x4c};CHECK(!lx_input_set_custom(&s,invalid) && s.custom_keys[0]==0x4a);
     CHECK(!lx_custom_key_valid(0x45) && !lx_custom_key_valid(0x4f));
+    /* V1 魔改硬件将 F8..F11 在移位寄存器上的连接顺序反转。 */
+    const uint8_t v1_top[]={0x44,0x43,0x42,0x41}; /* bits 8..11 -> F11,F10,F9,F8 */
+    for(unsigned i=0;i<4;i++) {
+        lx_input_init(&s,false);lx_input_set_v1_top_row(&s,true);
+        memset(raw,0xff,sizeof(raw));set(raw,8+i,true);
+        lx_input_scan(&s,raw,1000);lx_input_scan(&s,raw,6000);
+        CHECK(s.report.keys[0]==v1_top[i] && s.report.keys[1]==0);
+    }
 #undef CHECK
     return failures;
 }

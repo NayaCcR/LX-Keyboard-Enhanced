@@ -42,7 +42,7 @@ static const char *TAG = "input_strain";
 #define HX711_POLL_MS 20
 /* Wall-clock timing kept equivalent to former 50 ms poll */
 #define LONG_PRESS_TICKS_DEFAULT 70
-#define PRESS_DEBOUNCE_MS 100
+#define PRESS_DEBOUNCE_MS 200
 #define PRESS_STREAK_TICKS ((PRESS_DEBOUNCE_MS + HX711_POLL_MS - 1) / HX711_POLL_MS)
 #define RELEASE_STREAK_TICKS 10
 #define RELEASE_STREAK_LONG_TICKS 20
@@ -142,7 +142,13 @@ static int32_t strain_span_abs(void)
 
 static int32_t strain_press_threshold(void)
 {
-    return s_pressed_avg;
+    /* 在按下平均值基础上再向按压方向偏移 span 的 1/4，需要更明确的按压才触发，
+     * 降低旋转/轻触导致的误触灵敏度。 */
+    int32_t margin = strain_span_abs() / 4;
+    if (strain_is_inverted()) {
+        return s_pressed_avg - margin;
+    }
+    return s_pressed_avg + margin;
 }
 
 static int32_t strain_release_threshold(void)

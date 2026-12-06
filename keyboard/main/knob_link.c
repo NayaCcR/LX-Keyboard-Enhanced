@@ -95,10 +95,10 @@ static void knob_task(void *arg)
         if(now>=next_power) {
             next_power=now+500000;
             if(board_power_read(&s_mv,&s_ma)==ESP_OK) {
-                battery_led_sample(true,s_mv,s_ma);
+                battery_led_sample(true,s_mv,s_ma,board_battery_percent(),board_battery_charging());
                 uint8_t p[]={s_mv,s_mv>>8,(uint16_t)s_ma,(uint16_t)s_ma>>8};
                 if(ready && send_frame(0x82,p,4)) s_power_written++;
-            } else { s_power_errors++;battery_led_sample(false,0,0); }
+            } else { s_power_errors++;battery_led_sample(false,0,0,0,false); }
         }
         if(ready && now>=next_audio) {
             next_audio=now+1000000;uint8_t sound=user_controls_sound_on();send_frame(0x84,&sound,1);

@@ -18,11 +18,12 @@ typedef struct {
     uint8_t candidate[LX_SCAN_BYTES], stable[LX_SCAN_BYTES];
     uint32_t changed_at[LX_KEY_COUNT];
     lx_key_report_t report;
-    bool extra_keys, fn, ptt, power_preview;
+    bool extra_keys, fn, ptt, power_preview, v1_top_row;
     uint8_t custom_keys[LX_CUSTOM_KEY_COUNT],held_custom_keys[LX_CUSTOM_KEY_COUNT];
 } lx_input_t;
 
 void lx_input_init(lx_input_t *state, bool extra_keys);
+void lx_input_set_v1_top_row(lx_input_t *state, bool v1);
 bool lx_custom_key_valid(uint8_t action);
 bool lx_input_set_custom(lx_input_t *state,const uint8_t actions[LX_CUSTOM_KEY_COUNT]);
 bool lx_input_scan(lx_input_t *state, const uint8_t raw[LX_SCAN_BYTES], uint32_t now_us);

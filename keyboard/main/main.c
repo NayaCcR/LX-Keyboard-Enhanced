@@ -3,8 +3,12 @@
 #include <inttypes.h>
 #include "board.h"
 #include "battery_led.h"
+#include "status_led.h"
 #include "activation_ui.h"
 #include "power_policy.h"
+#include "bsp_rocker.h"
+#include "app_timer.h"
+#include "sle_keys.h"
 #include "bringup_usb.h"
 #include "usb_keys.h"
 #include "input_core.h"
@@ -51,6 +55,25 @@
 static bool s_host;
 static uint8_t s_mode;
 static volatile bool s_switching;
+
+/* 动态扫描频率状态机（魔改：2kHz 活动 → 500/100/5 Hz 空闲降频）。 */
+typedef enum {
+    SCAN_STATE_ACTIVE = 0,
+    SCAN_STATE_IDLE,
+    SCAN_STATE_DEEP_IDLE,
+    SCAN_STATE_SLEEP,
+} scan_state_t;
+#define SCAN_PERIOD_ACTIVE_US     500       /* 2000 Hz */
+#define SCAN_PERIOD_IDLE_US       2000      /* 500 Hz */
+#define SCAN_PERIOD_DEEP_IDLE_US  10000     /* 100 Hz */
+#define SCAN_PERIOD_SLEEP_US      200000    /* 5 Hz */
+#define IDLE_US_TO_IDLE           30000000LL
+#define IDLE_US_TO_DEEP_IDLE      90000000LL
+#define IDLE_US_TO_SLEEP          300000000LL
+
+/* 摇杆开关：0=屏蔽摇杆(不初始化、不读方向)，1=启用摇杆。 */
+#define ROCKER_ENABLED 0
+
 static lx_key_report_t s_test_report;
 static bool s_test_physical;
 static int64_t s_test_until;
@@ -64,15 +87,15 @@ static TaskHandle_t s_load_task;
 static QueueHandle_t s_modes;
 static esp_err_t request_mode(uint8_t mode)
 {
-    if(mode>3 && mode!=254 && mode!=255) return ESP_ERR_NOT_SUPPORTED;
+    if(mode>4 && mode!=254 && mode!=255) return ESP_ERR_NOT_SUPPORTED;
     if(power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
-    if(mode<=3) power_policy_activity();
+    if(mode<=4) power_policy_activity();
     return s_modes && xQueueOverwrite(s_modes,&mode)==pdTRUE?ESP_OK:ESP_ERR_INVALID_STATE;
 }
 static esp_err_t request_shutdown(void) { return request_mode(254); }
 static esp_err_t knob_command(uint8_t type,const uint8_t *p,size_t n)
 {
-    if(type==0x10 && n==3 && p[0]<=3) return request_mode(p[0]);
+    if(type==0x10 && n==3 && p[0]<=4) return request_mode(p[0]);
     return user_controls_command(type,p,n);
 }
 static volatile bool s_load_stop;
@@ -146,6 +169,7 @@ static void keyboard_submit(const lx_key_report_t *report,uint32_t sequence,int6
     if(s_mode==1) ble_keys_submit(report,sequence,event_us);
     else if(s_mode==2) wifi_keys_submit(report,sequence,event_us);
     else if(s_mode==3) radio_keys_submit(report,sequence,event_us);
+    else if(s_mode==4) sle_keys_submit(report,sequence,event_us);
     else usb_keys_submit(report,sequence,event_us);
 }
 static void ime_cancel(int64_t event_us)
@@ -158,17 +182,36 @@ static bool text_output_room(bool *pending)
     if(s_mode==1) return ble_keys_text_room(pending);
     if(s_mode==2) return wifi_keys_text_room(pending);
     if(s_mode==3) return radio_keys_text_room(pending);
+    if(s_mode==4) return sle_keys_text_room(pending);
     return usb_keys_text_room(pending);
+}
+static uint8_t rocker_usage(rocker_dir_t dir)
+{
+    switch(dir) {
+        case ROCKER_UP:    return 0x4C; /* Delete */
+        case ROCKER_DOWN:  return 0x35; /* Grave ` */
+        case ROCKER_LEFT:  return 0x50; /* Left Arrow */
+        case ROCKER_RIGHT: return 0x4F; /* Right Arrow */
+        default:           return 0;
+    }
 }
 
 static void scan_task(void *arg)
 {
     (void)arg;
-    TickType_t next=xTaskGetTickCount();
+    scan_state_t scan_state=SCAN_STATE_ACTIVE;
+    int64_t last_activity_us=esp_timer_get_time();
     int64_t previous=0;
     uint8_t raw[BOARD_SCAN_BYTES];
     lx_input_t input;
+    /* 开机预热：丢弃前几次扫描，避免 74HC165 移位寄存器上电初值不稳，
+     * 导致开机瞬间误判按键按下（表现为自动触发 Delete 等删除键）。 */
+    for (unsigned i = 0; i < 20; i++) {
+        board_scan(raw);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
     lx_input_init(&input,true); /* FPC9: six switches at raw bits 82..87. */
+    lx_input_set_v1_top_row(&input, board_hw_version()==BOARD_HW_V1_SW6224);
     bool last_power_preview=false,last_ptt_activity=false;
     lx_key_report_t last={0};
     uint32_t sequence=0;
@@ -177,8 +220,10 @@ static void scan_task(void *arg)
     int64_t unicode_next=0;
     bool automatic_pending=false;
     uint16_t last_consumer=0;
+    bool rocker_active=false;
     while(1) {
         const int64_t begin=esp_timer_get_time();
+        rocker_active=false;
         esp_err_t result=board_scan(raw);
         const uint32_t duration=(uint32_t)(esp_timer_get_time()-begin);
         uint32_t gap=previous?(uint32_t)(begin-previous):0;
@@ -198,17 +243,39 @@ static void scan_task(void *arg)
             power_policy_button((raw[69/8] & (0x80u>>(69%8)))==0);
             uint8_t custom[2];custom_keys_get(custom);lx_input_set_custom(&input,custom);
             bool key_changed=lx_input_scan(&input,raw,(uint32_t)begin);
+            /* V1 硬件：按住右自定义键(bit 84)让旋钮进入下载模式(GPIO45 拉低)，
+             * 用于串口烧录旋钮；松开回到键盘控制模式。 */
+            if (board_hw_version() == BOARD_HW_V1_SW6224) {
+                board_knob_comm_ctrl((raw[10] & 0x08) ? 1 : 0);
+            }
             if(key_changed || input.report.modifiers || input.report.keys[0] || input.ptt || input.power_preview ||
                input.ptt!=last_ptt_activity || input.power_preview!=last_power_preview) power_policy_activity();
             last_ptt_activity=input.ptt;
         }
-        if(result==ESP_OK && s_mode!=4 && !s_switching) {
+        if(result==ESP_OK && !s_switching) {
             voice_ptt(input.ptt);
             if(input.power_preview!=last_power_preview) {
                 last_power_preview=input.power_preview;
                 knob_power_preview(input.power_preview);
             }
             lx_key_report_t report=input.report;
+#if ROCKER_ENABLED
+            if (board_hw_version() == BOARD_HW_V1_SW6224) {
+                uint8_t rocker_key = rocker_usage(bsp_rocker_read());
+                rocker_active = (rocker_key != 0);
+                if (rocker_key) {
+                    bool present = false;
+                    for (unsigned i = 0; i < 6; i++) {
+                        if (report.keys[i] == rocker_key) present = true;
+                    }
+                    if (!present) {
+                        for (unsigned i = 0; i < 6; i++) {
+                            if (!report.keys[i]) { report.keys[i] = rocker_key; break; }
+                        }
+                    }
+                }
+            }
+#endif
             uint32_t test_sequence=0;
             bool cancel_output=false,cancel_ime=false;
             /* Automatic text uses a shallow queue and never blocks key scan.
@@ -273,6 +340,7 @@ static void scan_task(void *arg)
                 if(s_mode==1) ble_keys_cancel_pending();
                 else if(s_mode==2) wifi_keys_cancel_pending();
                 else if(s_mode==3) radio_keys_cancel_pending();
+                else if(s_mode==4) sle_keys_cancel_pending();
                 else usb_keys_cancel_pending();
             }
             if(cancel_ime) ime_cancel(begin);
@@ -297,7 +365,28 @@ static void scan_task(void *arg)
             s_stats.gap_buckets[bucket>40?40:bucket]++;
         }
         portEXIT_CRITICAL(&s_lock);
-        vTaskDelayUntil(&next,1);
+        /* 动态扫描频率：有按键/摇杆活动保持 2kHz，空闲逐步降到 5Hz。 */
+        bool active = input.report.modifiers || input.report.keys[0] || rocker_active;
+        if (active) {
+            last_activity_us = begin;
+            if (scan_state != SCAN_STATE_ACTIVE) {
+                scan_state = SCAN_STATE_ACTIVE;
+                app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US);
+            }
+        } else {
+            int64_t idle_us = begin - last_activity_us;
+            scan_state_t target;
+            uint32_t period_us;
+            if (idle_us >= IDLE_US_TO_SLEEP)        { target = SCAN_STATE_SLEEP;      period_us = SCAN_PERIOD_SLEEP_US; }
+            else if (idle_us >= IDLE_US_TO_DEEP_IDLE) { target = SCAN_STATE_DEEP_IDLE; period_us = SCAN_PERIOD_DEEP_IDLE_US; }
+            else if (idle_us >= IDLE_US_TO_IDLE)      { target = SCAN_STATE_IDLE;      period_us = SCAN_PERIOD_IDLE_US; }
+            else                                      { target = SCAN_STATE_ACTIVE;    period_us = SCAN_PERIOD_ACTIVE_US; }
+            if (scan_state != target) {
+                scan_state = target;
+                app_timer_set_period_us(period_us);
+            }
+        }
+        keyboard_timer_wait_scan(500);
     }
 }
 static void consumer_input(uint16_t usage)
@@ -307,6 +396,7 @@ static void consumer_input(uint16_t usage)
     if(s_mode==1) ble_consumer_submit(usage);
     else if(s_mode==2) wifi_consumer_submit(usage);
     else if(s_mode==3) radio_consumer_submit(usage);
+    else if(s_mode==4) sle_consumer_submit(usage);
     else if(s_mode==0) usb_consumer_submit(usage);
 }
 static void mouse_input(const lx_mouse_sample_t *sample)
@@ -316,6 +406,7 @@ static void mouse_input(const lx_mouse_sample_t *sample)
     if(s_mode==1) ble_mouse_submit(sample);
     else if(s_mode==2) wifi_mouse_submit(sample);
     else if(s_mode==3) radio_mouse_submit(sample);
+    else if(s_mode==4) sle_mouse_submit(sample);
     else if(s_mode==0) usb_mouse_submit(sample);
 }
 static void host_packet(const lx_packet_t *packet,void *arg)
@@ -359,7 +450,7 @@ static void print_scan(void)
 }
 static void change_mode(uint8_t mode)
 {
-    if(mode>3) return;
+    if(mode>4) return;
     nvs_handle_t handle;
     esp_err_t result=nvs_open("lx_dev",NVS_READWRITE,&handle);
     if(result==ESP_OK) {
@@ -380,8 +471,9 @@ static void change_mode(uint8_t mode)
         if(s_mode==1) { ble_keys_cancel_pending();ble_mouse_submit(&release);ble_consumer_submit(0); }
         else if(s_mode==2) { wifi_keys_cancel_pending();wifi_mouse_submit(&release);wifi_consumer_submit(0); }
         else if(s_mode==3) { radio_keys_cancel_pending();radio_mouse_submit(&release);radio_consumer_submit(0); }
+        else if(s_mode==4) { sle_keys_cancel_pending(); }
         else if(!s_host) { usb_keys_cancel_pending();usb_mouse_submit(&release);usb_consumer_submit(0); }
-        if(composing && s_mode<4) ime_cancel(esp_timer_get_time());
+        if(composing && s_mode<=4) ime_cancel(esp_timer_get_time());
         board_audio_stop(); vTaskDelay(pdMS_TO_TICKS(100)); esp_restart();
     }
 }
@@ -400,11 +492,13 @@ static void mode_task(void *arg)
             if(s_mode==1) { ble_keys_cancel_pending();ble_mouse_submit(&mouse_release);ble_consumer_submit(0); }
             else if(s_mode==2) { wifi_keys_cancel_pending();wifi_mouse_submit(&mouse_release);wifi_consumer_submit(0); }
             else if(s_mode==3) { radio_keys_cancel_pending();radio_mouse_submit(&mouse_release);radio_consumer_submit(0); }
+            else if(s_mode==4) { sle_keys_cancel_pending(); }
             else if(!s_host) { usb_keys_cancel_pending();usb_mouse_submit(&mouse_release);usb_consumer_submit(0); }
-            if(s_mode<4) keyboard_submit(&release,0,esp_timer_get_time());
+            if(s_mode<=4) keyboard_submit(&release,0,esp_timer_get_time());
             for(unsigned i=0;i<500 && !voice_audio_stopped();i++) vTaskDelay(pdMS_TO_TICKS(10));
             board_lights_off();vTaskDelay(pdMS_TO_TICKS(100));
             if(s_mode==1) ble_keys_shutdown();
+            if(s_mode==4) sle_keys_shutdown();
             esp_wifi_stop();
             printf("LX_POWER latch_release audio_stopped=%u gpio39=1 gpio45=0\n",voice_audio_stopped());
             fflush(stdout);uart_wait_tx_done(UART_NUM_0,pdMS_TO_TICKS(200));
@@ -449,13 +543,19 @@ void app_main(void)
     device_setup_init(false);
     custom_keys_init();
     lighting_settings_init();
-    if(s_mode>3) s_mode=0;
+    if(s_mode>4) s_mode=0;
     ESP_ERROR_CHECK(link_control_start(false,s_mode));
     /* Wi-Fi -> PC bypasses this generator. Keep the receiver HID route at
      * its original rate: sustained fast TCP VUC tests were not reliable. */
     if(s_mode==2) { s_text_interval_us=12000;s_text_gap_us=0; }
     s_host=s_mode!=0;
     ESP_ERROR_CHECK(board_init(s_host));
+#if ROCKER_ENABLED
+    if (board_hw_version() == BOARD_HW_V1_SW6224) {
+        bsp_rocker_init();
+    }
+#endif
+    status_led_set_mode(s_mode);
     ESP_ERROR_CHECK(board_audio_setup());
     s_modes=xQueueCreate(1,1);
     power_policy_init(s_mode,request_shutdown);
@@ -478,6 +578,7 @@ void app_main(void)
     if(s_mode==3) ESP_ERROR_CHECK(radio_keys_start(false));
     if(s_mode==1) ESP_ERROR_CHECK(ble_keys_start());
     if(s_mode==2) ESP_ERROR_CHECK(wifi_keys_start(false));
+    if(s_mode==4) ESP_ERROR_CHECK(sle_keys_start());
     if(s_mode==0 || (s_mode==1 && network_profile_present())) {
         /* Voice still needs the router when input uses USB or BLE. */
         network_auto_retry(true);
@@ -485,6 +586,7 @@ void app_main(void)
     }
     voice_set_text_handler(voice_text_request,text_busy,voice_text_cancel);
     ESP_ERROR_CHECK(voice_capture_start());
+    ESP_ERROR_CHECK(app_timer_init_us(SCAN_PERIOD_ACTIVE_US));
     if(xTaskCreatePinnedToCore(scan_task,"key_scan",4096,NULL,12,NULL,1)!=pdPASS) abort();
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,512,0,0,NULL,0));
     uart_vfs_dev_use_driver(UART_NUM_0);
@@ -706,6 +808,7 @@ void app_main(void)
         else if(!strcmp(line,"mode now") && !s_load_task) change_mode(3);
         else if(!strcmp(line,"mode ble") && !s_load_task) change_mode(1);
         else if(!strcmp(line,"mode wifi") && !s_load_task) change_mode(2);
+        else if(!strcmp(line,"mode sle") && !s_load_task) change_mode(4);
         else info();
         fflush(stdout);
     }

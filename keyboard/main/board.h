@@ -6,6 +6,10 @@
 #include "hid_mouse.h"
 
 #define BOARD_SCAN_BYTES 11
+typedef enum {
+    BOARD_HW_V0_INA219 = 0,   /* 原版硬件：INA219 电量计 */
+    BOARD_HW_V1_SW6224 = 1,   /* 魔改硬件：SW6224 电源管理芯片 */
+} board_hw_version_t;
 enum {
     PIN_POWER=45, PIN_KNOB_POWER=39, PIN_USB_MODE=4, PIN_USB_SD_EN=6, PIN_FN=9,
     PIN_SCAN_PL=3, PIN_SCAN_CE=7, PIN_SCAN_CLK=12, PIN_SCAN_MISO=13,
@@ -23,6 +27,7 @@ esp_err_t board_knob_power(bool on);
 bool board_knob_powered(void);
 int board_knob_write(const void *data,size_t size);
 int board_knob_power_level(void);
+void board_knob_comm_ctrl(uint8_t mode);
 void board_led_test(void);
 void board_side_led_tick(void);
 void board_side_led_stats(void);
@@ -30,6 +35,10 @@ esp_err_t board_led_rgb(uint8_t r,uint8_t g,uint8_t b,uint8_t battery_v);
 esp_err_t board_lights_off(void);
 void board_power_off(void);
 esp_err_t board_power_read(uint16_t *mv,int16_t *ma);
+uint8_t board_battery_percent(void);
+bool board_battery_charging(void);
+board_hw_version_t board_hw_version(void);
+i2c_master_bus_handle_t board_power_bus(void);
 unsigned board_audio_level(void);
 void board_audio_stats(void);
 esp_err_t board_audio_setup(void);
