@@ -3,6 +3,7 @@
 #include "battery_led.h"
 #include "battery_policy.h"
 #include "board.h"
+#include "bringup_usb.h"
 #include "lx_protocol.h"
 #include "nvs.h"
 #include "esp_timer.h"
@@ -20,6 +21,7 @@ static struct {
     uint32_t applied_generation;
     uint32_t display_serial,applied_display;
     uint32_t low_serial,applied_low;
+    uint32_t palette_serial,applied_palette;
     uint8_t low_percent;
     bool percent_blocked;
     uint16_t applied_load;
@@ -33,20 +35,68 @@ static unsigned level(uint16_t mv)
 {
     return (mv>=3600)+(mv>=3750)+(mv>=3900)+(mv>=4050);
 }
-/* 电量灯颜色（魔改移植自旧版 app_led.c）：绿/黄/红 + 充电闪烁。 */
-#define BATTERY_LED_GREEN       0x002900
-#define BATTERY_LED_YELLOW      0x292900
-#define BATTERY_LED_BLUE        0x000029
-#define BATTERY_LED_RED         0x290000
-#define BATTERY_BLINK_PERIOD_MS 1500
-/* 电量分档：>80 绿、(50,80] 黄、(20,50] 蓝、(10,20] 红、<=10 全灭。 */
-static uint32_t battery_color(uint8_t percent)
+/* 电量条 7 色可定制调色板（来自清秋）：
+ * slot 0..4 = >=80% / >=60% / >=40% / >=20% / >=10% 档位色；
+ * slot 5    = 已跌破阈值的没电色；
+ * slot 6    = USB 挂载或充电中的统一颜色。 */
+#define BATTERY_PALETTE_SLOTS 7
+static uint8_t s_palette[BATTERY_PALETTE_SLOTS][3]={
+    {0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},
+    {0x29,0x00,0x00},{0x00,0x29,0x00}
+};
+static bool s_palette_dirty;
+void battery_led_palette_init(void)
 {
-    if(percent>80) return BATTERY_LED_GREEN;
-    if(percent>50) return BATTERY_LED_YELLOW;
-    if(percent>20) return BATTERY_LED_BLUE;
-    if(percent>10) return BATTERY_LED_RED;
-    return 0;
+    nvs_handle_t h;uint8_t saved[BATTERY_PALETTE_SLOTS*3];
+    if(nvs_open("lx_dev",NVS_READONLY,&h)==ESP_OK) {
+        size_t size=sizeof(saved);
+        if(nvs_get_blob(h,"batt_pal",saved,&size)==ESP_OK && size==sizeof(saved)) {
+            portENTER_CRITICAL(&s_lock);
+            memcpy(s_palette,saved,sizeof(saved));
+            s.palette_serial++;
+            portEXIT_CRITICAL(&s_lock);
+        }
+        nvs_close(h);
+    }
+}
+/* 控制任务栈较小，仅更新内存并标记脏与刷新序号，交由灯光任务统一写 NVS。 */
+void battery_led_palette_set(unsigned slot,const uint8_t rgb[3])
+{
+    if(slot>=BATTERY_PALETTE_SLOTS || !rgb) return;
+    portENTER_CRITICAL(&s_lock);
+    if(memcmp(s_palette[slot],rgb,3)) {
+        memcpy(s_palette[slot],rgb,3);
+        s_palette_dirty=true;
+        s.palette_serial++;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+bool battery_led_palette_dirty(void)
+{
+    portENTER_CRITICAL(&s_lock);bool dirty=s_palette_dirty;portEXIT_CRITICAL(&s_lock);return dirty;
+}
+void battery_led_palette_save(void)
+{
+    uint8_t saved[BATTERY_PALETTE_SLOTS*3];
+    portENTER_CRITICAL(&s_lock);
+    if(!s_palette_dirty) { portEXIT_CRITICAL(&s_lock);return; }
+    memcpy(saved,s_palette,sizeof(saved));
+    s_palette_dirty=false;
+    portEXIT_CRITICAL(&s_lock);
+    nvs_handle_t h;
+    if(nvs_open("lx_dev",NVS_READWRITE,&h)!=ESP_OK) {
+        portENTER_CRITICAL(&s_lock);s_palette_dirty=true;portEXIT_CRITICAL(&s_lock);
+        return;
+    }
+    bool ok=nvs_set_blob(h,"batt_pal",saved,sizeof(saved))==ESP_OK && nvs_commit(h)==ESP_OK;
+    nvs_close(h);
+    if(!ok) { portENTER_CRITICAL(&s_lock);s_palette_dirty=true;portEXIT_CRITICAL(&s_lock); }
+}
+bool battery_led_palette_get(unsigned slot,uint8_t rgb[3])
+{
+    if(slot>=BATTERY_PALETTE_SLOTS || !rgb) return false;
+    portENTER_CRITICAL(&s_lock);memcpy(rgb,s_palette[slot],3);portEXIT_CRITICAL(&s_lock);
+    return true;
 }
 bool battery_led_protection_enabled(void)
 {
@@ -107,19 +157,40 @@ void battery_led_display_save(void)
     portEXIT_CRITICAL(&s_lock);
     if(dirty && !display_store(enabled)) { portENTER_CRITICAL(&s_lock);s.display_dirty=true;portEXIT_CRITICAL(&s_lock); }
 }
+/* <=10% 且未连接 USB / 未充电时进入低电量截止模式，熄灭整机所有灯光（来自清秋）。 */
+bool battery_led_low_cutoff(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool cutoff=s.valid && s.percent<=10 && !s.charging && !bringup_usb_mounted();
+    portEXIT_CRITICAL(&s_lock);
+    return cutoff;
+}
 static void overlay(uint8_t pixels[BOARD_LED_COUNT][3],bool valid,uint8_t percent,bool charging,bool blocked)
 {
-    (void)charging; /* 充电中也不闪烁，颜色只跟电量档位走。 */
-    if(blocked){memset(pixels,0,BOARD_LED_COUNT*3);return;}
-    /* 10 颗电量灯，每颗代表 10%；<=10% 全灭；从 94 往 85 方向点亮。 */
-    unsigned lit=valid?((unsigned)percent+5)/10:0;
-    if(lit>BATTERY_LED_COUNT)lit=BATTERY_LED_COUNT;
-    if(percent<=10)lit=0;
-    uint32_t c=battery_color(percent);
+    bool usb=charging || bringup_usb_mounted();
+    if(blocked || (valid && percent<=10 && !usb)){memset(pixels,0,BOARD_LED_COUNT*3);return;}
+    /* 采样无效时熄灭电量条，避免误报没电色。 */
+    if(!valid){memset(pixels[BATTERY_LED_FIRST],0,BATTERY_LED_COUNT*3);return;}
+    uint8_t pal[BATTERY_PALETTE_SLOTS][3];
+    portENTER_CRITICAL(&s_lock);memcpy(pal,s_palette,sizeof(pal));portEXIT_CRITICAL(&s_lock);
+    if(usb){
+        for(unsigned i=0;i<BATTERY_LED_COUNT;i++){
+            uint8_t *p=pixels[BATTERY_LED_FIRST+BATTERY_LED_COUNT-1-i];
+            p[0]=pal[6][0];p[1]=pal[6][1];p[2]=pal[6][2];
+        }
+        return;
+    }
+    unsigned band=0;
+    if(percent>=80) band=0;
+    else if(percent>=60) band=1;
+    else if(percent>=40) band=2;
+    else if(percent>=20) band=3;
+    else band=4;
     for(unsigned i=0;i<BATTERY_LED_COUNT;i++){
-        uint32_t value=i<lit?c:0;
+        unsigned threshold=100-(unsigned)i*10;
+        const uint8_t *c=(percent>=threshold)?pal[band]:pal[5];
         uint8_t *p=pixels[BATTERY_LED_FIRST+BATTERY_LED_COUNT-1-i];
-        p[0]=(value>>16)&0xFF;p[1]=(value>>8)&0xFF;p[2]=value&0xFF;
+        p[0]=c[0];p[1]=c[1];p[2]=c[2];
     }
 }
 void battery_led_sample(bool valid,uint16_t mv,int16_t raw_ma,uint8_t percent,bool charging)
@@ -145,7 +216,9 @@ void battery_led_tick(bool awake,uint32_t setting,uint16_t peak_load)
 bool battery_led_refresh_needed(void)
 {
     portENTER_CRITICAL(&s_lock);
-    bool needed=s_policy.generation!=s.applied_generation || s.output!=ESP_OK || s.display_serial!=s.applied_display || s.low_serial!=s.applied_low;
+    bool needed=s_policy.generation!=s.applied_generation || s.output!=ESP_OK ||
+        s.display_serial!=s.applied_display || s.low_serial!=s.applied_low ||
+        s.palette_serial!=s.applied_palette;
     portEXIT_CRITICAL(&s_lock);return needed;
 }
 bool battery_led_blocked(void)
@@ -194,6 +267,7 @@ void battery_led_result(esp_err_t result,const battery_led_frame_t *frame)
         s.other_lit=frame->other_lit;s.applied_load=frame->load;s.applied_generation=frame->generation;
         s.applied_display=s.display_serial;
         s.applied_low=s.low_serial;
+        s.applied_palette=s.palette_serial;
         memcpy(s.pixels,frame->pixels,sizeof(s.pixels));
     } else s.frame_errors++;
     portEXIT_CRITICAL(&s_lock);
@@ -256,34 +330,35 @@ void battery_led_stats(void)
 unsigned battery_led_selftest(void)
 {
     unsigned errors=battery_policy_selftest();
-    /* 颜色分档：>80 绿、(50,80] 黄、(20,50] 蓝、(10,20] 红、<=10 全灭。 */
-    const uint8_t pct[]={0,10,11,20,21,50,51,80,81,100};
-    const uint32_t expected_color[]={0,0,BATTERY_LED_RED,BATTERY_LED_RED,BATTERY_LED_BLUE,
-        BATTERY_LED_BLUE,BATTERY_LED_YELLOW,BATTERY_LED_YELLOW,BATTERY_LED_GREEN,BATTERY_LED_GREEN};
-    for(unsigned i=0;i<sizeof(pct)/sizeof(pct[0]);i++)
-        if(battery_color(pct[i])!=expected_color[i]) errors++;
-    /* 非充电态：从 94 往 85 方向点亮 lit 颗，区外像素（84、95）不触碰。 */
+    uint8_t probe_rgb[3]={0};
+    if(!battery_led_palette_get(0,probe_rgb) || battery_led_palette_get(BATTERY_PALETTE_SLOTS,probe_rgb)) errors++;
+    uint8_t pal[BATTERY_PALETTE_SLOTS][3];
+    portENTER_CRITICAL(&s_lock);memcpy(pal,s_palette,sizeof(pal));portEXIT_CRITICAL(&s_lock);
+    /* 非充电态 60%：band=1，未跌破阈值显示 pal[1]，已跌破显示 pal[5]，区外像素（84、95）不触碰。 */
     uint8_t pixels[BOARD_LED_COUNT][3];memset(pixels,17,sizeof(pixels));
-    overlay(pixels,true,60,false,false);
-    unsigned lit60=(60+5)/10;
-    for(unsigned p=0;p<BOARD_LED_COUNT;p++) {
-        bool in_bar=(p>=BATTERY_LED_FIRST && p<BATTERY_LED_FIRST+BATTERY_LED_COUNT);
-        uint32_t expect=0x111111;
-        if(in_bar) {
-            unsigned rank=BATTERY_LED_FIRST+BATTERY_LED_COUNT-1-p;
-            expect=(rank<lit60)?battery_color(60):0;
+    if(!bringup_usb_mounted()) {
+        overlay(pixels,true,60,false,false);
+        for(unsigned i=0;i<BATTERY_LED_COUNT;i++) {
+            unsigned threshold=100-(unsigned)i*10;
+            const uint8_t *c=(60>=threshold)?pal[1]:pal[5];
+            const uint8_t *p=pixels[BATTERY_LED_FIRST+BATTERY_LED_COUNT-1-i];
+            if(p[0]!=c[0] || p[1]!=c[1] || p[2]!=c[2]) errors++;
         }
-        if(pixels[p][0]!=((expect>>16)&0xFF) || pixels[p][1]!=((expect>>8)&0xFF) || pixels[p][2]!=(expect&0xFF)) errors++;
+        if(pixels[BATTERY_LED_FIRST-1][0]!=17 || pixels[BATTERY_LED_FIRST+BATTERY_LED_COUNT][0]!=17) errors++;
+        /* <=10% 非 USB/非充电：整条熄灭。 */
+        memset(pixels,17,sizeof(pixels));overlay(pixels,true,10,false,false);
+        for(unsigned p=0;p<BOARD_LED_COUNT;p++)
+            for(unsigned c=0;c<3;c++) if(pixels[p][c]) errors++;
     }
-    /* 充电不改变任何像素：与放电完全一致，不闪烁。 */
+    /* 充电中：10 颗统一显示充电中颜色（slot 6）。 */
     uint8_t charged[BOARD_LED_COUNT][3];memset(charged,17,sizeof(charged));
     overlay(charged,true,60,true,false);
-    if(memcmp(charged,pixels,sizeof(pixels))) errors++;
-    /* 无效采样与 <=10%：电量条熄灭。 */
+    for(unsigned i=0;i<BATTERY_LED_COUNT;i++) {
+        const uint8_t *p=charged[BATTERY_LED_FIRST+BATTERY_LED_COUNT-1-i];
+        if(p[0]!=pal[6][0] || p[1]!=pal[6][1] || p[2]!=pal[6][2]) errors++;
+    }
+    /* 无效采样：电量条熄灭。 */
     memset(pixels,17,sizeof(pixels));overlay(pixels,false,60,false,false);
-    for(unsigned i=0;i<BATTERY_LED_COUNT;i++)
-        for(unsigned c=0;c<3;c++) if(pixels[BATTERY_LED_FIRST+i][c]) errors++;
-    memset(pixels,17,sizeof(pixels));overlay(pixels,true,10,false,false);
     for(unsigned i=0;i<BATTERY_LED_COUNT;i++)
         for(unsigned c=0;c<3;c++) if(pixels[BATTERY_LED_FIRST+i][c]) errors++;
     /* blocked（低电压关闭）：全部像素清零。 */

@@ -16,6 +16,8 @@ pub const KIND_KEYBOARD: u8 = 1;
 pub const KIND_HELLO: u8 = 7;
 #[cfg(test)]
 pub const KIND_TEXT: u8 = 10;
+pub const KIND_CONTROL: u8 = 12;
+pub const KIND_CONTROL_REPLY: u8 = 13;
 pub const KIND_CUSTOM_KEYS: u8 = 18;
 pub const KIND_CUSTOM_KEYS_REPLY: u8 = 19;
 pub const KIND_LIGHTING: u8 = 20;

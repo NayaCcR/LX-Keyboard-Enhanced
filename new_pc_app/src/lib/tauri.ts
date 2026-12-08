@@ -203,6 +203,80 @@ export interface PowerSettingsState {
   lowBatteryPercent: number;
 }
 
+export interface BatteryPaletteState {
+  /** 7 slots of `[r, g, b]` (`0..=255`): 0..4 档位色, 5 没电色, 6 充电中 */
+  slots: [number, number, number][];
+}
+
+export const DEFAULT_BATTERY_PALETTE: ReadonlyArray<[number, number, number]> = [
+  [0x00, 0x29, 0x00],
+  [0x00, 0x29, 0x00],
+  [0x00, 0x29, 0x00],
+  [0x00, 0x29, 0x00],
+  [0x00, 0x29, 0x00],
+  [0x29, 0x00, 0x00],
+  [0x00, 0x29, 0x00],
+];
+
+export const BATTERY_PALETTE_SLOT_META: ReadonlyArray<{
+  slot: number;
+  label: string;
+  hint: string;
+}> = [
+  { slot: 0, label: "≥ 80%", hint: "高电量档位色（80%～100%）" },
+  { slot: 1, label: "≥ 60%", hint: "中高电量档位色（60%～79%）" },
+  { slot: 2, label: "≥ 40%", hint: "中等电量档位色（40%～59%）" },
+  { slot: 3, label: "≥ 20%", hint: "偏低电量档位色（20%～39%）" },
+  { slot: 4, label: "≥ 10%", hint: "告警电量档位色（11%～19%）" },
+  { slot: 5, label: "没电色", hint: "已跌破对应刻度灯珠显示色（设为 #000000 可熄灭跌破段）" },
+  { slot: 6, label: "充电中", hint: "连接电脑 USB 或充电时 10 颗电量灯统一显示色" },
+];
+
+export type MusicRouteChoice = "auto" | "usb" | "ble" | "wifi" | "espnow";
+
+export interface MusicReactiveParams {
+  deviceId: string | null;
+  route: MusicRouteChoice;
+  gain: number;
+  basePct: number;
+  radiusHalfKey: number;
+  hueShiftDeg: number;
+  spectrumDir: number;
+  adaptiveAgc: boolean;
+}
+
+export interface AudioLoopbackDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface MusicTelemetryEvent {
+  running: boolean;
+  phase: "stopped" | "connecting" | "streaming" | "paused" | "error" | string;
+  activeRouteLabel: string | null;
+  audioDeviceName: string | null;
+  level: number;
+  bands: [number, number, number, number, number, number, number, number];
+  message: string;
+}
+
+export interface MusicReactiveSnapshot {
+  params: MusicReactiveParams;
+  telemetry: MusicTelemetryEvent;
+}
+
+export const DEFAULT_MUSIC_REACTIVE_PARAMS: MusicReactiveParams = {
+  deviceId: null,
+  route: "auto",
+  gain: 1.0,
+  basePct: 12,
+  radiusHalfKey: 10,
+  hueShiftDeg: 30,
+  spectrumDir: 0,
+  adaptiveAgc: true,
+};
+
 export interface LightingModeOption {
   mode: number;
   label: string;
@@ -477,6 +551,45 @@ export function hsvToRgb(hue: number, saturation: number, value = 255): [number,
     Math.round(Math.max(0, Math.min(255, g * 255))),
     Math.round(Math.max(0, Math.min(255, b * 255))),
   ];
+}
+
+export function rgbToHsv([rIn, gIn, bIn]: readonly [number, number, number]): {
+  hue: number;
+  saturation: number;
+  value: number;
+} {
+  const r = Math.max(0, Math.min(255, rIn)) / 255;
+  const g = Math.max(0, Math.min(255, gIn)) / 255;
+  const b = Math.max(0, Math.min(255, bIn)) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === r) {
+      h = ((g - b) / d) % 6;
+    } else if (max === g) {
+      h = (b - r) / d + 2;
+    } else {
+      h = (r - g) / d + 4;
+    }
+    h /= 6;
+    if (h < 0) h += 1;
+  }
+  const s = max <= 1e-6 ? 0 : d / max;
+  return {
+    hue: Math.round(h * 255) & 255,
+    saturation: Math.round(s * 255),
+    value: Math.round(max * 255),
+  };
+}
+
+export function rgbToHex([r, g, b]: readonly [number, number, number]): string {
+  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+  return `#${clamp(r).toString(16).padStart(2, "0")}${clamp(g)
+    .toString(16)
+    .padStart(2, "0")}${clamp(b).toString(16).padStart(2, "0")}`.toUpperCase();
 }
 
 export function hsvToHex(hue: number, saturation: number, value = 255): string {
@@ -832,4 +945,45 @@ export async function flashDeviceFirmware(input: FlashJobInput): Promise<FlashJo
   return invokeDesktop<FlashJobResult>("flash_device_firmware", {
     input,
   });
+}
+
+export async function readBatteryPalette(port?: string | null): Promise<BatteryPaletteState> {
+  return invokeDesktop<BatteryPaletteState>("read_battery_palette", {
+    port: port ?? null,
+  });
+}
+
+export async function saveBatteryPalette(params: {
+  port?: string | null;
+  desired: BatteryPaletteState;
+}): Promise<BatteryPaletteState> {
+  return invokeDesktop<BatteryPaletteState>("save_battery_palette", {
+    port: params.port ?? null,
+    desired: params.desired,
+  });
+}
+
+export async function listAudioLoopbackDevices(): Promise<AudioLoopbackDevice[]> {
+  if (!isTauriRuntime()) return [];
+  return invokeDesktop<AudioLoopbackDevice[]>("list_audio_loopback_devices");
+}
+
+export async function getMusicReactiveState(): Promise<MusicReactiveSnapshot> {
+  return invokeDesktop<MusicReactiveSnapshot>("get_music_reactive_state");
+}
+
+export async function startMusicReactive(
+  params: MusicReactiveParams
+): Promise<MusicReactiveSnapshot> {
+  return invokeDesktop<MusicReactiveSnapshot>("start_music_reactive", { params });
+}
+
+export async function updateMusicReactiveParams(
+  params: MusicReactiveParams
+): Promise<MusicReactiveSnapshot> {
+  return invokeDesktop<MusicReactiveSnapshot>("update_music_reactive_params", { params });
+}
+
+export async function stopMusicReactive(): Promise<MusicReactiveSnapshot> {
+  return invokeDesktop<MusicReactiveSnapshot>("stop_music_reactive");
 }

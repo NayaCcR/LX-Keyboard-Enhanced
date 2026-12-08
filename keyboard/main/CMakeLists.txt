@@ -15,6 +15,7 @@ set(LX_MAIN_SRCS
     "bsp_rocker.c"
     "app_timer.c"
     "sle_keys.c"
+    "keypad_link.c"
     "lx_v3.c"
 )
 

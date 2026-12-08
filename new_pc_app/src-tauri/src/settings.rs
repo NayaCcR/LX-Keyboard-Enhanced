@@ -1,4 +1,5 @@
-//! Custom keys (18/19) and Power policy (22/23) read/save with readback verification over USB CDC.
+//! Custom keys (18/19), Power policy (22/23), and 7-slot Battery LED Palette (CONTROL op 36/37, 来自清秋)
+//! read/save with readback verification over USB CDC.
 
 use std::time::Duration;
 
@@ -6,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::device::{is_device_present, resolve_keyboard_usb, UsbDevice};
 use crate::protocol::{
-    KIND_CUSTOM_KEYS, KIND_CUSTOM_KEYS_REPLY, KIND_POWER, KIND_POWER_REPLY,
+    KIND_CONTROL, KIND_CONTROL_REPLY, KIND_CUSTOM_KEYS, KIND_CUSTOM_KEYS_REPLY, KIND_POWER,
+    KIND_POWER_REPLY,
 };
 
 const VALID_CUSTOM_ACTIONS: [u8; 11] = [
@@ -29,6 +31,16 @@ pub struct PowerSettingsState {
     pub lights_off_seconds: u32,
     pub shutdown_seconds: u32,
     pub low_battery_percent: u8,
+}
+
+pub const BATTERY_PALETTE_SLOTS: usize = 7;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryPaletteState {
+    /// 7 slots of `[r, g, b]` (`0..=255`):
+    /// 0: >=80%, 1: >=60%, 2: >=40%, 3: >=20%, 4: >=10%, 5: 没电色, 6: 充电中
+    pub slots: Vec<[u8; 3]>,
 }
 
 fn validate_custom_keys(left: u8, right: u8) -> Result<(), String> {
@@ -182,6 +194,91 @@ pub fn save_power_settings(
     Ok(current)
 }
 
+pub fn parse_battery_palette_chunk(payload: &[u8], expected_first: u8) -> Result<[[u8; 3]; 3], String> {
+    if payload.len() != 10 || payload[0] != expected_first {
+        return Err(
+            "当前键盘固件暂不支持 7 色电量条调色板（op 36/37），请烧录最新固件后再试。".to_string(),
+        );
+    }
+    // When `expected_first == 6`, slots 7 and 8 are out of range and zero-padded by `link_control.c`.
+    // Checking zero-padding guarantees an older firmware's 10-byte MAC reply cannot masquerade as op 37.
+    if expected_first == 6 && payload[4..10] != [0, 0, 0, 0, 0, 0] {
+        return Err(
+            "当前键盘固件暂不支持 7 色电量条调色板（op 36/37），请烧录最新固件后再试。".to_string(),
+        );
+    }
+    Ok([
+        [payload[1], payload[2], payload[3]],
+        [payload[4], payload[5], payload[6]],
+        [payload[7], payload[8], payload[9]],
+    ])
+}
+
+fn read_palette_from_device(dev: &mut UsbDevice, timeout: Duration) -> Result<BatteryPaletteState, String> {
+    let mut slots = Vec::with_capacity(BATTERY_PALETTE_SLOTS);
+    for first in [0u8, 3u8, 6u8] {
+        let pkt = dev.exchange_v2(KIND_CONTROL, &[37, first], KIND_CONTROL_REPLY, timeout)?;
+        let triple = parse_battery_palette_chunk(&pkt.payload, first)?;
+        for (k, rgb) in triple.into_iter().enumerate() {
+            if (first as usize) + k < BATTERY_PALETTE_SLOTS {
+                slots.push(rgb);
+            }
+        }
+    }
+    Ok(BatteryPaletteState { slots })
+}
+
+pub fn read_battery_palette(port: Option<String>) -> Result<BatteryPaletteState, String> {
+    let candidate = resolve_keyboard_usb(port.as_deref())?;
+    let mut dev = UsbDevice::open(&candidate.port)?;
+    read_palette_from_device(&mut dev, Duration::from_millis(1200))
+}
+
+pub fn save_battery_palette(
+    port: Option<String>,
+    desired: BatteryPaletteState,
+) -> Result<BatteryPaletteState, String> {
+    if desired.slots.len() != BATTERY_PALETTE_SLOTS {
+        return Err(format!(
+            "电量条调色板必须包含 {BATTERY_PALETTE_SLOTS} 个槽位。"
+        ));
+    }
+    let candidate = resolve_keyboard_usb(port.as_deref())?;
+    if !is_device_present(&candidate) {
+        return Err("目标键盘已断开，请重新扫描设备。".to_string());
+    }
+    let mut dev = UsbDevice::open(&candidate.port)?;
+    let timeout = Duration::from_millis(1200);
+    let current = read_palette_from_device(&mut dev, timeout)?;
+
+    if current != desired {
+        for (slot, rgb) in desired.slots.iter().enumerate() {
+            if current.slots.get(slot) == Some(rgb) {
+                continue;
+            }
+            if !is_device_present(&candidate) {
+                return Err("目标键盘连接已变化，请重新读取。".to_string());
+            }
+            let req = [36u8, slot as u8, rgb[0], rgb[1], rgb[2]];
+            let reply = dev.exchange_v2(KIND_CONTROL, &req, KIND_CONTROL_REPLY, timeout)?;
+            if reply.payload.len() < 2 {
+                return Err("写入电量条颜色响应格式不正确。".to_string());
+            }
+            let rc = u16::from_le_bytes([reply.payload[0], reply.payload[1]]);
+            if rc != 0 {
+                return Err(format!("键盘拒绝电量条调色板写入（0x{rc:04x}）。"));
+            }
+        }
+        let verified = read_palette_from_device(&mut dev, timeout)?;
+        if verified != desired || !is_device_present(&candidate) {
+            return Err("电量条颜色保存后回读校验不一致，请重新读取。".to_string());
+        }
+        return Ok(verified);
+    }
+
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +303,23 @@ mod tests {
             low_battery_percent: 105,
         })
         .is_err());
+    }
+
+    #[test]
+    fn parses_battery_palette_chunks_and_rejects_legacy_mac_replies() {
+        let chunk0 = [0u8, 0x00, 0x29, 0x00, 0x29, 0x29, 0x00, 0x00, 0x00, 0x29];
+        let parsed0 = parse_battery_palette_chunk(&chunk0, 0).expect("valid chunk 0");
+        assert_eq!(parsed0[0], [0x00, 0x29, 0x00]);
+        assert_eq!(parsed0[1], [0x29, 0x29, 0x00]);
+
+        let chunk6 = [6u8, 0x00, 0x29, 0x00, 0, 0, 0, 0, 0, 0];
+        let parsed6 = parse_battery_palette_chunk(&chunk6, 6).expect("valid chunk 6");
+        assert_eq!(parsed6[0], [0x00, 0x29, 0x00]);
+
+        // Legacy firmware without op 37 returns `[rc_lo=0x02, rc_hi=0x01, mode, target_pc, mac0..5]`
+        let legacy_reply = [0x02u8, 0x01, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        assert!(parse_battery_palette_chunk(&legacy_reply, 0).is_err());
+        let forged_chunk6_with_mac = [6u8, 0x00, 0x29, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        assert!(parse_battery_palette_chunk(&forged_chunk6_with_mac, 6).is_err());
     }
 }

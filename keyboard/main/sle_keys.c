@@ -37,7 +37,12 @@ static void sle_i2c_task(void *arg)
         uint8_t tx[9];
         tx[0] = SLE_CMD_KEY_REPORT;
         memcpy(&tx[1], buf, 8);
-        if (i2c_master_transmit(s_dev, tx, sizeof(tx), 100) != ESP_OK) {
+        esp_err_t rc = ESP_ERR_TIMEOUT;
+        if (board_power_bus_lock(50)) {
+            rc = i2c_master_transmit(s_dev, tx, sizeof(tx), 100);
+            board_power_bus_unlock();
+        }
+        if (rc != ESP_OK) {
             ESP_LOGW(TAG, "key report i2c failed");
         }
     }

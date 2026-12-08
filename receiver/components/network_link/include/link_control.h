@@ -14,6 +14,11 @@ unsigned link_control_ripple_base_pct(void);
 unsigned link_control_ripple_radius(void);
 /* 区域涟漪相对选定颜色的色相偏移（度，0..180）。 */
 unsigned link_control_ripple_hue_shift(void);
+/* 频谱方向（来自清秋）：0=默认左到右/镜像，1=反向翻转。 */
+unsigned link_control_spectrum_dir(void);
+/* 电量条 7 色调色板（来自清秋）：op 36 写单槽，op 37 读连续三槽。 */
+void link_control_set_palette_handlers(void (*set)(unsigned slot,const uint8_t rgb[3]),
+    bool (*get)(unsigned slot,uint8_t rgb[3]));
 /* 8 段频谱电平（0..255），超过 200ms 无数据自动衰减。 */
 unsigned link_control_band(unsigned index);
 void link_control_receive(unsigned route,const lx_packet_t *packet);

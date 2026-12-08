@@ -22,6 +22,17 @@ LX v2 最大帧 250 字节，字段为 `4C 58` 帧头、版本 2、类型、uint
 | ACTIVATION / ACTIVATION_REPLY | 16 / 17 |
 | CUSTOM_KEYS / CUSTOM_KEYS_REPLY | 18 / 19 |
 | LIGHTING / LIGHTING_REPLY | 20 / 21 |
+| POWER / POWER_REPLY | 22 / 23 |
+
+`CONTROL` 扩展操作码（其中 `op 34..37` 与磁吸小键盘链路贡献：**来自清秋**）：
+
+- `op 32`：切换输入模式；`op 33`：提交电脑 `CPU / GPU / RAM` 负载与目标 MAC。
+- `op 34`：电脑音乐电平与律动/频谱参数（`34,level[,base[,radius[,hue[,dir]]]]`，`level` 0..255，`base` 涟漪底色百分比 0..40，`radius` 区域涟漪半键半径 4..20，`hue` 色相偏移 0..180°，`dir` 频谱方向 0 默认 / 1 翻转；300 ms 无数据自动衰减到 0，不写 NVS）。
+- `op 35`：8 段对数频谱电平（`35,b0..b7`，每段 0..255，200 ms 无数据自动衰减）。
+- `op 36`：电量条 7 色调色板单槽写入（`36,slot,r,g,b`，`slot` 0..4 对应 `≥80% / ≥60% / ≥40% / ≥20% / ≥10%` 档位色，`5` 为跌破阈值没电色，`6` 为 USB/充电中统一颜色；内存标脏后由灯光任务统一写入 NVS `lx_dev/batt_pal`）。
+- `op 37`：电量条 7 色调色板读取（`37,first`，返回 10 字节：`first` + 连续 3 个槽位的 RGB，越界槽位补 0）。
+
+此外，产品 USB CDC 与 BLE GATT（`7db8c003-...`）同时支持独立线版本 `version = 3` 的轻量控制协议，详见 [LX_V3.md](../components/protocol/LX_V3.md)。磁吸小键盘通过电源 I2C0（`0x50`，100 kHz）轮询 8 字节 HID 报文并接收 7 字节 `[0x01, enable, mode, h, s, v, speed]` 灯效同步帧。
 
 协议枚举中的保留编号不代表启用相应功能；本版不提供 Wi-Fi 直连电脑输入和上位机代打。接入时以当前处理函数的参数校验与返回值为准。
 

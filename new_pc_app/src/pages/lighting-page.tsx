@@ -23,13 +23,21 @@ import {
 } from "lucide-react";
 import { HsvColorWheel } from "@/components/lighting/color-wheel";
 import { KeyboardLightingPreview } from "@/components/lighting/keyboard-preview";
+import { MusicReactiveCard } from "@/components/lighting/music-reactive-card";
 import { useDeviceConnection } from "@/components/providers/device-provider";
 import type { LightingPreviewDraft } from "@/lib/lighting-simulator";
-import { lightingStateQueryKey, lightingStateQueryOptions } from "@/lib/queries";
 import {
+  batteryPaletteQueryOptions,
+  lightingStateQueryKey,
+  lightingStateQueryOptions,
+} from "@/lib/queries";
+import {
+  DEFAULT_MUSIC_REACTIVE_PARAMS,
   LIGHTING_MODE_OPTIONS,
   saveKeyboardLighting,
   type KeyboardLightingState,
+  type MusicReactiveParams,
+  type MusicTelemetryEvent,
 } from "@/lib/tauri";
 
 const DEFAULT_PREVIEW_DRAFT: LightingPreviewDraft = {
@@ -81,6 +89,22 @@ export function LightingPage() {
   const lightingQuery = useQuery(
     lightingStateQueryOptions(usbConfigPort, canUseUsbLighting)
   );
+  const paletteQuery = useQuery(
+    batteryPaletteQueryOptions(usbConfigPort, Boolean(desktopReady && usbConfigPort))
+  );
+
+  const [musicParams, setMusicParams] = useState<MusicReactiveParams>(
+    DEFAULT_MUSIC_REACTIVE_PARAMS
+  );
+  const [musicTelemetry, setMusicTelemetry] = useState<MusicTelemetryEvent>({
+    running: false,
+    phase: "stopped",
+    activeRouteLabel: null,
+    audioDeviceName: null,
+    level: 0,
+    bands: [0, 0, 0, 0, 0, 0, 0, 0],
+    message: "电脑音乐律动未启动",
+  });
 
   const [draft, setDraft] = useState<LightingPreviewDraft>(DEFAULT_PREVIEW_DRAFT);
   const lastSyncedReadAtRef = useRef<number>(0);
@@ -251,7 +275,27 @@ export function LightingPage() {
         modeLabel={activeModeMeta.label}
         isDirty={isDirty}
         batteryPercent={overview?.battery?.percent ?? 80}
+        batteryCharging={
+          Boolean(overview?.battery?.charging) || Boolean(usbConfigPort)
+        }
+        batteryPalette={paletteQuery.data?.slots ?? null}
         activeInput={overview?.status?.activeInput ?? 0}
+        liveMusic={{
+          active: musicTelemetry.running,
+          level: musicTelemetry.level,
+          bands: musicTelemetry.bands,
+        }}
+        musicParams={musicParams}
+      />
+
+      {/* 电脑音乐律动同步工作台（WASAPI 回环 + 四通道推送） */}
+      <MusicReactiveCard
+        currentMode={draft.mode}
+        onSelectMode={(mode) => setDraft((prev) => ({ ...prev, mode }))}
+        params={musicParams}
+        onParamsChange={setMusicParams}
+        telemetry={musicTelemetry}
+        onTelemetryChange={setMusicTelemetry}
       />
 
       {/* 下方左右分栏控制面板 */}

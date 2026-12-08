@@ -29,8 +29,10 @@ values. Pairing, network, audio switch and custom keys are not modified.
 
 The PC effect menu exposes IDs 0, 1, 2 and 5..14. IDs 3 and 4 remain
 read-compatible so removing menu items never changes protocol numbering.
-PC audio is streamed via CONTROL op 34 (level plus optional base/radius/hue)
-and op 35 (eight spectrum bytes), not persisted in NVS. These streams are
+PC audio is streamed via CONTROL op 34 (level plus optional base/radius/hue/spectrum_dir)
+and op 35 (eight spectrum bytes), not persisted in NVS. Battery bar palette slots (0..6)
+are configured via CONTROL op 36 (write one slot `[36, slot, r, g, b]`) and op 37
+(read three slots `[37, first]` -> 10-byte reply `[first, r0, g0, b0, ...]`), persisted in NVS `lx_dev/batt_pal` (contributed by 清秋 / 来自清秋). These streams are
 separate from the saved effect. See `CHANGELOG.md` at the
 repository root for integration and validation limits.
 ID 2 is shared with the physical knob. Its microphone level uses

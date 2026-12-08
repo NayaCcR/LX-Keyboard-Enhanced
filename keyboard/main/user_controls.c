@@ -7,6 +7,7 @@
 #include "power_policy.h"
 #include "battery_led.h"
 #include "activation_ui.h"
+#include "keypad_link.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -22,6 +23,8 @@ static SemaphoreHandle_t s_lock;
 static uint8_t s_speed=60;
 static uint32_t s_applied,s_saved,s_errors;
 static int64_t s_last_audio;
+/* 上次已同步给磁吸小键盘的灯效状态（来自清秋）。 */
+static struct { uint8_t mode,h,s,v,speed; bool valid; } s_keypad_synced;
 bool user_controls_sound_on(void) { return !s_p.mute; }
 esp_err_t user_controls_command(uint8_t type,const uint8_t *p,size_t n)
 {
@@ -103,8 +106,10 @@ static void ripple_pixels(unsigned h,unsigned s,unsigned level,unsigned base,int
         s_beat_at=now;
         ripple_spawn(level,base,now);
     }
+    unsigned hue_shift=link_control_ripple_hue_shift();
+    unsigned shifted=((h*360/256+hue_shift)%360)*256/360;
     for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
-        unsigned value=base;
+        unsigned value=base,added=0;
         for(unsigned k=0;k<RIPPLE_MAX;k++) {
             ripple_t *r=&s_ripples[k];
             if(!r->amp) continue;
@@ -115,14 +120,14 @@ static void ripple_pixels(unsigned h,unsigned s,unsigned level,unsigned base,int
             unsigned fall=RIPPLE_WIDTH-dist;
             uint64_t add=(uint64_t)r->amp*fall*fall/(RIPPLE_WIDTH*RIPPLE_WIDTH);
             add=add*(RIPPLE_LIFE_US-age)/RIPPLE_LIFE_US;
-            value+= (unsigned)add;
+            value+= (unsigned)add;added+= (unsigned)add;
         }
         if(value>RIPPLE_TOP) value=RIPPLE_TOP;
         if(rainbow) {
-            /* 色相沿灯带铺满一圈，再按时间整体流动；涟漪只调制亮度。 */
-            unsigned hue=(h*360/256+(unsigned)i*360/BOARD_LED_COUNT+shift)%360;
+            /* 色相沿灯带铺满一圈，再按时间整体流动；涟漪调制亮度与偏移色相。 */
+            unsigned hue=(h*360/256+(unsigned)i*360/BOARD_LED_COUNT+shift+hue_shift)%360;
             rgb((hue*256/360)&255,255,value,s_flow[i]);
-        } else rgb(h,s,value,s_flow[i]);
+        } else rgb(added>16?shifted:h,s,value,s_flow[i]);
     }
 }
 
@@ -219,16 +224,21 @@ static void ripple2d_pixels(unsigned h,unsigned s,unsigned level,unsigned base,i
 }
 
 
-/* 8 段频谱：横向分频段（左低右高），纵向以底边为基底向上生长。 */
+/* 8 段频谱（来自清秋）：横向按物理底行键位锚点归段，支持方向翻转，纵向以底边为基底向上生长。 */
 static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int flip)
 {
-    unsigned shifted=((h*360/256+180)%360)*256/360;
+    unsigned shifted=((h*360/256+link_control_ripple_hue_shift())%360)*256/360;
     for(unsigned i=0;i<BOARD_LED_COUNT;i++) {
         unsigned value=base,hue=h;
         if(i<80) {
             int x=s_key_xy[i][0],y=s_key_xy[i][1];
-            unsigned band=(unsigned)x*8/30;
-            if(band>7) band=7;
+            static const int8_t anchors[8]={0,2,4,11,17,20,21,24};
+            unsigned band=0;int best=999;
+            for(unsigned k=0;k<8;k++) {
+                int ax=anchors[k];int d=x>ax?x-ax:ax-x;
+                if(d<best) { best=d;band=k; }
+            }
+            if(link_control_spectrum_dir()) band=7-band;
             unsigned level=link_control_band(band);
             /* y 从 0（顶排）到 10（底排）；电平越高，亮到的行越高。 */
             unsigned rows=level*11/255;
@@ -237,6 +247,7 @@ static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int
                 if(lit && level>64) hue=shifted;
                 value=base+(lit?level*(top-base)/255:0);
             } else {
+                if(lit) hue=shifted;
                 value=lit?level*top/255:0;
             }
             if(value>RIPPLE_TOP) value=RIPPLE_TOP;
@@ -264,6 +275,18 @@ static void controls_task(void *arg)
         if(dirty && now>=dirty) { save(&s_p,s_speed);dirty=0; }
         preferences_t p=s_p;uint8_t speed=s_speed;
         xSemaphoreGive(s_lock);
+        /* 灯效参数变化时同步给磁吸小键盘（I2C 主→从，来自清秋）。 */
+        if (!s_keypad_synced.valid || s_keypad_synced.mode != p.mode ||
+            s_keypad_synced.h != p.h || s_keypad_synced.s != p.s ||
+            s_keypad_synced.v != p.v || s_keypad_synced.speed != speed) {
+            s_keypad_synced.mode = p.mode;
+            s_keypad_synced.h = p.h;
+            s_keypad_synced.s = p.s;
+            s_keypad_synced.v = p.v;
+            s_keypad_synced.speed = speed;
+            s_keypad_synced.valid = true;
+            keypad_link_sync_lighting(p.mode, p.h, p.s, p.v, speed);
+        }
         power_policy_tick();
         uint32_t next_activation_rev=activation_ui_revision();
         bool next_dark=power_policy_dark();
@@ -273,6 +296,7 @@ static void controls_task(void *arg)
         uint32_t setting=((uint32_t)p.mode<<24)|((uint32_t)p.h<<16)|((uint32_t)p.s<<8)|p.v;
         battery_led_tick(!next_dark && !power_policy_shutting_down(),setting,(unsigned)peak[0]+peak[1]+peak[2]);
         battery_led_display_save();
+        battery_led_palette_save();
         board_side_led_tick();
         if(power_policy_shutting_down()) {
             if(!off) { if(board_lights_off()==ESP_OK)off=true;else s_errors++; }
@@ -368,7 +392,7 @@ esp_err_t user_controls_start(void)
     nvs_handle_t h;
     if(nvs_open("lx_ui",NVS_READONLY,&h)==ESP_OK) {
         preferences_t p;size_t n=sizeof(p);
-        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=14 && p.mute<=1) s_p=p;
+        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=15 && p.mute<=1) { s_p=p;if(s_p.mode>14) s_p.mode=12; }
         uint8_t speed=60;
         if(nvs_get_u8(h,"led_speed",&speed)==ESP_OK && speed>=1 && speed<=100)s_speed=speed;
         nvs_close(h);

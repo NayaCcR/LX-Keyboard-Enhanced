@@ -2,6 +2,7 @@ import { QueryClient, queryOptions } from "@tanstack/react-query";
 import {
   discoverTargets,
   probeDeviceOverview,
+  readBatteryPalette,
   readCustomKeys,
   readKeyboardLighting,
   readPowerSettings,
@@ -95,6 +96,18 @@ export function powerSettingsQueryOptions(port?: string | null, enabled = true) 
   return queryOptions({
     queryKey: powerSettingsQueryKey(port),
     queryFn: () => readPowerSettings(port),
+    enabled: Boolean(port) && enabled,
+  });
+}
+
+export function batteryPaletteQueryKey(port?: string | null) {
+  return ["lx", "battery-palette", port ?? "none"] as const;
+}
+
+export function batteryPaletteQueryOptions(port?: string | null, enabled = true) {
+  return queryOptions({
+    queryKey: batteryPaletteQueryKey(port),
+    queryFn: () => readBatteryPalette(port),
     enabled: Boolean(port) && enabled,
   });
 }

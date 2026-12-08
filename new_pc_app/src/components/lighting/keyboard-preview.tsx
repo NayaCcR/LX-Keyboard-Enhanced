@@ -11,6 +11,8 @@ import {
 import {
   renderLightingFrame,
   type LightingPreviewDraft,
+  type LiveMusicFrameInput,
+  type MusicPreviewParams,
   type RgbTuple,
   type RingOverlayMode,
 } from "@/lib/lighting-simulator";
@@ -22,7 +24,11 @@ export interface KeyboardLightingPreviewProps {
   isDirty: boolean;
   layout?: KeyboardPlateLayout;
   batteryPercent?: number | null;
+  batteryCharging?: boolean;
+  batteryPalette?: ReadonlyArray<RgbTuple> | null;
   activeInput?: number;
+  liveMusic?: LiveMusicFrameInput | null;
+  musicParams?: MusicPreviewParams;
   /** 预留：后续旋钮接入上位机时直接嵌入灯环中央圆屏 */
   knobScreenSlot?: React.ReactNode;
 }
@@ -61,7 +67,11 @@ export function KeyboardLightingPreview({
   isDirty,
   layout = ACTIVE_KEYBOARD_PLATE_LAYOUT,
   batteryPercent = 80,
+  batteryCharging = false,
+  batteryPalette = null,
   activeInput = 0,
+  liveMusic = null,
+  musicParams,
   knobScreenSlot,
 }: KeyboardLightingPreviewProps) {
   const { developerMode } = useAppPreferences();
@@ -75,11 +85,20 @@ export function KeyboardLightingPreview({
     }
   }, [developerMode, showLedIndex]);
 
+  const liveMusicRef = useRef<LiveMusicFrameInput | null>(liveMusic);
+  liveMusicRef.current = liveMusic;
+  const musicParamsRef = useRef<MusicPreviewParams | undefined>(musicParams);
+  musicParamsRef.current = musicParams;
+
   const [frame, setFrame] = useState(() =>
     renderLightingFrame(draft, 0, {
       batteryPercent,
+      batteryCharging,
+      batteryPalette,
       activeInput,
       ringOverlayMode,
+      liveMusic,
+      musicParams,
     })
   );
   const startTimeRef = useRef<number | null>(null);
@@ -92,8 +111,12 @@ export function KeyboardLightingPreview({
       setFrame(
         renderLightingFrame(draft, frozenElapsedRef.current, {
           batteryPercent,
+          batteryCharging,
+          batteryPalette,
           activeInput,
           ringOverlayMode,
+          liveMusic: liveMusicRef.current,
+          musicParams: musicParamsRef.current,
         })
       );
       return;
@@ -114,8 +137,12 @@ export function KeyboardLightingPreview({
         setFrame(
           renderLightingFrame(draft, elapsed, {
             batteryPercent,
+            batteryCharging,
+            batteryPalette,
             activeInput,
             ringOverlayMode,
+            liveMusic: liveMusicRef.current,
+            musicParams: musicParamsRef.current,
           })
         );
       }
@@ -124,7 +151,16 @@ export function KeyboardLightingPreview({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [activeInput, batteryPercent, draft, isAnimatedMode, paused, ringOverlayMode]);
+  }, [
+    activeInput,
+    batteryCharging,
+    batteryPalette,
+    batteryPercent,
+    draft,
+    isAnimatedMode,
+    paused,
+    ringOverlayMode,
+  ]);
 
   const svgWidth = layout.widthU * UNIT_PX + PAD_X * 2;
   const svgHeight = layout.heightU * UNIT_PX + PAD_Y * 2;
@@ -146,6 +182,11 @@ export function KeyboardLightingPreview({
           <Badge variant={isDirty ? "warning" : "secondary"} className="text-[11px]">
             {isDirty ? "预览中（未写入键盘）" : "与键盘已保存状态一致"}
           </Badge>
+          {frame.usesLiveAudio && (
+            <Badge variant="success" className="text-[11px]">
+              实时电脑音频律动中
+            </Badge>
+          )}
           {frame.usesSyntheticAudio && (
             <Badge variant="outline" className="text-[11px]">
               合成音频节拍演示

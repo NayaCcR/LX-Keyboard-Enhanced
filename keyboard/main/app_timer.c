@@ -25,6 +25,13 @@ void keyboard_timer_wait_scan(uint32_t timeout_ms)
     xSemaphoreTake(s_scan_sem, pdMS_TO_TICKS(timeout_ms));
 }
 
+void keyboard_timer_wake_scan(void)
+{
+    if (s_scan_sem) {
+        xSemaphoreGive(s_scan_sem);
+    }
+}
+
 esp_err_t app_timer_init_us(uint64_t alarm_us)
 {
     gptimer_config_t cfg = {

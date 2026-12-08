@@ -170,7 +170,16 @@ fail:
 esp_err_t board_audio_init(void)
 {
     if(xSemaphoreTake(s_audio_lock,pdMS_TO_TICKS(2000))!=pdTRUE) return ESP_ERR_TIMEOUT;
-    esp_err_t rc=audio_init_locked();xSemaphoreGive(s_audio_lock);return rc;
+    esp_err_t rc=audio_init_locked();
+    /* 外接 I2C 设备偶发干扰音频 I2C1 总线时，复位总线并重试两次（来自清秋）。 */
+    for(unsigned attempt=0; rc!=ESP_OK && attempt<2; attempt++) {
+        printf("LX_AUDIO retry=%u err=%s\n",attempt+1,esp_err_to_name(rc));
+        i2c_master_bus_reset(board_audio_bus());
+        vTaskDelay(pdMS_TO_TICKS(40));
+        rc=audio_init_locked();
+    }
+    xSemaphoreGive(s_audio_lock);
+    return rc;
 }
 esp_err_t board_audio_stop(void)
 {

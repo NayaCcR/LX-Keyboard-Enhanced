@@ -69,7 +69,7 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
   - `[10..15]` `device_mac`（6 字节 Wi-Fi STA MAC）
   - `[16..17]` `max_payload`（`uint16 LE`，`234`）
   - `[18]` `fw_ver_len`（UTF-8 版本字符串字节数）
-  - `[19..]` `fw_ver`（例如 `1.0.2-modded` 或 `1.0.2-modded-novoice`）
+  - `[19..]` `fw_ver`（例如 `1.0.3-modded` 或 `1.0.3-modded-novoice`）
 
 ### 4.2 `0x42 STATUS_GET` -> `0x43 STATUS_REPLY`
 

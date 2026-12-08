@@ -31,6 +31,7 @@
 #include "mouse_queue.h"
 #include "consumer_queue.h"
 #include "knob_link.h"
+#include "keypad_link.h"
 #include "user_controls.h"
 #include "network_link.h"
 #include "device_setup.h"
@@ -264,6 +265,40 @@ static void keyboard_submit(const lx_key_report_t *report,uint32_t sequence,int6
     else if(s_mode==4) sle_keys_submit(report,sequence,event_us);
     else usb_keys_submit(report,sequence,event_us);
 }
+static lx_key_report_t s_keypad_report;
+static bool s_keypad_edge;
+static void keypad_submit(const lx_key_report_t *report)
+{
+    if (!report || s_switching) return;
+    portENTER_CRITICAL(&s_lock);
+    if (memcmp(&s_keypad_report, report, sizeof(s_keypad_report)) != 0) {
+        s_keypad_report = *report;
+        s_keypad_edge = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    power_policy_activity();
+    keyboard_timer_wake_scan();
+}
+static bool merge_keypad_report(lx_key_report_t *dst, const lx_key_report_t *kp)
+{
+    bool active = kp->modifiers != 0;
+    dst->modifiers |= kp->modifiers;
+    for (unsigned k = 0; k < 6; k++) {
+        uint8_t code = kp->keys[k];
+        if (!code) continue;
+        active = true;
+        bool present = false;
+        for (unsigned i = 0; i < 6; i++) {
+            if (dst->keys[i] == code) { present = true; break; }
+        }
+        if (!present) {
+            for (unsigned i = 0; i < 6; i++) {
+                if (!dst->keys[i]) { dst->keys[i] = code; break; }
+            }
+        }
+    }
+    return active;
+}
 static void ime_cancel(int64_t event_us)
 {
     lx_key_report_t escape={.keys={0x29}},release={0};
@@ -334,6 +369,14 @@ static void scan_task(void *arg)
         /* Inspect raw edges before lx_input_scan updates the debounce candidate.
          * Failed scans must never inspect stale or partially written raw data. */
         bool raw_active=result==ESP_OK && !s_switching && scan_raw_activity(&input,raw);
+        bool keypad_edge=false,keypad_active=false;
+        lx_key_report_t keypad_snapshot={0};
+        portENTER_CRITICAL(&s_lock);
+        keypad_edge=s_keypad_edge;
+        s_keypad_edge=false;
+        keypad_snapshot=s_keypad_report;
+        portEXIT_CRITICAL(&s_lock);
+        if(keypad_edge) raw_active=true;
         if(s_mode==0 || raw_active) {
             last_activity_us=begin;
             if(scan_state!=SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
@@ -385,6 +428,7 @@ static void scan_task(void *arg)
                 }
             }
             lx_key_report_t report=input.report;
+            keypad_active=merge_keypad_report(&report,&keypad_snapshot);
 #if ROCKER_ENABLED
             if (board_hw_version() == BOARD_HW_V1_SW6224) {
                 uint8_t rocker_key = rocker_usage(bsp_rocker_read());
@@ -493,7 +537,7 @@ static void scan_task(void *arg)
         portEXIT_CRITICAL(&s_lock);
         /* Raw input wakes the scanner, not the debounced HID report. Keep
          * stable keys active until release has also completed debounce. */
-        bool active = s_mode==0 || raw_active || input.report.modifiers || input.report.keys[0] || rocker_active;
+        bool active = s_mode==0 || raw_active || keypad_active || input.report.modifiers || input.report.keys[0] || rocker_active;
         if (active) {
             last_activity_us = begin;
             if (scan_state != SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
@@ -852,6 +896,7 @@ void app_main(void)
     custom_keys_init();
     lighting_settings_init();
     battery_led_display_init();
+    battery_led_palette_init();
     ble_keys_config_init();
     if(s_mode>4) s_mode=0;
     if(s_mode==0) {
@@ -861,6 +906,7 @@ void app_main(void)
     }
     s_saved_mode=s_mode;
     s_saved_usb_policy=s_usb_policy;
+    link_control_set_palette_handlers(battery_led_palette_set,battery_led_palette_get);
     ESP_ERROR_CHECK(link_control_start(false,s_mode));
     /* Wi-Fi -> PC bypasses this generator. Keep the receiver HID route at
      * its original rate: sustained fast TCP VUC tests were not reliable. */
@@ -917,6 +963,7 @@ void app_main(void)
     }
     voice_set_text_handler(voice_text_request,text_busy,voice_text_cancel);
     ESP_ERROR_CHECK(voice_capture_start());
+    ESP_ERROR_CHECK(keypad_link_start(keypad_submit));
     ESP_ERROR_CHECK(app_timer_init_us(SCAN_PERIOD_ACTIVE_US));
     if(xTaskCreatePinnedToCore(scan_task,"key_scan",4096,NULL,12,NULL,1)!=pdPASS) abort();
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,512,0,0,NULL,0));

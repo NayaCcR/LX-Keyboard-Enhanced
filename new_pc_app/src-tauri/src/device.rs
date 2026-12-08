@@ -99,6 +99,24 @@ pub fn resolve_keyboard_usb(requested_port: Option<&str>) -> Result<UsbDeviceInf
     }
 }
 
+pub fn resolve_receiver_usb(requested_port: Option<&str>) -> Result<UsbDeviceInfo, String> {
+    let receivers: Vec<_> = list_usb_devices()?
+        .into_iter()
+        .filter(|d| d.role == "receiver")
+        .collect();
+    match requested_port {
+        Some(port) if !port.trim().is_empty() => receivers
+            .into_iter()
+            .find(|d| d.port.eq_ignore_ascii_case(port))
+            .ok_or_else(|| format!("目标接收器串口 {port} 已断开，请重新连接接收器。")),
+        _ => match receivers.len() {
+            0 => Err("未检测到无线接收器产品 USB 接口。".to_string()),
+            1 => Ok(receivers.into_iter().next().expect("checked len == 1")),
+            _ => Err("检测到多个无线接收器 USB，请只保留一个连接中的接收器。".to_string()),
+        },
+    }
+}
+
 pub fn is_device_present(target: &UsbDeviceInfo) -> bool {
     list_usb_devices()
         .map(|list| {

@@ -19,10 +19,10 @@
 #include "sdkconfig.h"
 
 #ifdef CONFIG_LX_VOICE_ENABLED
-#define LX_V3_FW_VERSION_STR "1.0.2-modded"
+#define LX_V3_FW_VERSION_STR "1.0.3-modded"
 #define LX_V3_VOICE_COMPILED 1
 #else
-#define LX_V3_FW_VERSION_STR "1.0.2-modded-novoice"
+#define LX_V3_FW_VERSION_STR "1.0.3-modded-novoice"
 #define LX_V3_VOICE_COMPILED 0
 #endif
 

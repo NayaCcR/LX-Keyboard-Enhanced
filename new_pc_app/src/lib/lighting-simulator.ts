@@ -1,12 +1,13 @@
 /**
- * 键盘 96 颗 WS2812 灯带实时色彩仿真器（与 `keyboard/main/user_controls.c` 算法对齐）。
- * 支持全部 13 种可选灯效（0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5）以及 84..95 环形灯带的实时预览。
+ * 键盘 96 颗 WS2812 灯带实时色彩仿真器（与 `keyboard/main/user_controls.c` 及 `battery_led.c` 对齐）。
+ * 支持全部 13 种可选灯效、实时电脑音频回环律动/8 段频谱（来自清秋）以及 7 色可定制环形电量条预览。
  */
 
 import { FIRMWARE_KEY_XY } from "@/lib/keyboard-layout";
 
 export const BOARD_LED_COUNT = 96;
 const FLOW_BAND = 16;
+const SPECTRUM_ANCHORS = [0, 2, 4, 11, 17, 20, 21, 24] as const;
 
 export type RingOverlayMode = "hardware" | "effect";
 
@@ -20,6 +21,19 @@ export interface LightingPreviewDraft {
 }
 
 export type RgbTuple = [number, number, number];
+
+export interface LiveMusicFrameInput {
+  active: boolean;
+  level: number; // 0..255
+  bands: ReadonlyArray<number>; // 8 bands 0..255
+}
+
+export interface MusicPreviewParams {
+  basePct?: number; // 0..40
+  radiusHalfKey?: number; // 4..20
+  hueShiftDeg?: number; // 0..180
+  spectrumDir?: number; // 0 | 1
+}
 
 /** 与固件 `user_controls.c` 中 `rgb(h, s, v)` 完全一致的整数色域映射 */
 export function firmwareHsvToRgb(hInput: number, sInput: number, vInput: number): RgbTuple {
@@ -56,6 +70,20 @@ function baseHueDeg(prefHue: number, index: number): number {
   return (Math.floor((prefHue * 360) / 256) + Math.floor((index * 360) / BOARD_LED_COUNT)) % 360;
 }
 
+/** 将固件低驱动电流的物理电量灯 RGB（如 `0x00,0x29,0x00`）提升到屏幕清晰可见亮度，同时保留 `#000000` 熄灭语义 */
+export function boostHardwareLedForScreen([r, g, b]: readonly [number, number, number]): RgbTuple {
+  const peak = Math.max(r, g, b);
+  if (peak <= 0) return [0, 0, 0];
+  if (peak >= 175) return [r, g, b];
+  const targetPeak = Math.min(242, Math.round(135 + (peak / 175) * 107));
+  const scale = targetPeak / peak;
+  return [
+    Math.min(255, Math.round(r * scale)),
+    Math.min(255, Math.round(g * scale)),
+    Math.min(255, Math.round(b * scale)),
+  ];
+}
+
 /** 生成用于预览律动 / 涟漪 / 频谱模式的平滑演示音频包络（0..255） */
 function syntheticAudioLevel(nowMs: number): number {
   const beatPhase = (nowMs % 680) / 680;
@@ -74,17 +102,56 @@ function syntheticSpectrumBand(band: number, nowMs: number): number {
   return Math.round(Math.max(28, Math.min(248, raw * 230)));
 }
 
-interface DemoRipple {
+interface SimRipple {
   centerIndex: number;
   startMs: number;
   amp: number;
 }
 
-function activeDemoRipples(nowMs: number, maxCenter: number, base: number, top: number): DemoRipple[] {
+// 实时电脑音频节拍触发的涟漪状态池（与 `user_controls.c` 中 `s_ripples[6]` 一致）
+let liveBeatAvg = 0;
+let liveLastBeatMs = -1000;
+let liveRippleSeed = 0x1234567;
+const liveRipples1D: SimRipple[] = [];
+const liveRipples2D: SimRipple[] = [];
+
+function stepLiveRipples(
+  pool: SimRipple[],
+  nowMs: number,
+  maxCenter: number,
+  level: number,
+  base: number,
+  top: number
+): SimRipple[] {
+  const lifeMs = 450;
+  for (let i = pool.length - 1; i >= 0; i -= 1) {
+    const age = nowMs - pool[i].startMs;
+    if (age < 0 || age >= lifeMs) {
+      pool.splice(i, 1);
+    }
+  }
+  liveBeatAvg = (liveBeatAvg * 7 + level) / 8;
+  if (level > 40 && level * 10 > liveBeatAvg * 12 && nowMs - liveLastBeatMs > 80) {
+    liveLastBeatMs = nowMs;
+    liveRippleSeed = (Math.imul(liveRippleSeed, 1664525) + 1013904223) >>> 0;
+    const centerIndex = (liveRippleSeed >>> 8) % maxCenter;
+    const amp = ((top - base) * level) / 255;
+    pool.push({ centerIndex, startMs: nowMs, amp });
+    if (pool.length > 6) pool.shift();
+  }
+  return pool;
+}
+
+function activeDemoRipples(
+  nowMs: number,
+  maxCenter: number,
+  base: number,
+  top: number
+): SimRipple[] {
   const stepMs = 360;
-  const lifeMs = 520;
+  const lifeMs = 480;
   const currentStep = Math.floor(nowMs / stepMs);
-  const ripples: DemoRipple[] = [];
+  const ripples: SimRipple[] = [];
   for (let s = currentStep - 2; s <= currentStep; s += 1) {
     const startMs = s * stepMs;
     const age = nowMs - startMs;
@@ -98,11 +165,26 @@ function activeDemoRipples(nowMs: number, maxCenter: number, base: number, top: 
   return ripples;
 }
 
+function nearestAnchorBand(kx: number, spectrumDir: number): number {
+  let band = 0;
+  let best = 999;
+  for (let k = 0; k < SPECTRUM_ANCHORS.length; k += 1) {
+    const d = Math.abs(kx - SPECTRUM_ANCHORS[k]);
+    if (d < best) {
+      best = d;
+      band = k;
+    }
+  }
+  return spectrumDir ? 7 - band : band;
+}
+
 export interface RenderedLightingFrame {
   /** 96 颗灯珠的屏幕预览 RGB（0..255） */
   pixels: RgbTuple[];
   /** 当前模式是否使用了合成音频演示信号 */
   usesSyntheticAudio: boolean;
+  /** 当前模式是否正在由真实电脑系统音频驱动 */
+  usesLiveAudio: boolean;
 }
 
 export function renderLightingFrame(
@@ -110,9 +192,13 @@ export function renderLightingFrame(
   nowMs: number,
   options?: {
     batteryPercent?: number | null;
+    batteryCharging?: boolean;
+    batteryPalette?: ReadonlyArray<RgbTuple> | null;
     activeInput?: number;
     /** hardware: 84/95 随灯效 + 85..94 环形电量；effect: 整圈 84..95 均预览主灯效 */
     ringOverlayMode?: RingOverlayMode;
+    liveMusic?: LiveMusicFrameInput | null;
+    musicParams?: MusicPreviewParams;
   }
 ): RenderedLightingFrame {
   const pixels: RgbTuple[] = Array.from({ length: BOARD_LED_COUNT }, () => [0, 0, 0]);
@@ -122,9 +208,20 @@ export function renderLightingFrame(
 
   const peakV = Math.max(0, Math.min(255, draft.value));
   const mode = draft.mode;
-  const usesSyntheticAudio = [2, 9, 10, 11, 12, 13, 14].includes(mode);
+  const isPcMusicMode = [9, 10, 11, 12, 13, 14].includes(mode);
+  const liveActive = Boolean(options?.liveMusic?.active && isPcMusicMode);
+  const usesSyntheticAudio = (mode === 2 || isPcMusicMode) && !liveActive;
+  const usesLiveAudio = liveActive;
 
-  // 1. 与固件 `user_controls.c` 一致：先在全部 0..95 灯珠上计算基础灯效（使北侧 84/95 及全环灯效自然连续）
+  const basePct = Math.max(0, Math.min(40, options?.musicParams?.basePct ?? 12));
+  const radiusHalfKey = Math.max(4, Math.min(20, options?.musicParams?.radiusHalfKey ?? 10));
+  const hueShiftDeg = Math.max(0, Math.min(180, options?.musicParams?.hueShiftDeg ?? 30));
+  const spectrumDir = options?.musicParams?.spectrumDir ? 1 : 0;
+  const currentAudioLevel = liveActive
+    ? Math.max(0, Math.min(255, options?.liveMusic?.level ?? 0))
+    : syntheticAudioLevel(nowMs);
+
+  // 1. 先在全部 0..95 灯珠上计算基础灯效（与固件 `user_controls.c` 一致）
   if (mode === 5 || peakV === 0) {
     // 关闭装饰灯或亮度为 0
   } else if (mode === 0 || mode === 1 || mode === 2 || mode === 3 || mode === 4 || mode === 9) {
@@ -134,8 +231,10 @@ export function renderLightingFrame(
       const half = periodMs / 2;
       const factor = phase < half ? phase : periodMs - phase;
       v = Math.round((v * factor) / half);
-    } else if (mode === 2 || mode === 9) {
+    } else if (mode === 2) {
       v = Math.round((v * syntheticAudioLevel(nowMs)) / 255);
+    } else if (mode === 9) {
+      v = Math.round((v * currentAudioLevel) / 255);
     } else if (mode === 3) {
       if (phase >= periodMs / 2) v = 0;
     } else if (mode === 4) {
@@ -162,38 +261,51 @@ export function renderLightingFrame(
     }
   } else if (mode === 10 || mode === 11) {
     const rainbow = mode === 11;
-    const base = Math.round(peakV * 0.28);
-    const ripples = activeDemoRipples(nowMs, BOARD_LED_COUNT, base, peakV);
+    const base = Math.round((peakV * basePct) / 100);
+    const ripples = liveActive
+      ? stepLiveRipples(liveRipples1D, nowMs, BOARD_LED_COUNT, currentAudioLevel, base, peakV)
+      : activeDemoRipples(nowMs, BOARD_LED_COUNT, base, peakV);
     const shift = ((nowMs % periodMs) * 360) / periodMs;
-    const lifeMs = 520;
+    const lifeMs = liveActive ? 450 : 480;
     const rippleWidth = 12;
+    const shiftedHue =
+      Math.floor(((((draft.hue * 360) / 256 + hueShiftDeg) % 360) * 256) / 360) & 255;
 
     for (let i = 0; i < BOARD_LED_COUNT; i += 1) {
       let val = base;
+      let added = 0;
       for (const r of ripples) {
         const age = nowMs - r.startMs;
+        if (age < 0 || age >= lifeMs) continue;
         const dist = Math.abs(i - r.centerIndex);
         if (dist >= rippleWidth) continue;
         const fall = rippleWidth - dist;
         const add =
           ((r.amp * fall * fall) / (rippleWidth * rippleWidth)) * ((lifeMs - age) / lifeMs);
         val += add;
+        added += add;
       }
       val = Math.min(peakV, Math.round(val));
       if (rainbow) {
-        pixels[i] = hueColor(baseHueDeg(draft.hue, i) + shift, val);
+        pixels[i] = hueColor(baseHueDeg(draft.hue, i) + shift + hueShiftDeg, val);
       } else {
-        pixels[i] = firmwareHsvToRgb(draft.hue, draft.saturation, val);
+        pixels[i] = firmwareHsvToRgb(
+          added > peakV * 0.125 ? shiftedHue : draft.hue,
+          draft.saturation,
+          val
+        );
       }
     }
   } else if (mode === 12) {
-    // 区域涟漪：0..79 按 2D 距离扩散，80..95 保持底色（与 `user_controls.c:201` 一致）
-    const base = Math.round(peakV * 0.26);
-    const ripples = activeDemoRipples(nowMs, 80, base, peakV);
-    const radius = 8;
-    const r2 = radius * radius;
-    const lifeMs = 520;
-    const shiftedHue = Math.floor(((((draft.hue * 360) / 256 + 38) % 360) * 256) / 360) & 255;
+    // 区域涟漪：0..79 按 2D 距离扩散，80..95 保持底色（与 `user_controls.c` 一致）
+    const base = Math.round((peakV * basePct) / 100);
+    const ripples = liveActive
+      ? stepLiveRipples(liveRipples2D, nowMs, 80, currentAudioLevel, base, peakV)
+      : activeDemoRipples(nowMs, 80, base, peakV);
+    const r2 = radiusHalfKey * radiusHalfKey;
+    const lifeMs = liveActive ? 450 : 480;
+    const shiftedHue =
+      Math.floor(((((draft.hue * 360) / 256 + hueShiftDeg) % 360) * 256) / 360) & 255;
     const ringBaseRgb = firmwareHsvToRgb(draft.hue, draft.saturation, base);
 
     for (let i = 0; i < BOARD_LED_COUNT; i += 1) {
@@ -205,28 +317,30 @@ export function renderLightingFrame(
       let val = base;
       let added = 0;
       for (const r of ripples) {
+        const age = nowMs - r.startMs;
+        if (age < 0 || age >= lifeMs) continue;
         const [cx, cy] = FIRMWARE_KEY_XY[r.centerIndex] ?? [0, 0];
         const dx = kx - cx;
         const dy = ky - cy;
         const d2 = dx * dx + dy * dy;
         if (d2 >= r2) continue;
-        const age = nowMs - r.startMs;
         const add = ((r.amp * (r2 - d2)) / r2) * ((lifeMs - age) / lifeMs);
         val += add;
         added += add;
       }
       val = Math.min(peakV, Math.round(val));
       pixels[i] = firmwareHsvToRgb(
-        added > peakV * 0.14 ? shiftedHue : draft.hue,
+        added > peakV * 0.125 ? shiftedHue : draft.hue,
         draft.saturation,
         val
       );
     }
   } else if (mode === 13 || mode === 14) {
-    // 8 段频谱：mode 13 渐进，mode 14 翻转（80..95 保持 base）
+    // 8 段物理锚点频谱：mode 13 渐进，mode 14 翻转（与 `user_controls.c` 一致）
     const flip = mode === 14;
-    const base = flip ? Math.round(peakV * 0.28) : 0;
-    const shiftedHue = Math.floor(((((draft.hue * 360) / 256 + 180) % 360) * 256) / 360) & 255;
+    const base = flip ? Math.round((peakV * basePct) / 100) : 0;
+    const shiftedHue =
+      Math.floor(((((draft.hue * 360) / 256 + hueShiftDeg) % 360) * 256) / 360) & 255;
     const ringBaseRgb = firmwareHsvToRgb(draft.hue, draft.saturation, base);
 
     for (let i = 0; i < BOARD_LED_COUNT; i += 1) {
@@ -235,8 +349,10 @@ export function renderLightingFrame(
         continue;
       }
       const [kx, ky] = FIRMWARE_KEY_XY[i] ?? [0, 0];
-      const band = Math.min(7, Math.floor((kx * 8) / 30));
-      const level = syntheticSpectrumBand(band, nowMs);
+      const band = nearestAnchorBand(kx, spectrumDir);
+      const level = liveActive
+        ? Math.max(0, Math.min(255, options?.liveMusic?.bands[band] ?? 0))
+        : syntheticSpectrumBand(band, nowMs);
       const rows = Math.floor((level * 11) / 255);
       const lit = ky >= 11 - rows && rows > 0;
       let hue = draft.hue;
@@ -245,13 +361,14 @@ export function renderLightingFrame(
         if (lit && level > 64) hue = shiftedHue;
         val = base + (lit ? Math.round((level * (peakV - base)) / 255) : 0);
       } else {
+        if (lit) hue = shiftedHue;
         val = lit ? Math.round((level * peakV) / 255) : 0;
       }
       pixels[i] = firmwareHsvToRgb(hue, draft.saturation, Math.min(peakV, val));
     }
   }
 
-  // 2. 状态指示灯叠层 80..82（CAPS / NUM / LINK，与 `status_led.c` 一致）
+  // 2. 状态指示灯叠层 80..82（CAPS / NUM / LINK）
   pixels[80] = [210, 228, 248];
   pixels[81] = [210, 228, 248];
   const linkColors: Record<number, RgbTuple> = {
@@ -263,20 +380,44 @@ export function renderLightingFrame(
   };
   pixels[82] = linkColors[options?.activeInput ?? 0] ?? [192, 92, 232];
 
-  // 3. 环形电量条叠层 85..94（当 ringOverlayMode !== "effect" 时按固件 `battery_led.c` 覆盖 85..94，保留 84/95 灯效）
+  // 3. 环形电量条叠层 85..94（支持 7 色调色板与 <=10% 非充电全灭保护）
   if ((options?.ringOverlayMode ?? "hardware") === "hardware") {
     const pct = options?.batteryPercent ?? 80;
-    const litBars = pct <= 10 ? 0 : Math.min(10, Math.floor((pct + 5) / 10));
-    let barColor: RgbTuple = [34, 197, 94]; // >80 绿
-    if (pct <= 20) barColor = [239, 68, 68]; // 11..20 红
-    else if (pct <= 50) barColor = [59, 130, 246]; // 21..50 蓝
-    else if (pct <= 80) barColor = [234, 179, 8]; // 51..80 黄
+    const charging = Boolean(options?.batteryCharging);
+    if (pct <= 10 && !charging) {
+      for (let i = 0; i < BOARD_LED_COUNT; i += 1) {
+        pixels[i] = [0, 0, 0];
+      }
+      return { pixels, usesSyntheticAudio, usesLiveAudio };
+    }
 
-    for (let step = 0; step < 10; step += 1) {
-      const ledIdx = 94 - step;
-      pixels[ledIdx] = step < litBars ? barColor : [0, 0, 0];
+    const pal = options?.batteryPalette;
+    if (pal && pal.length >= 7) {
+      if (charging) {
+        const chgRgb = boostHardwareLedForScreen(pal[6]);
+        for (let step = 0; step < 10; step += 1) {
+          pixels[94 - step] = chgRgb;
+        }
+      } else {
+        const band = pct >= 80 ? 0 : pct >= 60 ? 1 : pct >= 40 ? 2 : pct >= 20 ? 3 : 4;
+        const activeRgb = boostHardwareLedForScreen(pal[band]);
+        const emptyRgb = boostHardwareLedForScreen(pal[5]);
+        for (let step = 0; step < 10; step += 1) {
+          const threshold = 100 - step * 10;
+          pixels[94 - step] = pct >= threshold ? activeRgb : emptyRgb;
+        }
+      }
+    } else {
+      const litBars = pct <= 10 ? 0 : Math.min(10, Math.floor((pct + 5) / 10));
+      let barColor: RgbTuple = [34, 197, 94];
+      if (pct <= 20) barColor = [239, 68, 68];
+      else if (pct <= 50) barColor = [59, 130, 246];
+      else if (pct <= 80) barColor = [234, 179, 8];
+      for (let step = 0; step < 10; step += 1) {
+        pixels[94 - step] = step < litBars ? barColor : [0, 0, 0];
+      }
     }
   }
 
-  return { pixels, usesSyntheticAudio };
+  return { pixels, usesSyntheticAudio, usesLiveAudio };
 }

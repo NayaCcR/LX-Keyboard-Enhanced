@@ -243,7 +243,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       }
       footer={
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 px-6 text-xs text-muted-foreground">
-          <span>LX Keyboard Desktop v1.0.2 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
+          <span>LX Keyboard Desktop v1.0.3 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
           <span>
             {overview?.info
               ? `${overview.info.hwLabel} · ${overview.info.flavorLabel} · FW ${overview.info.fwVersion}`

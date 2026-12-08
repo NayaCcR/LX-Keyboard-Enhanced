@@ -13,6 +13,7 @@
 #include "driver/spi_master.h"
 #include "driver/uart.h"
 #include "esp_check.h"
+#include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "led_strip.h"
@@ -59,6 +60,37 @@ static esp_err_t i2c_bus(int port, int sda, int scl, i2c_master_bus_handle_t *ha
         .clk_source=I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt=7, .flags.enable_internal_pullup=true};
     return i2c_new_master_bus(&config, handle);
 }
+/* 电源 I2C 与磁吸小键盘共用 GPIO40/41（来自清秋）：
+ * 若外设接线 SDA/SCL 反接，先用默认方向探测电源芯片（V1=SW6224@0x3C / V0=INA219@0x40），
+ * 未探测到时自动交换 SDA/SCL 重建总线校正方向。 */
+static esp_err_t power_i2c_init(void)
+{
+    /* 磁吸小键盘从机 FIFO 为空时主读 2ms 超时属正常轮询，静默底层驱动错误刷屏以免阻塞 115200 串口。 */
+    esp_log_level_set("i2c.master", ESP_LOG_NONE);
+    const int sda = PIN_POWER_SDA, scl = PIN_POWER_SCL;
+    esp_err_t err = i2c_bus(0, sda, scl, &s_power_bus);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (i2c_master_probe(s_power_bus, SW6224_ADDR, 50) == ESP_OK ||
+        i2c_master_probe(s_power_bus, 0x40, 50) == ESP_OK) {
+        return ESP_OK;
+    }
+    i2c_del_master_bus(s_power_bus);
+    s_power_bus = NULL;
+    err = i2c_bus(0, scl, sda, &s_power_bus);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (i2c_master_probe(s_power_bus, SW6224_ADDR, 50) == ESP_OK ||
+        i2c_master_probe(s_power_bus, 0x40, 50) == ESP_OK) {
+        printf("LX_I2C power SDA/SCL auto-swapped\n");
+        return ESP_OK;
+    }
+    i2c_del_master_bus(s_power_bus);
+    s_power_bus = NULL;
+    return i2c_bus(0, sda, scl, &s_power_bus);
+}
 static void side_led_init(void)
 {
     const ledc_timer_config_t timer={.speed_mode=LEDC_LOW_SPEED_MODE,
@@ -91,7 +123,7 @@ static void side_led_off(void)
 void board_side_led_tick(void)
 {
     if(xSemaphoreTake(s_led_lock,pdMS_TO_TICKS(20))!=pdTRUE)return;
-    if(!s_side_ready || power_policy_dark() || power_policy_shutting_down() || battery_led_blocked()) {
+    if(!s_side_ready || power_policy_dark() || power_policy_shutting_down() || battery_led_blocked() || battery_led_low_cutoff()) {
         side_led_off();
     } else {
         int64_t now=esp_timer_get_time();
@@ -153,7 +185,7 @@ esp_err_t board_init(bool usb_host)
     ESP_RETURN_ON_ERROR(uart_set_pin(UART_NUM_1,PIN_KNOB_TX,PIN_KNOB_RX,-1,-1),TAG,"UART pins");
     ESP_RETURN_ON_ERROR(gpio_set_pull_mode(PIN_KNOB_RX,GPIO_PULLUP_ONLY),TAG,"UART RX idle");
     ESP_RETURN_ON_ERROR(gpio_set_pull_mode(PIN_KNOB_TX,GPIO_PULLUP_ONLY),TAG,"UART TX idle");
-    ESP_RETURN_ON_ERROR(i2c_bus(0,PIN_POWER_SDA,PIN_POWER_SCL,&s_power_bus),TAG,"power I2C");
+    ESP_RETURN_ON_ERROR(power_i2c_init(),TAG,"power I2C");
 #ifdef CONFIG_LX_VOICE_ENABLED
     ESP_RETURN_ON_ERROR(i2c_bus(1,PIN_AUDIO_SDA,PIN_AUDIO_SCL,&s_audio_bus),TAG,"audio I2C");
 #endif
@@ -247,6 +279,15 @@ bool board_vbus_present(void)
 }
 board_hw_version_t board_hw_version(void) { return s_hw; }
 i2c_master_bus_handle_t board_power_bus(void) { return s_power_bus; }
+bool board_power_bus_lock(uint32_t timeout_ms)
+{
+    if (!s_power_lock) return true;
+    return xSemaphoreTake(s_power_lock, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+void board_power_bus_unlock(void)
+{
+    if (s_power_lock) xSemaphoreGive(s_power_lock);
+}
 esp_err_t board_scan(uint8_t data[BOARD_SCAN_BYTES])
 {
     spi_transaction_t transfer = {.length=BOARD_SCAN_BYTES*8, .rx_buffer=data};
@@ -369,6 +410,7 @@ static esp_err_t led_pixels(uint8_t (*pixels)[3],uint8_t battery_v)
     if(!idle)activation_ui_overlay(pixels,BOARD_LED_COUNT);
     battery_led_overlay(pixels,battery_v,&frame);
     status_led_overlay(pixels);
+    if(battery_led_low_cutoff()) memset(pixels,0,BOARD_LED_COUNT*3);
     frame.idle=idle;
     if(!s_led_powered) {
         gpio_set_level(PIN_RGB_POWER,0);
@@ -443,7 +485,9 @@ void board_power_off(void)
     board_knob_power(false);
     if (s_hw == BOARD_HW_V1_SW6224) {
         /* V1：先让 SW6224 关断输出，再释放物理锁存。 */
+        bool locked = board_power_bus_lock(200);
         bsp_sw6224_power_off();
+        if (locked) board_power_bus_unlock();
     }
     /* Same physical latch release order as the original bsp_power_off(). */
     gpio_set_level(PIN_KNOB_POWER,1);

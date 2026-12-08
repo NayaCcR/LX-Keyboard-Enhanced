@@ -3,6 +3,7 @@ mod device;
 mod firmware_repo;
 mod flasher;
 mod lighting;
+mod music;
 mod protocol;
 mod settings;
 mod v3;
@@ -15,7 +16,10 @@ use firmware_repo::{
 };
 use flasher::{FlashJobInput, FlashJobResult, FlashSerialPortInfo, ProbedChipInfo};
 use lighting::{KeyboardLightingState, SaveLightingInput};
-use settings::{CustomKeysState, PowerSettingsState};
+use music::{
+    AudioLoopbackDevice, MusicReactiveEngine, MusicReactiveParams, MusicReactiveSnapshot,
+};
+use settings::{BatteryPaletteState, CustomKeysState, PowerSettingsState};
 use v3::{
     BleActionInput, ConnectionTarget, DeviceOverviewSnapshot, DiscoveredTargets,
     V3BleActionResult, V3BleStatus, V3ModeSetResult, V3StatusAndBattery,
@@ -42,9 +46,12 @@ async fn discover_targets() -> Result<DiscoveredTargets, String> {
 async fn probe_device_overview(
     target: Option<ConnectionTarget>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<DeviceOverviewSnapshot, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         v3::probe_overview(target)
     })
@@ -56,9 +63,12 @@ async fn probe_device_overview(
 async fn refresh_v3_status_and_battery(
     target: Option<ConnectionTarget>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<V3StatusAndBattery, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         v3::refresh_status_and_battery(target)
     })
@@ -72,9 +82,12 @@ async fn set_v3_mode_policy(
     input_transport: u8,
     usb_policy: u8,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<V3ModeSetResult, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         v3::set_mode_and_usb_policy(target, input_transport, usb_policy)
     })
@@ -86,9 +99,12 @@ async fn set_v3_mode_policy(
 async fn read_v3_ble_status(
     target: Option<ConnectionTarget>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<V3BleStatus, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         v3::read_ble_status(target)
     })
@@ -101,9 +117,12 @@ async fn execute_v3_ble_action(
     target: Option<ConnectionTarget>,
     action: BleActionInput,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<V3BleActionResult, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         v3::execute_ble_action(target, action)
     })
@@ -115,9 +134,12 @@ async fn execute_v3_ble_action(
 async fn read_keyboard_lighting(
     port: Option<String>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<KeyboardLightingState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         lighting::read_keyboard_lighting(port)
     })
@@ -130,9 +152,12 @@ async fn save_keyboard_lighting(
     port: Option<String>,
     input: SaveLightingInput,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<KeyboardLightingState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         lighting::save_keyboard_lighting(port, input)
     })
@@ -144,9 +169,12 @@ async fn save_keyboard_lighting(
 async fn read_custom_keys(
     port: Option<String>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<CustomKeysState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         settings::read_custom_keys(port)
     })
@@ -159,9 +187,12 @@ async fn save_custom_keys(
     port: Option<String>,
     desired: CustomKeysState,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<CustomKeysState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         settings::save_custom_keys(port, desired)
     })
@@ -173,9 +204,12 @@ async fn save_custom_keys(
 async fn read_power_settings(
     port: Option<String>,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<PowerSettingsState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         settings::read_power_settings(port)
     })
@@ -188,14 +222,97 @@ async fn save_power_settings(
     port: Option<String>,
     desired: PowerSettingsState,
     lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
 ) -> Result<PowerSettingsState, String> {
     let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
     tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
         let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
         settings::save_power_settings(port, desired)
     })
     .await
     .map_err(|err| format!("后台保存电源设置异常：{err}"))?
+}
+
+#[tauri::command]
+async fn read_battery_palette(
+    port: Option<String>,
+    lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> Result<BatteryPaletteState, String> {
+    let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
+        let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
+        settings::read_battery_palette(port)
+    })
+    .await
+    .map_err(|err| format!("后台读取电量条颜色异常：{err}"))?
+}
+
+#[tauri::command]
+async fn save_battery_palette(
+    port: Option<String>,
+    desired: BatteryPaletteState,
+    lock: tauri::State<'_, DeviceAccessLock>,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> Result<BatteryPaletteState, String> {
+    let mutex = Arc::clone(&lock.0);
+    let music_engine = Arc::clone(&*music);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _pause = music_engine.pause_for_config();
+        let _g = mutex.lock().map_err(|_| "通信锁异常".to_string())?;
+        settings::save_battery_palette(port, desired)
+    })
+    .await
+    .map_err(|err| format!("后台保存电量条颜色异常：{err}"))?
+}
+
+#[tauri::command]
+async fn list_audio_loopback_devices() -> Result<Vec<AudioLoopbackDevice>, String> {
+    tauri::async_runtime::spawn_blocking(music::list_loopback_devices)
+        .await
+        .map_err(|err| format!("扫描系统音频输出设备异常：{err}"))?
+}
+
+#[tauri::command]
+fn get_music_reactive_state(
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> MusicReactiveSnapshot {
+    music.snapshot()
+}
+
+#[tauri::command]
+async fn start_music_reactive(
+    app: tauri::AppHandle,
+    params: MusicReactiveParams,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> Result<MusicReactiveSnapshot, String> {
+    let music_engine = Arc::clone(&*music);
+    tauri::async_runtime::spawn_blocking(move || music_engine.start(app, params))
+        .await
+        .map_err(|err| format!("启动电脑音乐律动异常：{err}"))
+}
+
+#[tauri::command]
+fn update_music_reactive_params(
+    params: MusicReactiveParams,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> MusicReactiveSnapshot {
+    music.update_params(params)
+}
+
+#[tauri::command]
+async fn stop_music_reactive(
+    app: tauri::AppHandle,
+    music: tauri::State<'_, Arc<MusicReactiveEngine>>,
+) -> Result<MusicReactiveSnapshot, String> {
+    let music_engine = Arc::clone(&*music);
+    tauri::async_runtime::spawn_blocking(move || music_engine.stop(Some(&app)))
+        .await
+        .map_err(|err| format!("停止电脑音乐律动异常：{err}"))
 }
 
 #[tauri::command]
@@ -279,6 +396,7 @@ async fn flash_device_firmware(
 pub fn run() {
     tauri::Builder::default()
         .manage(DeviceAccessLock::default())
+        .manage(Arc::new(MusicReactiveEngine::default()))
         .invoke_handler(tauri::generate_handler![
             list_usb_devices,
             discover_targets,
@@ -293,6 +411,13 @@ pub fn run() {
             save_custom_keys,
             read_power_settings,
             save_power_settings,
+            read_battery_palette,
+            save_battery_palette,
+            list_audio_loopback_devices,
+            get_music_reactive_state,
+            start_music_reactive,
+            update_music_reactive_params,
+            stop_music_reactive,
             fetch_firmware_releases,
             download_release_firmware,
             pick_local_firmware,

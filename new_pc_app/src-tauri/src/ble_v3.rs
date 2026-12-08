@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use windows::core::GUID;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
-    GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
-    GattCommunicationStatus, GattSharingMode, GattValueChangedEventArgs, GattWriteOption,
+    GattCharacteristic, GattCharacteristicProperties,
+    GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus,
+    GattSharingMode, GattValueChangedEventArgs, GattWriteOption,
 };
 use windows::Devices::Bluetooth::{
     BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
@@ -23,6 +24,8 @@ use crate::protocol::{
 };
 
 const CONTROL_SERVICE_UUID: GUID = GUID::from_u128(0x7db8c001_4863_4e45_a612_7c8b2aa10001);
+const CONTROL_V2_CHARACTERISTIC_UUID: GUID =
+    GUID::from_u128(0x7db8c002_4863_4e45_a612_7c8b2aa10001);
 const V3_CHARACTERISTIC_UUID: GUID = GUID::from_u128(0x7db8c003_4863_4e45_a612_7c8b2aa10001);
 
 #[derive(Debug, Clone, Serialize)]
@@ -374,6 +377,171 @@ impl BleV3Session {
 }
 
 impl Drop for BleV3Session {
+    fn drop(&mut self) {
+        let _ = self.service.Close();
+        let _ = self.device.Close();
+    }
+}
+
+/// Windows BLE GATT session for legacy/streaming `link_control` characteristic (`7db8c002-...`),
+/// used by `CONTROL op 34/35` PC music reactive RGB streaming (来自清秋).
+pub struct BleControlV2Session {
+    device: BluetoothLEDevice,
+    service: windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService,
+    characteristic: GattCharacteristic,
+    write_option: GattWriteOption,
+}
+
+impl BleControlV2Session {
+    pub fn open(device_id: &str) -> Result<Self, String> {
+        let h_id = windows::core::HSTRING::from(device_id);
+        let device = BluetoothLEDevice::FromIdAsync(&h_id)
+            .map_err(|e| format!("打开蓝牙键盘失败：{e}"))?
+            .join()
+            .map_err(|e| format!("连接蓝牙键盘超时或不可访问：{e}"))?;
+
+        let find_ctrl_char = |cache_mode: BluetoothCacheMode| -> Option<(
+            windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService,
+            GattCharacteristic,
+        )> {
+            let svc_res = device
+                .GetGattServicesForUuidWithCacheModeAsync(CONTROL_SERVICE_UUID, cache_mode)
+                .and_then(|op| op.join())
+                .ok()?;
+            if svc_res.Status().ok() != Some(GattCommunicationStatus::Success) {
+                return None;
+            }
+            let services = svc_res.Services().ok()?;
+            if services.Size().unwrap_or(0) != 1 {
+                for i in 0..services.Size().unwrap_or(0) {
+                    if let Ok(s) = services.GetAt(i) {
+                        let _ = s.Close();
+                    }
+                }
+                return None;
+            }
+            let svc = services.GetAt(0).ok()?;
+            let _ = svc
+                .OpenAsync(GattSharingMode::SharedReadAndWrite)
+                .and_then(|op| op.join());
+
+            if let Ok(res) = svc
+                .GetCharacteristicsForUuidWithCacheModeAsync(
+                    CONTROL_V2_CHARACTERISTIC_UUID,
+                    cache_mode,
+                )
+                .and_then(|op| op.join())
+            {
+                if res.Status().ok() == Some(GattCommunicationStatus::Success) {
+                    if let Ok(chars) = res.Characteristics() {
+                        for idx in 0..chars.Size().unwrap_or(0) {
+                            if let Ok(ch) = chars.GetAt(idx) {
+                                let props = ch
+                                    .CharacteristicProperties()
+                                    .unwrap_or(GattCharacteristicProperties::None);
+                                if props.contains(GattCharacteristicProperties::Write)
+                                    || props
+                                        .contains(GattCharacteristicProperties::WriteWithoutResponse)
+                                {
+                                    return Some((svc, ch));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = svc.Close();
+            None
+        };
+
+        let (service, characteristic) = match find_ctrl_char(BluetoothCacheMode::Cached).or_else(|| {
+            let _ = device
+                .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                .and_then(|op| op.join());
+            find_ctrl_char(BluetoothCacheMode::Uncached)
+        }) {
+            Some(pair) => pair,
+            None => {
+                let _ = device.Close();
+                return Err(
+                    "未找到蓝牙键盘控制特征（7db8c002），请确认键盘已连接且蓝牙处于激活状态。"
+                        .to_string(),
+                );
+            }
+        };
+
+        let props = characteristic
+            .CharacteristicProperties()
+            .unwrap_or(GattCharacteristicProperties::None);
+        let write_option = if props.contains(GattCharacteristicProperties::WriteWithoutResponse) {
+            GattWriteOption::WriteWithoutResponse
+        } else {
+            GattWriteOption::WriteWithResponse
+        };
+
+        let session = Self {
+            device,
+            service,
+            characteristic,
+            write_option,
+        };
+        let mode = session.probe_active_mode()?;
+        if mode != 1 {
+            return Err("蓝牙键盘当前不在蓝牙输入模式（Mode 1）。".to_string());
+        }
+        Ok(session)
+    }
+
+    pub fn probe_active_mode(&self) -> Result<u8, String> {
+        let res = self
+            .characteristic
+            .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+            .and_then(|op| op.join())
+            .map_err(|e| format!("读取蓝牙键盘状态特征失败：{e}"))?;
+        if res.Status().ok() != Some(GattCommunicationStatus::Success) {
+            return Err(
+                "蓝牙控制特征读取被拒绝（若刚刷写新固件，请在 Windows 蓝牙设置中重新配对一次以清除加密权限缓存）。"
+                    .to_string(),
+            );
+        }
+        let buf = res.Value().map_err(|e| format!("解析蓝牙状态特征失败：{e}"))?;
+        let len = buf.Length().unwrap_or(0) as usize;
+        if len < 4 {
+            return Err("蓝牙控制特征返回长度异常。".to_string());
+        }
+        let reader = DataReader::FromBuffer(&buf).map_err(|e| format!("蓝牙流读取失败：{e}"))?;
+        let mut raw = vec![0u8; len];
+        reader
+            .ReadBytes(&mut raw)
+            .map_err(|e| format!("蓝牙字节读取失败：{e}"))?;
+        let rc = u16::from_le_bytes([raw[0], raw[1]]);
+        if rc != 0 {
+            return Err(format!("蓝牙控制特征握手返回错误（0x{rc:04x}）。"));
+        }
+        Ok(raw[2])
+    }
+
+    pub fn write_raw(&self, payload: &[u8]) -> Result<(), String> {
+        let writer = DataWriter::new().map_err(|e| format!("创建蓝牙写入缓冲失败：{e}"))?;
+        writer
+            .WriteBytes(payload)
+            .map_err(|e| format!("填充蓝牙控制包失败：{e}"))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|e| format!("提取蓝牙控制缓冲失败：{e}"))?;
+        let res = self
+            .characteristic
+            .WriteValueWithResultAndOptionAsync(&buffer, self.write_option)
+            .and_then(|op| op.join())
+            .map_err(|e| format!("蓝牙推送音乐律动包失败：{e}"))?;
+        if res.Status().ok() != Some(GattCommunicationStatus::Success) {
+            return Err("蓝牙音乐律动包写入失败（设备可能已断开或超出范围）。".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BleControlV2Session {
     fn drop(&mut self) {
         let _ = self.service.Close();
         let _ = self.device.Close();

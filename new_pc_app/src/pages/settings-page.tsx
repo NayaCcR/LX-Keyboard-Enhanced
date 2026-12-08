@@ -23,8 +23,10 @@ import {
   RotateCcw,
   Save,
 } from "lucide-react";
+import { BatteryPaletteCard } from "@/components/settings/battery-palette-card";
 import { useDeviceConnection } from "@/components/providers/device-provider";
 import {
+  batteryPaletteQueryKey,
   customKeysQueryKey,
   customKeysQueryOptions,
   powerSettingsQueryKey,
@@ -71,7 +73,7 @@ function formatDurationLabel(seconds: number): string {
 export function SettingsPage() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const { desktopReady, resolvedTarget, usbConfigPort, capabilities } =
+  const { desktopReady, resolvedTarget, usbConfigPort, overview, capabilities } =
     useDeviceConnection();
 
   const usbReady = Boolean(desktopReady && usbConfigPort);
@@ -214,6 +216,9 @@ export function SettingsPage() {
               onClick={() => {
                 if (keysEnabled) void keysQuery.refetch();
                 if (powerEnabled) void powerQuery.refetch();
+                void queryClient.invalidateQueries({
+                  queryKey: batteryPaletteQueryKey(usbConfigPort),
+                });
               }}
             >
               <RefreshCw
@@ -592,6 +597,13 @@ export function SettingsPage() {
               </CardContent>
             </Card>
           )}
+          {/* 环形电量条 7 色可定制调色板卡片 */}
+          <BatteryPaletteCard
+            usbConfigPort={usbConfigPort}
+            usbReady={usbReady}
+            liveBatteryPercent={overview?.battery?.percent ?? null}
+            liveCharging={overview?.battery?.charging ?? null}
+          />
         </>
       )}
     </div>

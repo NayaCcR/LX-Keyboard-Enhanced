@@ -43,6 +43,8 @@ uint8_t board_battery_percent(void);
 bool board_battery_charging(void);
 board_hw_version_t board_hw_version(void);
 i2c_master_bus_handle_t board_power_bus(void);
+bool board_power_bus_lock(uint32_t timeout_ms);
+void board_power_bus_unlock(void);
 unsigned board_audio_level(void);
 void board_audio_stats(void);
 esp_err_t board_audio_setup(void);

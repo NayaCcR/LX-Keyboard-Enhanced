@@ -20,6 +20,8 @@ typedef struct {
 void battery_led_tick(bool awake,uint32_t setting,uint16_t peak_load);
 bool battery_led_refresh_needed(void);
 bool battery_led_blocked(void);
+/* <=10% 非 USB/非充电状态低电量截止保护：强制熄灭全部灯光（来自清秋）。 */
+bool battery_led_low_cutoff(void);
 bool battery_led_protection_enabled(void);
 void battery_led_protection_set(bool enabled);
 /* 环形电量条显示开关：关闭时 84-95 这 12 颗灯保持熄灭，装饰灯效照常。
@@ -34,6 +36,12 @@ uint8_t battery_led_low_percent(void);
 /* 扫描任务只改内存，持久化由灯光任务调用 save() 完成，避免按键路径写 Flash。 */
 bool battery_led_display_dirty(void);
 void battery_led_display_save(void);
+/* 电量条 7 色调色板（来自清秋）：0..4 电量档位色，5 跌破阈值没电色，6 充电中颜色。 */
+void battery_led_palette_init(void);
+void battery_led_palette_set(unsigned slot,const uint8_t rgb[3]);
+bool battery_led_palette_dirty(void);
+void battery_led_palette_save(void);
+bool battery_led_palette_get(unsigned slot,uint8_t rgb[3]);
 void battery_led_overlay(uint8_t pixels[BOARD_LED_COUNT][3],uint8_t key_v,battery_led_frame_t *frame);
 void battery_led_result(esp_err_t result,const battery_led_frame_t *frame);
 typedef struct {

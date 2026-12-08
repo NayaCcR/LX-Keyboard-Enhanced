@@ -321,13 +321,13 @@ static const struct ble_gatt_svc_def services[] = {
         {0}}},
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &control_service.u, .characteristics = (struct ble_gatt_chr_def[]){
         {.uuid = &control_characteristic.u, .access_cb = access_control,
-         .flags = READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
+         .flags = READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
         {.uuid = &v3_characteristic.u, .access_cb = access_v3,
-         .flags = READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_NOTIFY,
+         .flags = READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY,
          .val_handle = &s_v3_handle},
         {0}}},
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x180f), .characteristics = (struct ble_gatt_chr_def[]){
-        {.uuid = BLE_UUID16_DECLARE(0x2a19), .access_cb = access_battery, .flags = READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC, .val_handle = &s_bas_handle},
+        {.uuid = BLE_UUID16_DECLARE(0x2a19), .access_cb = access_battery, .flags = READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_bas_handle},
         {0}}},
     {0}
 };
