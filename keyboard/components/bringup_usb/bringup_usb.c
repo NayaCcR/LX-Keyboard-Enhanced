@@ -4,26 +4,60 @@
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
 #include "bringup_usb.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *s_role;
 static char s_serial[40];
 static lx_stream_t s_stream;
 static lx_packet_callback_t s_handler;
 static void *s_handler_arg;
-void bringup_usb_set_handler(lx_packet_callback_t handler,void *arg) { s_handler=handler;s_handler_arg=arg; }
-bool bringup_usb_packet(uint8_t type,uint32_t sequence,const void *payload,uint16_t length)
+static bool s_started;
+static bool s_hid_enabled;
+static SemaphoreHandle_t s_tx_lock;
+
+void bringup_usb_set_handler(lx_packet_callback_t handler, void *arg)
 {
-    uint8_t bytes[LX_PACKET_MAX];size_t n=lx_packet_encode(bytes,sizeof(bytes),type,sequence,0,payload,length);
-    if(!n) return false;
-    if(tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0,bytes,n)!=n) return false;
-    return tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0,0)==ESP_OK;
+    s_handler = handler;
+    s_handler_arg = arg;
 }
-static void packet_received(const lx_packet_t *packet,void *arg)
+
+static bool write_cdc_frame(const uint8_t *bytes, size_t n)
+{
+    if (!s_started || !n) return false;
+    if (s_tx_lock && xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    bool ok = s_started &&
+              tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, bytes, n) == n &&
+              tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0) == ESP_OK;
+    if (s_tx_lock) xSemaphoreGive(s_tx_lock);
+    return ok;
+}
+
+bool bringup_usb_packet(uint8_t type, uint32_t sequence, const void *payload, uint16_t length)
+{
+    uint8_t bytes[LX_PACKET_MAX];
+    size_t n = lx_packet_encode(bytes, sizeof(bytes), type, sequence, 0, payload, length);
+    return write_cdc_frame(bytes, n);
+}
+
+bool bringup_usb_packet_v3(uint8_t type, uint32_t sequence, uint32_t session,
+                           const void *payload, uint16_t length)
+{
+    uint8_t bytes[LX_PACKET_MAX];
+    size_t n = lx_packet_encode_v3(bytes, sizeof(bytes), type, sequence, session, payload, length);
+    return write_cdc_frame(bytes, n);
+}
+
+static void packet_received(const lx_packet_t *packet, void *arg)
 {
     (void)arg;
-    if(packet->type==LX_MSG_HELLO) bringup_usb_packet(LX_MSG_HELLO,packet->sequence,s_role,strlen(s_role));
-    else if(s_handler) s_handler(packet,s_handler_arg);
+    if (packet->version == LX_PROTOCOL_V2 && packet->type == LX_MSG_HELLO) {
+        bringup_usb_packet(LX_MSG_HELLO, packet->sequence, s_role, strlen(s_role));
+    } else if (s_handler) {
+        s_handler(packet, s_handler_arg);
+    }
 }
+
 static tusb_desc_device_t s_device = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0200, .bDeviceClass = TUSB_CLASS_MISC,
@@ -32,8 +66,12 @@ static tusb_desc_device_t s_device = {
     .bcdDevice = 0x0100, .iManufacturer = 1, .iProduct = 2,
     .iSerialNumber = 3, .bNumConfigurations = 1,
 };
-static const char *s_strings[] = {(const char[]){0x09, 0x04}, "LX Development", NULL,
-                                 s_serial, "LX input", "LX diagnostics"};
+
+static const char *s_strings[] = {
+    (const char[]){0x09, 0x04}, "LX Development", NULL,
+    s_serial, "LX input", "LX diagnostics"
+};
+
 static const uint8_t s_hid[] = {
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(1)),
     /* Eight buttons, relative signed X/Y/wheel/pan; report payload stays 5 bytes. */
@@ -43,6 +81,7 @@ static const uint8_t s_hid[] = {
     0x05,0x0c,0x0a,0x38,0x02,0x95,0x01,0x81,0x06,0xc0,0xc0,
     TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(3)),
 };
+
 #define CONFIG_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + TUD_CDC_DESC_LEN)
 static const uint8_t s_configuration[] = {
     TUD_CONFIG_DESCRIPTOR(1, 3, 0, CONFIG_LEN, 0, 100),
@@ -55,44 +94,106 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
     (void)instance;
     return s_hid;
 }
-const uint8_t *bringup_hid_descriptor(uint16_t *length) { *length=sizeof(s_hid);return s_hid; }
+
+const uint8_t *bringup_hid_descriptor(uint16_t *length)
+{
+    *length = sizeof(s_hid);
+    return s_hid;
+}
+
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
-                             hid_report_type_t type, uint8_t *buffer, uint16_t length)
+                               hid_report_type_t type, uint8_t *buffer, uint16_t length)
 {
     (void)instance; (void)report_id; (void)type; (void)buffer; (void)length;
     return 0;
 }
+
 static void cdc_rx(int itf, cdcacm_event_t *event)
 {
     (void)event;
     uint8_t bytes[64];
     size_t count;
     if (tinyusb_cdcacm_read(itf, bytes, sizeof(bytes), &count) != ESP_OK || count == 0) return;
-    if(count && bytes[0]=='?') {
-        char reply[100];
-        int length=snprintf(reply,sizeof(reply),"LX_DEV role=%s usb=device\n",s_role);
-        tinyusb_cdcacm_write_queue(itf,(const uint8_t*)reply,length);tinyusb_cdcacm_write_flush(itf,0);
-    } else lx_stream_feed(&s_stream,bytes,count,packet_received,NULL);
+    if (count && bytes[0] == '?') {
+        char reply[120];
+        int length = snprintf(reply, sizeof(reply), "LX_DEV role=%s usb=%s\n",
+                              s_role, s_hid_enabled ? "device" : "cdc_only");
+        write_cdc_frame((const uint8_t *)reply, (size_t)length);
+    } else {
+        lx_stream_feed_any(&s_stream, bytes, count, packet_received, NULL);
+    }
 }
-esp_err_t bringup_usb_start(bool receiver)
+
+esp_err_t bringup_usb_start_ex(bool receiver, bool cdc_only)
 {
+    if (s_started) return ESP_OK;
     uint8_t mac[6];
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    if (!s_tx_lock) {
+        s_tx_lock = xSemaphoreCreateMutex();
+        if (!s_tx_lock) return ESP_ERR_NO_MEM;
+    }
     s_role = receiver ? "receiver" : "keyboard";
+    s_hid_enabled = !cdc_only;
+    s_stream.length = 0;
     s_device.idProduct = receiver ? 0x4002 : 0x4001;
     s_strings[2] = receiver ? "LX Receiver Dev" : "LX Keyboard Dev";
     snprintf(s_serial, sizeof(s_serial), "LX%sDEV%02X%02X%02X%02X%02X%02X",
-             receiver ? "RX" : "KB", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+             receiver ? "RX" : "KB", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    /* Keep the composite descriptor identical across wired and wireless-CDC modes
+     * so Windows usbccgp.sys never sees an interface-count mismatch on 0x303A:0x4001.
+     * In cdc_only mode usb_keys_start() is not called, so zero HID reports leave USB. */
     tinyusb_config_t usb = {
-        .device_descriptor = &s_device, .string_descriptor = s_strings,
-        .string_descriptor_count = sizeof(s_strings)/sizeof(s_strings[0]),
+        .device_descriptor = &s_device,
+        .string_descriptor = s_strings,
+        .string_descriptor_count = sizeof(s_strings) / sizeof(s_strings[0]),
         .configuration_descriptor = s_configuration,
     };
     esp_err_t result = tinyusb_driver_install(&usb);
     if (result != ESP_OK) return result;
     tinyusb_config_cdcacm_t cdc = {
-        .usb_dev = TINYUSB_USBDEV_0, .cdc_port = TINYUSB_CDC_ACM_0, .callback_rx = cdc_rx,
+        .usb_dev = TINYUSB_USBDEV_0,
+        .cdc_port = TINYUSB_CDC_ACM_0,
+        .callback_rx = cdc_rx,
     };
-    return tusb_cdc_acm_init(&cdc);
+    result = tusb_cdc_acm_init(&cdc);
+    if (result == ESP_OK) {
+        s_started = true;
+    } else {
+        (void)tinyusb_driver_uninstall();
+    }
+    return result;
 }
-bool bringup_usb_mounted(void) { return tud_mounted(); }
+
+esp_err_t bringup_usb_start(bool receiver)
+{
+    return bringup_usb_start_ex(receiver, false);
+}
+
+esp_err_t bringup_usb_stop(void)
+{
+    if (!s_started) return ESP_OK;
+    if (s_tx_lock) xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    s_started = false;
+    s_hid_enabled = false;
+    s_stream.length = 0;
+    if (s_tx_lock) xSemaphoreGive(s_tx_lock);
+    tud_disconnect();
+    (void)tusb_cdc_acm_deinit(TINYUSB_CDC_ACM_0);
+    return tinyusb_driver_uninstall();
+}
+
+void bringup_usb_connect(void)
+{
+    if (s_started) tud_connect();
+}
+
+void bringup_usb_disconnect(void)
+{
+    if (s_started) tud_disconnect();
+}
+
+bool bringup_usb_mounted(void) { return s_started && tud_mounted(); }
+bool bringup_usb_suspended(void) { return s_started && tud_suspended(); }
+bool bringup_usb_hid_enabled(void) { return s_started && s_hid_enabled; }
+bool bringup_usb_cdc_active(void) { return s_started; }

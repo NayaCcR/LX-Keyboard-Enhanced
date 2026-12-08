@@ -225,36 +225,41 @@ static char s_text_buf[512];
 static const char *s_text_chunks[24];
 static unsigned s_text_chunk_count,s_text_chunk_idx;
 
-static unsigned sentence_end_len(const unsigned char *p)
+static unsigned sentence_end_len(const unsigned char *p,size_t remaining)
 {
     if(*p=='.' || *p=='!' || *p=='?' || *p==';' || *p=='\n' || *p=='\r') return 1;
-    if(p[0]==0xe3 && p[1]==0x80 && p[2]==0x82) return 3; /* 。 */
-    if(p[0]==0xef && p[1]==0xbc && (p[2]==0x81 || p[2]==0x9f || p[2]==0x9b)) return 3; /* ！？； */
+    if(remaining>=3 && p[0]==0xe3 && p[1]==0x80 && p[2]==0x82) return 3; /* 。 */
+    if(remaining>=3 && p[0]==0xef && p[1]==0xbc && (p[2]==0x81 || p[2]==0x9f || p[2]==0x9b)) return 3; /* ！？； */
     return 0;
 }
 
 static bool submit_text_chunked(const char *text)
 {
-    const unsigned char *p=(const unsigned char*)text;
-    unsigned n=0;bool have=false;
     s_text_chunk_count=0;s_text_chunk_idx=0;
-    s_text_chunks[0]=s_text_buf;
-    while(*p && n<sizeof(s_text_buf)-4 && s_text_chunk_count<24) {
-        unsigned elen=sentence_end_len(p);
-        unsigned clen=elen?elen:(*p<0x80?1:(*p<0xe0?2:3));
-        if(n+clen>=sizeof(s_text_buf)-1) break;
-        for(unsigned i=0;i<clen;i++) s_text_buf[n++]=(char)p[i];
-        p+=clen;have=true;
-        if(elen) {
+    if(!text || !*text || !s_text_submit) return false;
+    const unsigned char *p=(const unsigned char*)text;
+    size_t remaining=strlen(text),n=0;
+    if(remaining>=sizeof(s_text_buf)) return false;
+    s_text_chunks[0]=s_text_buf;s_text_chunk_count=1;
+    while(remaining) {
+        unsigned elen=sentence_end_len(p,remaining);
+        unsigned clen=*p<0x80?1:(*p<0xe0?2:(*p<0xf0?3:4));
+        if(clen>remaining || n+clen>=sizeof(s_text_buf)) goto reject;
+        memcpy(s_text_buf+n,p,clen);n+=clen;p+=clen;remaining-=clen;
+        /* Keep any excess sentences together in the final bounded slot. */
+        if(elen && remaining && s_text_chunk_count<sizeof(s_text_chunks)/sizeof(s_text_chunks[0])) {
+            if(n+1>=sizeof(s_text_buf)) goto reject;
             s_text_buf[n++]=0;
-            s_text_chunk_count++;
-            s_text_chunks[s_text_chunk_count]=s_text_buf+n;
+            s_text_chunks[s_text_chunk_count++]=s_text_buf+n;
         }
     }
-    if(!have) return false;
-    if(n==0 || s_text_buf[n-1]!=0) { s_text_buf[n++]=0;s_text_chunk_count++; }
-    s_text_chunk_idx=1; /* chunk 0 is submitted now; the rest are drained later. */
-    return s_text_submit && s_text_submit(s_text_chunks[0]);
+    s_text_buf[n]=0;
+    if(!s_text_submit(s_text_chunks[0])) goto reject;
+    s_text_chunk_idx=1;
+    return true;
+reject:
+    s_text_chunk_count=0;s_text_chunk_idx=0;
+    return false;
 }
 
 static bool live_submit(void *context,const char *text)

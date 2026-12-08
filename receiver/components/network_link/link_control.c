@@ -17,8 +17,45 @@ static bool s_receiver,s_out_valid,s_pending;
 static uint8_t s_mode;
 static message_t s_out,s_request;
 static int64_t s_out_until,s_request_until;
+static uint8_t s_audio_level;
+static int64_t s_audio_at;
+static unsigned s_ripple_base_pct=10;
+static unsigned s_ripple_radius=10;
+static unsigned s_ripple_hue_shift=30;
+static uint8_t s_bands[8];
+static int64_t s_bands_at;
 static void (*s_stats_handler)(const uint8_t values[3]);
 void link_control_set_stats_handler(void (*handler)(const uint8_t values[3])) { s_stats_handler=handler; }
+unsigned link_control_band(unsigned index)
+{
+    if(index>=8) return 0;
+    int64_t now=esp_timer_get_time(),at;uint8_t value;
+    portENTER_CRITICAL(&s_lock);value=s_bands[index];at=s_bands_at;portEXIT_CRITICAL(&s_lock);
+    int64_t age=now-at;
+    if(age<0 || age>200000) return 0;
+    return (unsigned)value*(unsigned)(200000-age)/200000;
+}
+unsigned link_control_ripple_hue_shift(void)
+{
+    portENTER_CRITICAL(&s_lock);unsigned value=s_ripple_hue_shift;portEXIT_CRITICAL(&s_lock);return value;
+}
+unsigned link_control_ripple_radius(void)
+{
+    portENTER_CRITICAL(&s_lock);unsigned value=s_ripple_radius;portEXIT_CRITICAL(&s_lock);return value;
+}
+unsigned link_control_ripple_base_pct(void)
+{
+    portENTER_CRITICAL(&s_lock);unsigned value=s_ripple_base_pct;portEXIT_CRITICAL(&s_lock);return value;
+}
+unsigned link_control_audio_level(void)
+{
+    int64_t now=esp_timer_get_time(),at;
+    uint8_t level;
+    portENTER_CRITICAL(&s_lock);level=s_audio_level;at=s_audio_at;portEXIT_CRITICAL(&s_lock);
+    int64_t age=now-at;
+    if(age<0 || age>300000) return 0;
+    return (unsigned)level*(unsigned)(300000-age)/300000;
+}
 
 esp_err_t link_control_apply(const uint8_t *data,size_t length,uint8_t reply[10])
 {
@@ -31,6 +68,21 @@ esp_err_t link_control_apply(const uint8_t *data,size_t length,uint8_t reply[10]
         else if(memcmp(data+4,mac,6)) result=ESP_ERR_INVALID_STATE;
         else if(!s_stats_handler) result=ESP_ERR_NOT_SUPPORTED;
         else s_stats_handler(data+1); /* Latest-value queue; never block HID or BLE callbacks. */
+    }
+    else if(length>=2 && data[0]==34) {
+        /* 电脑端音乐电平（可选第三字节为涟漪底色百分比），只更新电平。 */
+        portENTER_CRITICAL(&s_lock);
+        s_audio_level=data[1];s_audio_at=esp_timer_get_time();
+        if(length>=3 && data[2]<=40) s_ripple_base_pct=data[2];
+        if(length>=4 && data[3]>=4 && data[3]<=20) s_ripple_radius=data[3];
+        if(length>=5 && data[4]<=180) s_ripple_hue_shift=data[4];
+        portEXIT_CRITICAL(&s_lock);
+    }
+    else if(length==9 && data[0]==35) {
+        /* 8 段频谱电平。 */
+        portENTER_CRITICAL(&s_lock);
+        memcpy(s_bands,data+1,8);s_bands_at=esp_timer_get_time();
+        portEXIT_CRITICAL(&s_lock);
     }
     else if(length) result=network_apply_mode(data,length);
     memset(reply,0,10);reply[0]=result;reply[1]=result>>8;
@@ -95,7 +147,7 @@ static void control_task(void *arg)
                 portEXIT_CRITICAL(&s_lock);
                 if(match) bringup_usb_packet(item.type,item.sequence,item.data,item.length);
             } else if(!s_receiver && item.type==LX_MSG_CONTROL) {
-                bool route_ok=(item.route==LX_CONTROL_USB && s_mode==0) ||
+                bool route_ok=(item.route==LX_CONTROL_USB && (s_mode==0 || bringup_usb_cdc_active())) ||
                     (item.route==LX_CONTROL_RADIO && s_mode==3) || (item.route==LX_CONTROL_WIFI && s_mode==2);
                 portENTER_CRITICAL(&s_lock);bool room=!s_out_valid;portEXIT_CRITICAL(&s_lock);
                 if(route_ok && room) {

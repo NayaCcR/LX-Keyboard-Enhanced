@@ -20,6 +20,8 @@ enum {
     PIN_POWER_SDA=41, PIN_POWER_SCL=40,
 };
 esp_err_t board_init(bool usb_host);
+void board_set_usb_mux(bool host_to_h1, bool enable_sd);
+bool board_vbus_present(void);
 esp_err_t board_scan(uint8_t data[BOARD_SCAN_BYTES]);
 void board_print_i2c(void);
 void board_print_uart(void);
@@ -66,5 +68,6 @@ void board_audio_test(void);
 void board_audio_channel_test(void);
 esp_err_t board_audio_stop(void);
 esp_err_t usb_host_base_start(void (*mouse_input)(const lx_mouse_sample_t *));
+bool usb_host_mouse_connected(void);
 void board_print_mouse(void);
 esp_err_t board_mouse_recover(bool fault);

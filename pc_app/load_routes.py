@@ -83,7 +83,13 @@ class LoadRoutes:
         order=[usb_route,ble_route,receiver_route]
         if self.last_ok=='ble':order=[ble_route,usb_route,receiver_route]
         elif self.last_ok in ('wifi','now'):order=[receiver_route,usb_route,ble_route]
+        last_error=None
         for attempt in order:
-            result=attempt()
+            try:result=attempt()
+            except AmbiguousTarget:raise
+            except (SyncUnavailable,OSError,TimeoutError) as error:
+                last_error=error
+                continue
             if result:return result
+        if last_error:raise last_error
         return '等待键盘连接 · 支持 USB、蓝牙及接收器'

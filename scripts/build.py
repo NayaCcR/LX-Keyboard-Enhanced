@@ -80,7 +80,10 @@ def main():
     parser.add_argument('--expect-mac',help='Optional extra device identity check')
     parser.add_argument('--backup-cache',help='Optional verified backup chunk cache directory')
     parser.add_argument('--power-port',help='Knob only: keyboard diagnostic port to keep knob power awake')
+    parser.add_argument('--no-voice',action='store_true',help='Keyboard only: build compile-time no-voice variant into build-no-voice')
     args=parser.parse_args()
+    if args.no_voice and args.board!='keyboard':
+        parser.error('--no-voice applies only to board keyboard')
     if args.flash and (args.board=='all' or args.action!='build' or not args.port):
         parser.error('--flash requires one board, --action build and --port')
     if args.power_port and (args.board!='knob' or args.power_port==args.port):
@@ -92,9 +95,14 @@ def main():
     with KnobPower(args.power_port) as power:
       for board in boards:
         project=ROOT/board
-        path=logs/f'{datetime.datetime.now():%Y%m%d-%H%M%S}-{board}-{args.action}.log'
-        command=[sys.executable,str(idf/'tools/idf.py'),'-C',str(project),args.action]
-        print(f'{board}: ESP-IDF {VERSION}; log={path}',flush=True)
+        variant='-no-voice' if (board=='keyboard' and args.no_voice) else ''
+        path=logs/f'{datetime.datetime.now():%Y%m%d-%H%M%S}-{board}{variant}-{args.action}.log'
+        command=[sys.executable,str(idf/'tools/idf.py'),'-C',str(project)]
+        if board=='keyboard' and args.no_voice:
+            nv_build=project/'build-no-voice'
+            command += ['-B',str(nv_build),'-DLX_NO_VOICE=1',f'-DSDKCONFIG={nv_build/"sdkconfig"}']
+        command.append(args.action)
+        print(f'{board}{variant}: ESP-IDF {VERSION}; log={path}',flush=True)
         with path.open('w',encoding='utf8') as log:
             result=subprocess.run(command,env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
         if result.returncode:

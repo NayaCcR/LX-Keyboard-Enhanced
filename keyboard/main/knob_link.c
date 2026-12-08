@@ -4,6 +4,7 @@
 #include "knob_link.h"
 #include "board.h"
 #include "battery_led.h"
+#include "ble_keys.h"
 #include "user_controls.h"
 #include "power_policy.h"
 #include "esp_timer.h"
@@ -96,7 +97,10 @@ static void knob_task(void *arg)
         if(now>=next_power) {
             next_power=now+500000;
             if(board_power_read(&s_mv,&s_ma)==ESP_OK) {
-                battery_led_sample(true,s_mv,s_ma,board_battery_percent(),board_battery_charging());
+                uint8_t pct=board_battery_percent();
+                bool chg=board_battery_charging();
+                battery_led_sample(true,s_mv,s_ma,pct,chg);
+                ble_keys_notify_battery(pct);
                 uint8_t p[]={s_mv,s_mv>>8,(uint16_t)s_ma,(uint16_t)s_ma>>8};
                 if(ready && send_frame(0x82,p,4)) s_power_written++;
             } else { s_power_errors++;battery_led_sample(false,0,0,0,false); }

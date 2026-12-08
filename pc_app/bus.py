@@ -32,38 +32,49 @@ class KeyboardBus:
 
     @staticmethod
     def _drain(entry):
-        try:
-            waiting = entry['serial'].in_waiting
-            if waiting:
-                entry['decoder'].feed(entry['serial'].read(waiting))
-        except Exception:
-            pass
+        waiting = entry['serial'].in_waiting
+        if waiting:
+            entry['decoder'].feed(entry['serial'].read(waiting))
+
+    def _discard(self, port):
+        entry = self.ports.pop(port, None)
+        if entry is not None:
+            try: entry['serial'].close()
+            except Exception: pass
 
     # -- traffic -------------------------------------------------------
     def send(self, port, kind, payload):
         with self.lock:
             if self.paused:
                 raise RuntimeError('设备正在配置，稍后重试')
-            entry = self._entry(port)
-            self._drain(entry)
-            self.sequence = (self.sequence + 1) & 0xFFFFFFFF
-            entry['serial'].write(encode(Packet(kind, self.sequence, 0, payload)))
+            try:
+                entry = self._entry(port)
+                self._drain(entry)
+                self.sequence = (self.sequence + 1) & 0xFFFFFFFF
+                entry['serial'].write(encode(Packet(kind, self.sequence, 0, payload)))
+            except OSError:
+                self._discard(port)
+                raise
 
     def exchange(self, port, kind, payload, reply_kind, timeout=1.5):
         with self.lock:
             if self.paused:
                 raise RuntimeError('设备正在配置，稍后重试')
-            entry = self._entry(port)
-            self._drain(entry)
-            self.sequence = (self.sequence + 1) & 0xFFFFFFFF
-            sequence = self.sequence
-            entry['serial'].write(encode(Packet(kind, sequence, 0, payload)))
-            until = time.monotonic() + timeout
-            while time.monotonic() < until:
-                for packet in entry['decoder'].feed(entry['serial'].read(256)):
-                    if packet.sequence == sequence and packet.type == reply_kind:
-                        return packet
-            raise TimeoutError(f'{port}: no reply')
+            try:
+                entry = self._entry(port)
+                self._drain(entry)
+                self.sequence = (self.sequence + 1) & 0xFFFFFFFF
+                sequence = self.sequence
+                entry['serial'].write(encode(Packet(kind, sequence, 0, payload)))
+                until = time.monotonic() + timeout
+                while time.monotonic() < until:
+                    for packet in entry['decoder'].feed(entry['serial'].read(256)):
+                        if packet.sequence == sequence and packet.type == reply_kind:
+                            return packet
+                raise TimeoutError(f'{port}: no reply')
+            except OSError:
+                self._discard(port)
+                raise
 
     # -- handoff -------------------------------------------------------
     def pause(self):
@@ -109,7 +120,8 @@ class BusSession:
 
     def stats(self, values):
         cpu, gpu, ram = values['cpu'], values['gpu'], values['ram']
-        if any(type(v) is not int for v in (cpu, gpu, ram)):
+        if any(type(v) is not int for v in (cpu, gpu, ram)) or not (
+                0 <= cpu <= 100 and 0 <= ram <= 100 and (0 <= gpu <= 100 or gpu == 0xFF)):
             raise ValueError('Invalid load sample')
         reply = self.exchange(HOST_STATS, bytes((cpu, gpu, ram)), ACK)
         if reply.payload:

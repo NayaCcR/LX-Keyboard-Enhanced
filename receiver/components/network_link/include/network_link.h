@@ -37,6 +37,7 @@ void wifi_mouse_submit(const lx_mouse_sample_t *sample);
 void wifi_host_stats(const uint8_t values[3]);
 void wifi_set_stats_handler(void (*handler)(const uint8_t values[3]));
 bool wifi_input_active(void);
+bool wifi_keys_connected(void);
 void wifi_keys_stats(void);
 void wifi_keys_trace_clear(void);
 void wifi_keys_trace_print(void);

@@ -108,13 +108,23 @@ class Streamer:
         raise RuntimeError('未找到可用通道：' + ' / '.join(errors[-2:]))
 
     # -- sending -------------------------------------------------------
+    def _send_serial(self, payload):
+        if self.kind == 'receiver':
+            from lx_protocol import CONTROL_REPLY
+            from load_protocol import confirm
+            # Receiver forwarding permits only one outstanding CONTROL request.
+            reply = self.session.exchange(CONTROL, payload, CONTROL_REPLY)
+            confirm(reply.payload, self.peer)
+        else:
+            self.session.send(CONTROL, payload)
+
     def send(self, level, base_pct=10, radius=10, hue_shift=30):
         level = max(0, min(255, int(level)))
         base_pct = max(0, min(40, int(base_pct)))
         radius = max(4, min(20, int(radius)))
         hue_shift = max(0, min(180, int(hue_shift)))
         if self.kind in ('usb', 'receiver'):
-            self.session.send(CONTROL, bytes((34, level, base_pct, radius, hue_shift)))
+            self._send_serial(bytes((34, level, base_pct, radius, hue_shift)))
         elif self.kind == 'ble':
             self.ble.send_level(level, base_pct, radius, hue_shift)
         else:
@@ -123,7 +133,7 @@ class Streamer:
     def send_bands(self, bands):
         payload = bytes([35] + [max(0, min(255, int(v))) for v in list(bands)[:8]])
         if self.kind in ('usb', 'receiver'):
-            self.session.send(CONTROL, payload)
+            self._send_serial(payload)
         elif self.kind == 'ble':
             self.ble.send_bands(list(bands)[:8])
         else:

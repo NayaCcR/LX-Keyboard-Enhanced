@@ -57,6 +57,11 @@ bool wifi_input_active(void)
     portENTER_CRITICAL(&s_lock);bool owns=s_owns_input;portEXIT_CRITICAL(&s_lock);
     return owns;
 }
+bool wifi_keys_connected(void)
+{
+    portENTER_CRITICAL(&s_lock);bool ok=s_connected && s_peer_seen;portEXIT_CRITICAL(&s_lock);
+    return ok;
+}
 void wifi_keys_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us)
 {
     item_t item={*report,sequence,event_us};

@@ -28,13 +28,15 @@ static lx_mouse_queue_t s_mouse;
 static lx_consumer_queue_t s_consumer;
 void usb_consumer_submit(uint16_t usage)
 {
+    if(!s_task) return;
     portENTER_CRITICAL(&s_lock);lx_consumer_push(&s_consumer,usage);portEXIT_CRITICAL(&s_lock);
-    if(s_task) xTaskNotifyGive(s_task);
+    xTaskNotifyGive(s_task);
 }
 void usb_mouse_submit(const lx_mouse_sample_t *sample)
 {
+    if(!s_task) return;
     portENTER_CRITICAL(&s_lock);lx_mouse_queue_push(&s_mouse,sample);portEXIT_CRITICAL(&s_lock);
-    if(s_task) xTaskNotifyGive(s_task);
+    xTaskNotifyGive(s_task);
 }
 
 void tud_hid_report_complete_cb(uint8_t instance,uint8_t const *report,uint16_t length)

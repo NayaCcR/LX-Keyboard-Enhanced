@@ -1,0 +1,39 @@
+[package]
+name = "lx-keyboard-desktop"
+version = "1.0.2"
+description = "LX Keyboard Desktop Configurator & Firmware Flasher"
+authors = ["LX Keyboard"]
+edition = "2021"
+
+[lib]
+name = "lx_keyboard_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+espflash = { version = "4.7", default-features = false, features = ["serialport"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4.7"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+windows = { version = "0.62", features = [
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_GenericAttributeProfile",
+  "Devices_Enumeration",
+  "Foundation",
+  "Foundation_Collections",
+  "Storage_Streams",
+] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

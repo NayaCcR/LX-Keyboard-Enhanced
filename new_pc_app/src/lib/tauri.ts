@@ -1,0 +1,835 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type DeviceRole = "keyboard" | "receiver";
+export type TransportKind = "usb" | "ble";
+
+export interface ConnectionTarget {
+  transport: TransportKind;
+  id: string;
+}
+
+export interface UsbDeviceInfo {
+  port: string;
+  role: DeviceRole;
+  serial: string;
+  vid: number;
+  pid: number;
+  product?: string | null;
+}
+
+export interface BleDeviceInfo {
+  id: string;
+  name: string;
+  v3Supported: boolean;
+}
+
+export interface DiscoveredTargets {
+  usbDevices: UsbDeviceInfo[];
+  bleDevices: BleDeviceInfo[];
+}
+
+export interface CapabilityFlags {
+  raw: number;
+  battery: boolean;
+  batteryExact: boolean;
+  sle: boolean;
+  usbCdcOnly: boolean;
+  bleMgmt: boolean;
+  bleBas: boolean;
+  voice: boolean;
+  lighting: boolean;
+  powerPolicy: boolean;
+  customKeys: boolean;
+}
+
+export interface V3DeviceInfo {
+  deviceRole: number;
+  roleLabel: string;
+  hwVariant: number;
+  hwLabel: string;
+  fwFlavor: number;
+  flavorLabel: string;
+  v3Major: number;
+  v3Minor: number;
+  capabilities: CapabilityFlags;
+  mac: string;
+  maxPayload: number;
+  fwVersion: string;
+}
+
+export interface V3RuntimeStatus {
+  activeInput: number;
+  activeInputLabel: string;
+  savedInput: number;
+  savedInputLabel: string;
+  activeUsbPolicy: number;
+  activeUsbPolicyLabel: string;
+  savedUsbPolicy: number;
+  savedUsbPolicyLabel: string;
+  usbRole: number;
+  usbMounted: boolean;
+  usbHidEnabled: boolean;
+  usbCdcActive: boolean;
+  usbHostMouseConnected: boolean;
+  bleConnected: boolean;
+  bleEncrypted: boolean;
+  bleAdvertising: boolean;
+  wifiReceiverOnline: boolean;
+  espnowReceiverOnline: boolean;
+  sleActive: boolean;
+  switching: boolean;
+  bleActiveSlot: number;
+  bleBondCount: number;
+  uptimeMs: number;
+  voiceCompiledIn: boolean;
+  voiceActive: boolean;
+}
+
+export interface V3BatteryStatus {
+  valid: boolean;
+  percent: number | null;
+  charging: boolean | null;
+  estimated: boolean;
+  lowVoltageBlocked: boolean;
+  lowPercentBlocked: boolean;
+  source: number;
+  sourceLabel: string;
+  voltageMv: number | null;
+  currentMa: number | null;
+  sampleAgeMs: number | null;
+  readAtMs: number;
+}
+
+export interface DeviceOverviewSnapshot {
+  transport: TransportKind;
+  targetId: string;
+  displayName: string;
+  protocolVersion: number;
+  v3Supported: boolean;
+  info: V3DeviceInfo | null;
+  status: V3RuntimeStatus | null;
+  battery: V3BatteryStatus | null;
+}
+
+export interface V3StatusAndBattery {
+  status: V3RuntimeStatus;
+  battery: V3BatteryStatus;
+}
+
+export interface V3ModeSetResult {
+  rebootRequired: boolean;
+  message: string;
+  targetInput: number;
+  targetUsbPolicy: number;
+  activeInput: number;
+  activeUsbPolicy: number;
+}
+
+export interface BleSlotRecord {
+  slot: number;
+  bonded: boolean;
+  active: boolean;
+  connected: boolean;
+  peerAddrType: number | null;
+  peerAddr: string | null;
+}
+
+export interface V3BleStatus {
+  bleRunning: boolean;
+  connected: boolean;
+  encrypted: boolean;
+  advertising: boolean;
+  pairingOpen: boolean;
+  basSubscribed: boolean;
+  mgmtSubscribed: boolean;
+  activeSlot: number;
+  slotCount: number;
+  bondCount: number;
+  rssi: number | null;
+  txPowerMode: number;
+  currentTxDbm: number;
+  deviceName: string;
+  slots: BleSlotRecord[];
+}
+
+export type BleActionInput =
+  | { kind: "pairingStart"; slot: number | null }
+  | { kind: "selectSlot"; slot: number }
+  | { kind: "clearSlot"; slot: number }
+  | { kind: "clearAll" }
+  | { kind: "disconnect" }
+  | { kind: "setPowerMode"; mode: number }
+  | { kind: "setName"; name: string };
+
+export interface V3BleActionResult {
+  activeSlot: number;
+  bondCount: number;
+  refreshed: V3BleStatus | null;
+}
+
+export interface KeyboardLightingState {
+  port: string;
+  serial: string;
+  lowVoltageProtection: boolean;
+  mode: number;
+  modeLabel: string;
+  hue: number;
+  saturation: number;
+  value: number;
+  brightnessPercent: number;
+  speed: number;
+  periodMs: number;
+  hexColor: string;
+  readAtMs: number;
+}
+
+export interface SaveLightingInput {
+  mode: number;
+  hue: number;
+  saturation: number;
+  value: number;
+  speed: number;
+  lowVoltageProtection: boolean;
+}
+
+export interface CustomKeysState {
+  leftAction: number;
+  rightAction: number;
+}
+
+export interface PowerSettingsState {
+  lightsOffSeconds: number;
+  shutdownSeconds: number;
+  lowBatteryPercent: number;
+}
+
+export interface LightingModeOption {
+  mode: number;
+  label: string;
+  category: "static" | "rainbow" | "reactive" | "off";
+  usesColor: boolean;
+  usesSpeed: boolean;
+  description: string;
+}
+
+export const LIGHTING_MODE_OPTIONS: ReadonlyArray<LightingModeOption> = [
+  {
+    mode: 0,
+    label: "常亮",
+    category: "static",
+    usesColor: true,
+    usesSpeed: false,
+    description: "全键保持单一自定义色彩与亮度",
+  },
+  {
+    mode: 1,
+    label: "呼吸",
+    category: "static",
+    usesColor: true,
+    usesSpeed: true,
+    description: "按速度周期平滑明暗呼吸起伏",
+  },
+  {
+    mode: 2,
+    label: "律动",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "跟随板载麦克风环境音量实时明暗跳动",
+  },
+  {
+    mode: 6,
+    label: "彩虹·流动",
+    category: "rainbow",
+    usesColor: true,
+    usesSpeed: true,
+    description: "360° 全彩渐变沿灯带平滑流动",
+  },
+  {
+    mode: 7,
+    label: "彩虹·漂移",
+    category: "rainbow",
+    usesColor: true,
+    usesSpeed: true,
+    description: "6 倍慢速柔和色相漂移，适合沉浸办公",
+  },
+  {
+    mode: 8,
+    label: "彩虹·擦除",
+    category: "rainbow",
+    usesColor: true,
+    usesSpeed: true,
+    description: "每周期递进 15° 色相，从左向右柔光刷过",
+  },
+  {
+    mode: 9,
+    label: "音乐律动",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "跟随主机推送音频电平同步脉动",
+  },
+  {
+    mode: 10,
+    label: "音乐涟漪",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "固定底亮之上，随节拍沿灯带推开亮环",
+  },
+  {
+    mode: 11,
+    label: "彩虹涟漪",
+    category: "rainbow",
+    usesColor: true,
+    usesSpeed: true,
+    description: "流动彩虹底色叠加节拍亮度涟漪",
+  },
+  {
+    mode: 12,
+    label: "区域涟漪",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "在键位二维平面上随机绽放撞色波纹",
+  },
+  {
+    mode: 13,
+    label: "频谱·渐进",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "横向 8 频段自底排向上逐行生长",
+  },
+  {
+    mode: 14,
+    label: "频谱·翻转",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: false,
+    description: "常驻底色之上，激活频段翻转成互补色",
+  },
+  {
+    mode: 5,
+    label: "关闭装饰灯",
+    category: "off",
+    usesColor: false,
+    usesSpeed: false,
+    description: "关闭主键区装饰背光，仅保留必要状态指示",
+  },
+];
+
+export const CUSTOM_KEY_ACTION_OPTIONS: ReadonlyArray<{
+  code: number;
+  label: string;
+  detail: string;
+}> = [
+  { code: 0x4b, label: "PageUp（上一页）", detail: "向上翻页（方向簇左上方默认）" },
+  { code: 0x4e, label: "PageDown（下一页）", detail: "向下翻页（方向簇右上方默认）" },
+  { code: 0x4a, label: "Home（行首）", detail: "光标跳至行首或顶部" },
+  { code: 0x4d, label: "End（行尾）", detail: "光标跳至行尾或底部" },
+  { code: 0x49, label: "Insert（插入）", detail: "切换插入 / 改写模式" },
+  { code: 0x4c, label: "Delete（向后删除）", detail: "删除光标右侧字符" },
+  { code: 0x46, label: "PrintScreen（截图）", detail: "触发系统屏幕截图" },
+  { code: 0x47, label: "ScrollLock（滚动锁定）", detail: "切换滚动锁定状态" },
+  { code: 0x48, label: "Pause（暂停）", detail: "发送 Pause / Break 键码" },
+  { code: 0x01, label: "Fn 组合层键", detail: "按住触发固件 Fn 功能层" },
+  { code: 0x00, label: "禁用此按键", detail: "按下不发送任何键码" },
+];
+
+export const USB_POLICY_HID_CDC = 0;
+export const USB_POLICY_CDC_ONLY = 1;
+export const USB_POLICY_HOST = 2;
+export const USB_POLICY_AUTO = 3;
+
+export const INPUT_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  shortLabel: string;
+  description: string;
+  requiresSleCap?: boolean;
+}> = [
+  {
+    value: 0,
+    label: "USB 有线",
+    shortLabel: "USB",
+    description: "有线低延迟键鼠输出，保留 USB CDC 配置口，H1 鼠标经内置 Hub 直连电脑",
+  },
+  {
+    value: 1,
+    label: "蓝牙 BLE",
+    shortLabel: "BLE",
+    description: "蓝牙无线连接（3 设备槽位）；插电脑保留 CDC + Hub 鼠标，拔线自动切 H1 鼠标无线转发",
+  },
+  {
+    value: 2,
+    label: "接收器 Wi-Fi",
+    shortLabel: "Wi-Fi",
+    description: "通过 2.4GHz Wi-Fi 接收器传输按键与语音；插电脑保留 CDC + Hub 鼠标，拔线自动转发 H1 鼠标",
+  },
+  {
+    value: 3,
+    label: "接收器 ESP-NOW",
+    shortLabel: "ESP-NOW",
+    description: "通过接收器低延迟 ESP-NOW 无线输出；插电脑保留 CDC + Hub 鼠标，拔线自动转发 H1 鼠标",
+  },
+  {
+    value: 4,
+    label: "星闪 SLE",
+    shortLabel: "SLE",
+    description: "转发键盘报文至外置星闪模组（插电脑保留 CDC + Hub 鼠标；SLE 暂不支持无线鼠标转发）",
+    requiresSleCap: true,
+  },
+];
+
+export const USB_POLICY_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    value: 3,
+    label: "自动检测（插电脑保留 CDC + Hub 鼠标，纯无线转发 H1 鼠标）",
+    shortLabel: "自动检测（默认）",
+    description: "优先检测电脑 USB 枚举以保留 CDC 调参并让 H1 鼠标走内置 Hub 直连电脑；未插电脑时自动关闭 CDC 并切换为 H1 鼠标无线转发",
+  },
+  {
+    value: 1,
+    label: "强制保留 CDC（仅充电调参 + 内置 Hub 鼠标）",
+    shortLabel: "强制保留 CDC",
+    description: "始终保持 USB Device CDC 配置口与内置 Hub 通路，不切入 H1 无线鼠标转发",
+  },
+  {
+    value: 2,
+    label: "强制 USB Host（始终无线转发 H1 鼠标）",
+    shortLabel: "强制 H1 转发",
+    description: "始终关闭 USB CDC 并由键盘主控读取 H1 外接鼠标无线转发（插电脑时无 USB 串口）",
+  },
+  {
+    value: 0,
+    label: "HID + CDC（USB 有线模式专用）",
+    shortLabel: "HID + CDC",
+    description: "仅用于 USB 有线输入模式，同时暴露标准 USB 键鼠、SD 读卡与 CDC 配置口",
+  },
+];
+
+export const BLE_POWER_MODE_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  description: string;
+}> = [
+  { value: 0, label: "自动动态功率", description: "广播/重连使用高功率，稳定后按 RSSI 自动调节" },
+  { value: 1, label: "高功率 (20 dBm)", description: "复杂无线环境下优先保障穿墙与抗干扰稳定性" },
+  { value: 2, label: "节能功率 (9 dBm)", description: "近距离桌面使用，降低射频发射功耗" },
+];
+
+export function hsvToRgb(hue: number, saturation: number, value = 255): [number, number, number] {
+  const h = Math.max(0, Math.min(255, hue)) / 255;
+  const s = Math.max(0, Math.min(255, saturation)) / 255;
+  const v = Math.max(0, Math.min(255, value)) / 255;
+
+  let r = v;
+  let g = v;
+  let b = v;
+  if (s > 0) {
+    const sector = Math.floor(h * 6);
+    const f = h * 6 - sector;
+    const p = v * (1 - s);
+    const q = v * (1 - s * f);
+    const t = v * (1 - s * (1 - f));
+    switch (((sector % 6) + 6) % 6) {
+      case 0:
+        r = v;
+        g = t;
+        b = p;
+        break;
+      case 1:
+        r = q;
+        g = v;
+        b = p;
+        break;
+      case 2:
+        r = p;
+        g = v;
+        b = t;
+        break;
+      case 3:
+        r = p;
+        g = q;
+        b = v;
+        break;
+      case 4:
+        r = t;
+        g = p;
+        b = v;
+        break;
+      default:
+        r = v;
+        g = p;
+        b = q;
+        break;
+    }
+  }
+
+  return [
+    Math.round(Math.max(0, Math.min(255, r * 255))),
+    Math.round(Math.max(0, Math.min(255, g * 255))),
+    Math.round(Math.max(0, Math.min(255, b * 255))),
+  ];
+}
+
+export function hsvToHex(hue: number, saturation: number, value = 255): string {
+  const [r, g, b] = hsvToRgb(hue, saturation, value);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b
+    .toString(16)
+    .padStart(2, "0")}`.toUpperCase();
+}
+
+export function hexToHueSat(hex: string): { hue: number; saturation: number } | null {
+  const cleaned = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(cleaned)) return null;
+  const r = parseInt(cleaned.slice(0, 2), 16) / 255;
+  const g = parseInt(cleaned.slice(2, 4), 16) / 255;
+  const b = parseInt(cleaned.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  if (max === 0 || d === 0) {
+    return { hue: 0, saturation: 0 };
+  }
+  const s = d / max;
+  let h = 0;
+  if (max === r) {
+    h = (g - b) / d + (g < b ? 6 : 0);
+  } else if (max === g) {
+    h = (b - r) / d + 2;
+  } else {
+    h = (r - g) / d + 4;
+  }
+  h /= 6;
+  return {
+    hue: Math.round(h * 255),
+    saturation: Math.round(s * 255),
+  };
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function formatInvokeError(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return "与桌面硬件服务通信失败";
+}
+
+async function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前运行在普通浏览器预览模式下，请通过 Tauri 桌面窗口连接键盘设备。");
+  }
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (error) {
+    throw new Error(formatInvokeError(error));
+  }
+}
+
+export async function listUsbDevices(): Promise<UsbDeviceInfo[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<UsbDeviceInfo[]>("list_usb_devices");
+  } catch (error) {
+    throw new Error(formatInvokeError(error));
+  }
+}
+
+export async function discoverTargets(): Promise<DiscoveredTargets> {
+  if (!isTauriRuntime()) {
+    return { usbDevices: [], bleDevices: [] };
+  }
+  try {
+    return await invoke<DiscoveredTargets>("discover_targets");
+  } catch (error) {
+    throw new Error(formatInvokeError(error));
+  }
+}
+
+export async function probeDeviceOverview(
+  target?: ConnectionTarget | null
+): Promise<DeviceOverviewSnapshot> {
+  return invokeDesktop<DeviceOverviewSnapshot>("probe_device_overview", {
+    target: target ?? null,
+  });
+}
+
+export async function refreshV3StatusAndBattery(
+  target?: ConnectionTarget | null
+): Promise<V3StatusAndBattery> {
+  return invokeDesktop<V3StatusAndBattery>("refresh_v3_status_and_battery", {
+    target: target ?? null,
+  });
+}
+
+export async function setV3ModePolicy(params: {
+  target?: ConnectionTarget | null;
+  inputTransport: number;
+  usbPolicy: number;
+}): Promise<V3ModeSetResult> {
+  return invokeDesktop<V3ModeSetResult>("set_v3_mode_policy", {
+    target: params.target ?? null,
+    inputTransport: params.inputTransport,
+    usbPolicy: params.usbPolicy,
+  });
+}
+
+export async function readV3BleStatus(
+  target?: ConnectionTarget | null
+): Promise<V3BleStatus> {
+  return invokeDesktop<V3BleStatus>("read_v3_ble_status", {
+    target: target ?? null,
+  });
+}
+
+export async function executeV3BleAction(params: {
+  target?: ConnectionTarget | null;
+  action: BleActionInput;
+}): Promise<V3BleActionResult> {
+  return invokeDesktop<V3BleActionResult>("execute_v3_ble_action", {
+    target: params.target ?? null,
+    action: params.action,
+  });
+}
+
+export async function readKeyboardLighting(port?: string | null): Promise<KeyboardLightingState> {
+  return invokeDesktop<KeyboardLightingState>("read_keyboard_lighting", {
+    port: port ?? null,
+  });
+}
+
+export async function saveKeyboardLighting(params: {
+  port?: string | null;
+  input: SaveLightingInput;
+}): Promise<KeyboardLightingState> {
+  return invokeDesktop<KeyboardLightingState>("save_keyboard_lighting", {
+    port: params.port ?? null,
+    input: params.input,
+  });
+}
+
+export async function readCustomKeys(port?: string | null): Promise<CustomKeysState> {
+  return invokeDesktop<CustomKeysState>("read_custom_keys", {
+    port: port ?? null,
+  });
+}
+
+export async function saveCustomKeys(params: {
+  port?: string | null;
+  desired: CustomKeysState;
+}): Promise<CustomKeysState> {
+  return invokeDesktop<CustomKeysState>("save_custom_keys", {
+    port: params.port ?? null,
+    desired: params.desired,
+  });
+}
+
+export async function readPowerSettings(port?: string | null): Promise<PowerSettingsState> {
+  return invokeDesktop<PowerSettingsState>("read_power_settings", {
+    port: port ?? null,
+  });
+}
+
+export async function savePowerSettings(params: {
+  port?: string | null;
+  desired: PowerSettingsState;
+}): Promise<PowerSettingsState> {
+  return invokeDesktop<PowerSettingsState>("save_power_settings", {
+    port: params.port ?? null,
+    desired: params.desired,
+  });
+}
+
+// ==================== 固件拉取（GitHub / Gitee / CNB）与纯 Rust 烧录接口 ====================
+
+export type ReleaseChannel = "github" | "gitee" | "cnb";
+export type TargetBoard = "keyboard" | "knob" | "receiver";
+
+export interface ReleaseAssetInfo {
+  name: string;
+  size: number;
+  downloadUrl: string;
+  isFirmwareCandidate: boolean;
+  sha256Hint: string | null;
+}
+
+export interface ReleaseInfo {
+  tagName: string;
+  name: string;
+  body: string;
+  prerelease: boolean;
+  publishedAt: string;
+  assets: ReleaseAssetInfo[];
+}
+
+export interface ReleaseListResponse {
+  channel: ReleaseChannel;
+  repo: string;
+  configured: boolean;
+  releases: ReleaseInfo[];
+}
+
+export interface DownloadProgressEvent {
+  phase: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  message: string;
+}
+
+export interface FlashSegmentPlan {
+  offset: number;
+  offsetHex: string;
+  fileName: string;
+  filePath: string;
+  size: number;
+  sha256: string;
+}
+
+export interface BoardFirmwarePlan {
+  board: TargetBoard;
+  boardLabel: string;
+  detectedProject: string | null;
+  appVersion: string | null;
+  idfVersion: string | null;
+  supportsUpgradeOnly: boolean;
+  supportsFullFlash: boolean;
+  fullOverwritesNvs: boolean;
+  upgradeSegments: FlashSegmentPlan[];
+  fullSegments: FlashSegmentPlan[];
+}
+
+export interface ResolvedFirmwareBundle {
+  sourceLabel: string;
+  packageKind: "manifest_zip" | "split_bins" | "single_bin" | string;
+  version: string | null;
+  flavor: string | null;
+  keyboardVariant: string | null;
+  gitRevision: string | null;
+  boards: BoardFirmwarePlan[];
+  warnings: string[];
+}
+
+export interface FlashSerialPortInfo {
+  port: string;
+  vid: number | null;
+  pid: number | null;
+  bridgeLabel: string;
+  product: string | null;
+  serialNumber: string | null;
+  isLikelyFlashPort: boolean;
+  isProductCdc: boolean;
+}
+
+export interface ProbedChipInfo {
+  port: string;
+  chip: string;
+  revision: string;
+  flashSizeLabel: string;
+  flashSizeBytes: number;
+  macAddress: string | null;
+  crystal: string;
+  features: string[];
+  secureBootEnabled: boolean;
+  flashEncryptionEnabled: boolean;
+}
+
+export interface FlashSegmentInput {
+  offset: number;
+  fileName: string;
+  filePath: string;
+  expectedSha256: string | null;
+}
+
+export interface FlashJobInput {
+  port: string;
+  baud: number;
+  targetBoard: TargetBoard;
+  manualBootMode: boolean;
+  eraseAllFirst: boolean;
+  segments: FlashSegmentInput[];
+}
+
+export interface FlashProgressEvent {
+  phase: "connecting" | "erasing" | "writing" | "verifying" | "done" | "error" | string;
+  overallPercent: number;
+  segmentIndex: number;
+  segmentCount: number;
+  currentAddrHex: string;
+  message: string;
+  logLine: string | null;
+}
+
+export interface FlashJobResult {
+  chip: string;
+  macAddress: string | null;
+  flashSizeLabel: string;
+  segmentsWritten: number;
+  totalBytes: number;
+  erasedAll: boolean;
+}
+
+export const DEFAULT_CHANNEL_REPOS: Record<ReleaseChannel, string> = {
+  github: "NayaCcR/LX-Keyboard-Enhanced",
+  gitee: "",
+  cnb: "",
+};
+
+export async function fetchFirmwareReleases(params: {
+  channel: ReleaseChannel;
+  repo?: string | null;
+}): Promise<ReleaseListResponse> {
+  return invokeDesktop<ReleaseListResponse>("fetch_firmware_releases", {
+    channel: params.channel,
+    repo: params.repo ?? null,
+  });
+}
+
+export async function downloadReleaseFirmware(params: {
+  assetName: string;
+  downloadUrl: string;
+  expectedSha256?: string | null;
+}): Promise<ResolvedFirmwareBundle> {
+  return invokeDesktop<ResolvedFirmwareBundle>("download_release_firmware", {
+    assetName: params.assetName,
+    downloadUrl: params.downloadUrl,
+    expectedSha256: params.expectedSha256 ?? null,
+  });
+}
+
+export async function pickLocalFirmware(): Promise<ResolvedFirmwareBundle | null> {
+  return invokeDesktop<ResolvedFirmwareBundle | null>("pick_local_firmware");
+}
+
+export async function listFlashSerialPorts(): Promise<FlashSerialPortInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invokeDesktop<FlashSerialPortInfo[]>("list_flash_serial_ports");
+}
+
+export async function probeFlashSerialChip(params: {
+  port: string;
+  manualBootMode: boolean;
+}): Promise<ProbedChipInfo> {
+  return invokeDesktop<ProbedChipInfo>("probe_flash_serial_chip", {
+    port: params.port,
+    manualBootMode: params.manualBootMode,
+  });
+}
+
+export async function flashDeviceFirmware(input: FlashJobInput): Promise<FlashJobResult> {
+  return invokeDesktop<FlashJobResult>("flash_device_firmware", {
+    input,
+  });
+}

@@ -16,6 +16,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "led_strip.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -30,6 +31,7 @@ static board_hw_version_t s_hw = BOARD_HW_V0_INA219;
 static led_strip_handle_t s_led;
 static SemaphoreHandle_t s_led_lock;
 static SemaphoreHandle_t s_knob_lock;
+static SemaphoreHandle_t s_power_lock;
 static atomic_bool s_knob_on=true;
 static bool s_led_powered;
 /* Match the reference: 10 s dark, 1.5 s up, 1.5 s down, 50% peak.
@@ -124,10 +126,13 @@ esp_err_t board_init(bool usb_host)
     ESP_RETURN_ON_ERROR(gpio_input_enable(PIN_KNOB_POWER),TAG,"knob readback");
     ESP_RETURN_ON_ERROR(output(PIN_AUDIO_POWER_OFF,1,false),TAG,"mute");
     ESP_RETURN_ON_ERROR(gpio_input_enable(PIN_AUDIO_POWER_OFF),TAG,"mute readback");
-    /* USB_SD_EN is active low; only wired USB mode enables the SD path. */
-    ESP_RETURN_ON_ERROR(output(PIN_USB_SD_EN,usb_host?1:0,false),TAG,"USB SD enable");
+    /* Keep ESP32-S3 USB isolated from FE1.1s Hub (GPIO4=1, GPIO6=1) during boot
+     * so ROM USB_SERIAL_JTAG D+ pull-up never triggers a premature hub descriptor
+     * request (Windows Code 43). Main flips GPIO4=0 only after TinyUSB is ready. */
+    (void)usb_host;
+    ESP_RETURN_ON_ERROR(output(PIN_USB_SD_EN,1,false),TAG,"USB SD enable");
     ESP_RETURN_ON_ERROR(gpio_input_enable(PIN_USB_SD_EN),TAG,"USB SD readback");
-    ESP_RETURN_ON_ERROR(output(PIN_USB_MODE,usb_host?1:0,false),TAG,"USB role");
+    ESP_RETURN_ON_ERROR(output(PIN_USB_MODE,1,false),TAG,"USB role");
     ESP_RETURN_ON_ERROR(gpio_input_enable(PIN_USB_MODE),TAG,"USB role readback");
     ESP_RETURN_ON_ERROR(output(PIN_RGB_POWER,1,true),TAG,"RGB off");
     ESP_RETURN_ON_ERROR(output(PIN_SIDE_LED,0,false),TAG,"side LED off");
@@ -149,7 +154,9 @@ esp_err_t board_init(bool usb_host)
     ESP_RETURN_ON_ERROR(gpio_set_pull_mode(PIN_KNOB_RX,GPIO_PULLUP_ONLY),TAG,"UART RX idle");
     ESP_RETURN_ON_ERROR(gpio_set_pull_mode(PIN_KNOB_TX,GPIO_PULLUP_ONLY),TAG,"UART TX idle");
     ESP_RETURN_ON_ERROR(i2c_bus(0,PIN_POWER_SDA,PIN_POWER_SCL,&s_power_bus),TAG,"power I2C");
+#ifdef CONFIG_LX_VOICE_ENABLED
     ESP_RETURN_ON_ERROR(i2c_bus(1,PIN_AUDIO_SDA,PIN_AUDIO_SCL,&s_audio_bus),TAG,"audio I2C");
+#endif
     /* 硬件版本自动识别：V1 魔改版用 SW6224(0x3C)，V0 原版用 INA219(0x40)。 */
     if (i2c_master_probe(s_power_bus, SW6224_ADDR, 50) == ESP_OK) {
         s_hw = BOARD_HW_V1_SW6224;
@@ -164,11 +171,18 @@ esp_err_t board_init(bool usb_host)
     }
     s_led_lock=xSemaphoreCreateMutex();
     s_knob_lock=xSemaphoreCreateMutex();
-    if(!s_led_lock || !s_knob_lock) return ESP_ERR_NO_MEM;
+    s_power_lock=xSemaphoreCreateMutex();
+    if(!s_led_lock || !s_knob_lock || !s_power_lock) return ESP_ERR_NO_MEM;
     side_led_init();
     return ESP_OK;
 }
-esp_err_t board_power_read(uint16_t *mv,int16_t *ma)
+void board_set_usb_mux(bool host_to_h1, bool enable_sd)
+{
+    /* USB_SD_EN is active low; only wired USB device mode enables SD. */
+    gpio_set_level(PIN_USB_SD_EN, (!host_to_h1 && enable_sd) ? 0 : 1);
+    gpio_set_level(PIN_USB_MODE, host_to_h1 ? 1 : 0);
+}
+static esp_err_t power_read_locked(uint16_t *mv,int16_t *ma)
 {
     if (s_hw == BOARD_HW_V1_SW6224) {
         return bsp_sw6224_read_power(mv, ma);
@@ -185,9 +199,21 @@ esp_err_t board_power_read(uint16_t *mv,int16_t *ma)
     if(result==ESP_OK) *ma=(int16_t)(((uint16_t)bytes[0]<<8)|bytes[1]);
     return result;
 }
+esp_err_t board_power_read(uint16_t *mv,int16_t *ma)
+{
+    if(s_power_lock && xSemaphoreTake(s_power_lock,pdMS_TO_TICKS(100))!=pdTRUE) return ESP_ERR_TIMEOUT;
+    esp_err_t rc=power_read_locked(mv,ma);
+    if(s_power_lock) xSemaphoreGive(s_power_lock);
+    return rc;
+}
 uint8_t board_battery_percent(void)
 {
-    if (s_hw == BOARD_HW_V1_SW6224) return bsp_sw6224_percent();
+    if (s_hw == BOARD_HW_V1_SW6224) {
+        if(s_power_lock && xSemaphoreTake(s_power_lock,pdMS_TO_TICKS(100))!=pdTRUE) return 0;
+        uint8_t pct=bsp_sw6224_percent();
+        if(s_power_lock) xSemaphoreGive(s_power_lock);
+        return pct;
+    }
     /* V0 (INA219)：电压粗略估算百分比（无充电状态）。 */
     uint16_t mv=0;int16_t ma=0;
     if (board_power_read(&mv,&ma)!=ESP_OK) return 0;
@@ -197,7 +223,27 @@ uint8_t board_battery_percent(void)
 }
 bool board_battery_charging(void)
 {
-    return s_hw==BOARD_HW_V1_SW6224 && bsp_sw6224_is_charging();
+    if (s_hw != BOARD_HW_V1_SW6224) return false;
+    if(s_power_lock && xSemaphoreTake(s_power_lock,pdMS_TO_TICKS(100))!=pdTRUE) return false;
+    bool chg=bsp_sw6224_is_charging();
+    if(s_power_lock) xSemaphoreGive(s_power_lock);
+    return chg;
+}
+bool board_vbus_present(void)
+{
+    if(s_power_lock && xSemaphoreTake(s_power_lock,pdMS_TO_TICKS(100))!=pdTRUE) return false;
+    bool present=false;
+    if(s_hw==BOARD_HW_V1_SW6224) {
+        present=bsp_sw6224_vbus_present();
+    } else {
+        uint16_t mv=0;int16_t raw_ma=0;
+        if(power_read_locked(&mv,&raw_ma)==ESP_OK) {
+            /* V0 INA219: raw_ma < 0 is battery discharge; external 5V stops >=15 mA battery drain. */
+            present=(raw_ma > -12);
+        }
+    }
+    if(s_power_lock) xSemaphoreGive(s_power_lock);
+    return present;
 }
 board_hw_version_t board_hw_version(void) { return s_hw; }
 i2c_master_bus_handle_t board_power_bus(void) { return s_power_bus; }
@@ -213,22 +259,28 @@ esp_err_t board_scan(uint8_t data[BOARD_SCAN_BYTES])
 i2c_master_bus_handle_t board_audio_bus(void) { return s_audio_bus; }
 void board_print_i2c(void)
 {
-    esp_err_t codec = i2c_master_probe(s_audio_bus,0x18,50);
+    esp_err_t codec = s_audio_bus ? i2c_master_probe(s_audio_bus,0x18,50) : ESP_ERR_NOT_SUPPORTED;
     if (s_hw == BOARD_HW_V1_SW6224) {
         uint16_t mv=0; int16_t ma=0;
         esp_err_t read=board_power_read(&mv,&ma);
-        printf("LX_M0 i2c codec_0x18=%s sw6224_0x3c=OK bus_mv=%u ma=%d percent=%u charging=%u read=%s hw=V1\n",
-               esp_err_to_name(codec),mv,ma,bsp_sw6224_percent(),bsp_sw6224_is_charging(),esp_err_to_name(read));
+        printf("LX_M0 i2c codec_0x18=%s sw6224_0x3c=OK bus_mv=%u ma=%d percent=%u charging=%u vbus=%u read=%s hw=V1\n",
+               esp_err_to_name(codec),mv,ma,board_battery_percent(),board_battery_charging(),board_vbus_present(),esp_err_to_name(read));
     } else {
+        if(s_power_lock) xSemaphoreTake(s_power_lock,portMAX_DELAY);
         esp_err_t ina = i2c_master_probe(s_power_bus,0x40,50);
         uint8_t reg=2, bytes[2]={0};
         esp_err_t voltage = i2c_master_transmit_receive(s_ina,&reg,1,bytes,2,50);
+        if(s_power_lock) xSemaphoreGive(s_power_lock);
         unsigned mv = (((unsigned)bytes[0]<<8 | bytes[1])>>3)*4;
-        printf("LX_M0 i2c codec_0x18=%s ina219_0x40=%s bus_mv=%u read=%s hw=V0\n",
-               esp_err_to_name(codec),esp_err_to_name(ina),mv,esp_err_to_name(voltage));
+        printf("LX_M0 i2c codec_0x18=%s ina219_0x40=%s bus_mv=%u vbus=%u read=%s hw=V0\n",
+               esp_err_to_name(codec),esp_err_to_name(ina),mv,board_vbus_present(),esp_err_to_name(voltage));
     }
-    printf("LX_M0 audio_adc_0x40=%s bus=1\n",
-           esp_err_to_name(i2c_master_probe(s_audio_bus,0x40,50)));
+    if (s_audio_bus) {
+        printf("LX_M0 audio_adc_0x40=%s bus=1\n",
+               esp_err_to_name(i2c_master_probe(s_audio_bus,0x40,50)));
+    } else {
+        puts("LX_M0 audio_adc_0x40=disabled bus=1 variant=no-voice");
+    }
 }
 void board_print_uart(void)
 {

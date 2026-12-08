@@ -12,4 +12,5 @@ void sle_consumer_submit(uint16_t usage);
 void sle_mouse_submit(const lx_mouse_sample_t *sample);
 bool sle_keys_text_room(bool *pending);
 void sle_keys_cancel_pending(void);
+bool sle_keys_active(void);
 void sle_keys_shutdown(void);

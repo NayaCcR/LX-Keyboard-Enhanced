@@ -295,6 +295,13 @@ static void hid_events_task(void *arg)
     while(hid_host_handle_events(portMAX_DELAY)==ESP_OK) {}
     vTaskDeleteWithCaps(NULL);
 }
+bool usb_host_mouse_connected(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool connected = s_connected > 0;
+    portEXIT_CRITICAL(&s_lock);
+    return connected;
+}
 void board_print_mouse(void)
 {
     portENTER_CRITICAL(&s_lock);

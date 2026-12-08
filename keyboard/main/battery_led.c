@@ -2,6 +2,8 @@
 #include <string.h>
 #include "battery_led.h"
 #include "battery_policy.h"
+#include "board.h"
+#include "lx_protocol.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -195,6 +197,46 @@ void battery_led_result(esp_err_t result,const battery_led_frame_t *frame)
         memcpy(s.pixels,frame->pixels,sizeof(s.pixels));
     } else s.frame_errors++;
     portEXIT_CRITICAL(&s_lock);
+}
+void battery_led_snapshot(battery_snapshot_t *out)
+{
+    if (!out) return;
+    portENTER_CRITICAL(&s_lock);
+    bool valid = s.valid;
+    uint16_t mv = s.mv;
+    int16_t raw_ma = s.raw_ma;
+    int64_t sampled_us = s.sampled_us;
+    uint8_t percent = s.percent;
+    bool charging = s.charging;
+    bool low_v = s_policy.state == BAT_LIGHT_OFF;
+    bool low_p = s.percent_blocked;
+    portEXIT_CRITICAL(&s_lock);
+
+    int64_t age_us = sampled_us ? (esp_timer_get_time() - sampled_us) : -1;
+    bool fresh = valid && age_us >= 0 && age_us <= 3000000 && mv >= 2500 && mv <= 4500;
+    board_hw_version_t hw = board_hw_version();
+
+    memset(out, 0, sizeof(*out));
+    out->valid = fresh;
+    out->low_voltage_blocked = low_v;
+    out->low_percent_blocked = low_p;
+    out->source = (hw == BOARD_HW_V1_SW6224) ? LX_V3_BATT_SRC_SW6224 : LX_V3_BATT_SRC_INA219;
+    out->estimated = (hw != BOARD_HW_V1_SW6224);
+    out->age_ms = (age_us >= 0) ? (uint32_t)(age_us / 1000) : LX_V3_UNKNOWN_U32;
+    if (fresh) {
+        out->percent = percent > 100 ? 100 : percent;
+        out->charging_known = (hw == BOARD_HW_V1_SW6224);
+        out->charging = out->charging_known ? charging : false;
+        out->mv = mv;
+        /* Unified sign convention: positive = discharge, negative = charge. */
+        out->ma = (hw == BOARD_HW_V1_SW6224) ? raw_ma : (int16_t)(-(int)raw_ma);
+    } else {
+        out->percent = LX_V3_UNKNOWN_U8;
+        out->charging_known = false;
+        out->charging = false;
+        out->mv = 0;
+        out->ma = 0;
+    }
 }
 void battery_led_stats(void)
 {

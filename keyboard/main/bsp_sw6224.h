@@ -22,4 +22,5 @@ esp_err_t bsp_sw6224_init(i2c_master_bus_handle_t bus);
 esp_err_t bsp_sw6224_read_power(uint16_t *mv, int16_t *ma);
 uint8_t bsp_sw6224_percent(void);
 bool bsp_sw6224_is_charging(void);
+bool bsp_sw6224_vbus_present(void);
 void bsp_sw6224_power_off(void);

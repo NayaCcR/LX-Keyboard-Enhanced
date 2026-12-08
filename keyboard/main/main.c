@@ -35,9 +35,12 @@
 #include "network_link.h"
 #include "device_setup.h"
 #include "link_control.h"
+#include "lx_v3.h"
+#include "sdkconfig.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#include "esp_attr.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
@@ -51,12 +54,25 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
-static bool s_host;
+static volatile bool s_host;
 static uint8_t s_mode;
+static uint8_t s_usb_policy = LX_USB_POLICY_HID_CDC;
+static uint8_t s_saved_mode;
+static uint8_t s_saved_usb_policy = LX_USB_POLICY_HID_CDC;
 static volatile bool s_switching;
+static SemaphoreHandle_t s_usb_role_lock;
+#define LX_RTC_VBUS_PROBE_MAGIC 0x4C585642u
+static RTC_NOINIT_ATTR uint32_t s_rtc_vbus_probe_magic;
 
-/* 动态扫描频率状态机（魔改：2kHz 活动 → 500/100/5 Hz 空闲降频）。 */
+typedef struct {
+    uint8_t mode;
+    uint8_t usb_policy;
+    bool already_saved;
+} mode_req_t;
+
+/* USB stays at 2 kHz; wireless idle scanning steps down to 1000/500/250 Hz. */
 typedef enum {
     SCAN_STATE_ACTIVE = 0,
     SCAN_STATE_IDLE,
@@ -64,9 +80,9 @@ typedef enum {
     SCAN_STATE_SLEEP,
 } scan_state_t;
 #define SCAN_PERIOD_ACTIVE_US     500       /* 2000 Hz */
-#define SCAN_PERIOD_IDLE_US       2000      /* 500 Hz */
-#define SCAN_PERIOD_DEEP_IDLE_US  10000     /* 100 Hz */
-#define SCAN_PERIOD_SLEEP_US      200000    /* 5 Hz */
+#define SCAN_PERIOD_IDLE_US       1000      /* 1000 Hz */
+#define SCAN_PERIOD_DEEP_IDLE_US  2000      /* 500 Hz */
+#define SCAN_PERIOD_SLEEP_US      4000      /* 250 Hz */
 #define IDLE_US_TO_IDLE           30000000LL
 #define IDLE_US_TO_DEEP_IDLE      90000000LL
 #define IDLE_US_TO_SLEEP          300000000LL
@@ -85,12 +101,88 @@ static void mouse_input(const lx_mouse_sample_t *sample);
 static uint32_t s_test_sequence;
 static TaskHandle_t s_load_task;
 static QueueHandle_t s_modes;
+static esp_err_t save_mode_policy_nvs(uint8_t mode, uint8_t usb_policy)
+{
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("lx_dev", NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u8(handle, "mode", mode);
+    if (result == ESP_OK) result = nvs_set_u8(handle, "usb_pol", usb_policy);
+    if (result == ESP_OK) result = nvs_set_u8(handle, "usb_policy", usb_policy);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    return result;
+}
 static esp_err_t request_mode(uint8_t mode)
 {
-    if(mode>4 && mode!=254 && mode!=255) return ESP_ERR_NOT_SUPPORTED;
+    if(mode>4 && mode!=253 && mode!=254 && mode!=255) return ESP_ERR_NOT_SUPPORTED;
     if(power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
-    if(mode<=4) power_policy_activity();
-    return s_modes && xQueueOverwrite(s_modes,&mode)==pdTRUE?ESP_OK:ESP_ERR_INVALID_STATE;
+    mode_req_t req = {.mode = mode, .usb_policy = s_usb_policy, .already_saved = false};
+    if(mode<=4) {
+        uint8_t next_in = 0, next_pol = 0;
+        lx_v3_status_t st = lx_v3_resolve_mode_policy(
+            s_mode, s_usb_policy, mode, LX_USB_POLICY_KEEP,
+            board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol);
+        if (st == LX_V3_ERR_UNSUPPORTED) return ESP_ERR_NOT_SUPPORTED;
+        if (st != LX_V3_OK) return ESP_ERR_INVALID_ARG;
+        req.mode = next_in;
+        req.usb_policy = next_pol;
+        power_policy_activity();
+    }
+    return s_modes && xQueueOverwrite(s_modes,&req)==pdTRUE?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+static void v3_get_status(lx_v3_runtime_status_t *out)
+{
+    if (!out) return;
+    out->active_input = s_mode;
+    out->saved_input = s_saved_mode;
+    out->active_usb_policy = s_usb_policy;
+    out->saved_usb_policy = s_saved_usb_policy;
+    out->usb_role = s_host ? 1 : 0;
+    out->switching = s_switching;
+}
+static lx_v3_mode_result_t v3_set_mode(uint8_t req_input, uint8_t req_policy)
+{
+    lx_v3_mode_result_t res = {
+        .status = LX_V3_ERR_FAILED,
+        .target_input = s_saved_mode,
+        .target_usb_policy = s_saved_usb_policy,
+        .active_input = s_mode,
+        .active_usb_policy = s_usb_policy,
+    };
+    if (device_setup_busy() || s_switching || power_policy_shutting_down()) {
+        res.status = LX_V3_ERR_BUSY;
+        return res;
+    }
+    uint8_t next_in = 0, next_pol = 0;
+    lx_v3_status_t st = lx_v3_resolve_mode_policy(
+        s_mode, s_usb_policy, req_input, req_policy,
+        board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol);
+    if (st != LX_V3_OK) {
+        res.status = st;
+        return res;
+    }
+    res.target_input = next_in;
+    res.target_usb_policy = next_pol;
+    if (next_in == s_mode && next_pol == s_usb_policy &&
+        next_in == s_saved_mode && next_pol == s_saved_usb_policy) {
+        res.status = LX_V3_OK;
+        return res;
+    }
+    if (save_mode_policy_nvs(next_in, next_pol) != ESP_OK) {
+        res.status = LX_V3_ERR_FAILED;
+        return res;
+    }
+    s_saved_mode = next_in;
+    s_saved_usb_policy = next_pol;
+    power_policy_activity();
+    mode_req_t req = {.mode = next_in, .usb_policy = next_pol, .already_saved = true};
+    if (!s_modes || xQueueOverwrite(s_modes, &req) != pdTRUE) {
+        res.status = LX_V3_ERR_BUSY;
+        return res;
+    }
+    res.status = LX_V3_ACCEPTED_REBOOT;
+    return res;
 }
 static esp_err_t request_shutdown(void) { return request_mode(254); }
 static esp_err_t knob_command(uint8_t type,const uint8_t *p,size_t n)
@@ -196,6 +288,19 @@ static uint8_t rocker_usage(rocker_dir_t dir)
     }
 }
 
+static bool scan_raw_activity(const lx_input_t *input,const uint8_t raw[LX_SCAN_BYTES])
+{
+    for(unsigned bit=0;bit<(input->extra_keys?LX_KEY_COUNT:74);bit++) {
+        /* Ignore power/status lines, but include non-HID switches. */
+        if(!lx_key_usage(bit) && bit!=67 && bit!=69 && bit!=82 && bit!=84) continue;
+        uint8_t mask=0x80u>>(bit%8);
+        bool changed=((raw[bit/8]^input->candidate[bit/8])&mask)!=0;
+        bool held=!(raw[bit/8]&mask) && !(input->boot_held[bit/8]&mask);
+        if(changed || held) return true;
+    }
+    return false;
+}
+
 static void scan_task(void *arg)
 {
     (void)arg;
@@ -226,6 +331,14 @@ static void scan_task(void *arg)
         rocker_active=false;
         esp_err_t result=board_scan(raw);
         const uint32_t duration=(uint32_t)(esp_timer_get_time()-begin);
+        /* Inspect raw edges before lx_input_scan updates the debounce candidate.
+         * Failed scans must never inspect stale or partially written raw data. */
+        bool raw_active=result==ESP_OK && !s_switching && scan_raw_activity(&input,raw);
+        if(s_mode==0 || raw_active) {
+            last_activity_us=begin;
+            if(scan_state!=SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
+                scan_state=SCAN_STATE_ACTIVE;
+        }
         uint32_t gap=previous?(uint32_t)(begin-previous):0;
         previous=begin;
         portENTER_CRITICAL(&s_lock);
@@ -378,14 +491,13 @@ static void scan_task(void *arg)
             s_stats.gap_buckets[bucket>40?40:bucket]++;
         }
         portEXIT_CRITICAL(&s_lock);
-        /* 动态扫描频率：有按键/摇杆活动保持 2kHz，空闲逐步降到 5Hz。 */
-        bool active = input.report.modifiers || input.report.keys[0] || rocker_active;
+        /* Raw input wakes the scanner, not the debounced HID report. Keep
+         * stable keys active until release has also completed debounce. */
+        bool active = s_mode==0 || raw_active || input.report.modifiers || input.report.keys[0] || rocker_active;
         if (active) {
             last_activity_us = begin;
-            if (scan_state != SCAN_STATE_ACTIVE) {
+            if (scan_state != SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
                 scan_state = SCAN_STATE_ACTIVE;
-                app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US);
-            }
         } else {
             int64_t idle_us = begin - last_activity_us;
             scan_state_t target;
@@ -394,10 +506,8 @@ static void scan_task(void *arg)
             else if (idle_us >= IDLE_US_TO_DEEP_IDLE) { target = SCAN_STATE_DEEP_IDLE; period_us = SCAN_PERIOD_DEEP_IDLE_US; }
             else if (idle_us >= IDLE_US_TO_IDLE)      { target = SCAN_STATE_IDLE;      period_us = SCAN_PERIOD_IDLE_US; }
             else                                      { target = SCAN_STATE_ACTIVE;    period_us = SCAN_PERIOD_ACTIVE_US; }
-            if (scan_state != target) {
+            if (scan_state != target && app_timer_set_period_us(period_us)==ESP_OK)
                 scan_state = target;
-                app_timer_set_period_us(period_us);
-            }
         }
         keyboard_timer_wait_scan(500);
     }
@@ -425,6 +535,7 @@ static void mouse_input(const lx_mouse_sample_t *sample)
 static void host_packet(const lx_packet_t *packet,void *arg)
 {
     (void)arg;
+    if(packet->version==LX_PROTOCOL_V3) { lx_v3_receive(LX_V3_ROUTE_USB,packet);return; }
     if(packet->type==LX_MSG_CUSTOM_KEYS) custom_keys_receive(packet);
     else if(packet->type==LX_MSG_LIGHTING) lighting_settings_receive(packet);
     else if(packet->type==LX_MSG_POWER) power_settings_receive(packet);
@@ -444,9 +555,15 @@ static void host_packet(const lx_packet_t *packet,void *arg)
 static void info(void)
 {
     uint32_t flash=0; esp_flash_get_size(NULL,&flash);
-    printf("LX_M1 role=keyboard idf=%s flash=%lu psram=%u usb_role=%s gpio4=%d usb_mounted=%u mode=%u\n",
+    printf("LX_M1 role=keyboard idf=%s flash=%lu psram=%u usb_role=%s usb_policy=%u gpio4=%d usb_mounted=%u mode=%u voice=%u\n",
         esp_get_idf_version(),(unsigned long)flash,(unsigned)esp_psram_get_size(),
-        s_host?"host":"device",gpio_get_level(PIN_USB_MODE),s_host?0:bringup_usb_mounted(),s_mode);
+        s_host?"host":"device",s_usb_policy,gpio_get_level(PIN_USB_MODE),s_host?0:bringup_usb_mounted(),s_mode,
+#ifdef CONFIG_LX_VOICE_ENABLED
+        1u
+#else
+        0u
+#endif
+    );
     printf("LX_SD mode=%u gpio6=%d active_low=1\n",s_mode,gpio_get_level(PIN_USB_SD_EN));
 }
 static void print_scan(void)
@@ -462,19 +579,161 @@ static void print_scan(void)
     for(unsigned i=0;i<41;i++) printf("%s%lu",i?",":"",(unsigned long)copy.gap_buckets[i]);
     printf("\n");
 }
-static void change_mode(uint8_t mode)
+static void mode_switch_effect(uint8_t mode)
+{
+    /* Keep decorative pixels at roughly 25% of the channel range. */
+    static const uint8_t colors[][3] = {
+        {0, 192, 255},  /* USB */
+        {0, 255, 160},  /* BLE */
+        {0, 220, 64},   /* Wi-Fi */
+        {200, 64, 255}, /* ESP-NOW */
+        {255, 128, 32}, /* SLE */
+    };
+    enum { EFFECT_BRIGHTNESS = 64 };
+    if(mode >= sizeof(colors)/sizeof(colors[0])) return;
+    board_lights_off();
+    for(unsigned i=0; i<2; i++) {
+        uint8_t r=(uint8_t)((colors[mode][0]*EFFECT_BRIGHTNESS+127)/255);
+        uint8_t g=(uint8_t)((colors[mode][1]*EFFECT_BRIGHTNESS+127)/255);
+        uint8_t b=(uint8_t)((colors[mode][2]*EFFECT_BRIGHTNESS+127)/255);
+        board_led_rgb(r,g,b,64);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        board_lights_off();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    printf("LX_M0 mode_effect target=%u brightness=%u\n", mode, EFFECT_BRIGHTNESS);
+}
+static esp_err_t usb_device_attach(bool cdc_only, bool enable_sd)
+{
+    esp_err_t rc = bringup_usb_start_ex(false, cdc_only);
+    if (rc != ESP_OK) return rc;
+    /* Keep D+ pull-up off while routing ESP32-S3 onto FE1.1s Hub Port 1,
+     * let the analog mux settle in clean SE0, then assert D+ pull-up. */
+    bringup_usb_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(5));
+    board_set_usb_mux(false, enable_sd);
+    vTaskDelay(pdMS_TO_TICKS(25));
+    bringup_usb_connect();
+    return ESP_OK;
+}
+static void usb_device_detach_and_stop(void)
+{
+    if (!bringup_usb_cdc_active()) {
+        board_set_usb_mux(true, false);
+        return;
+    }
+    /* Hold clean SE0 on FE1.1s Hub Port 1 for 25 ms before flipping GPIO4 away
+     * so the Hub and Windows register a clean port disconnect (preventing Code 43). */
+    bringup_usb_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(25));
+    board_set_usb_mux(true, false);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    (void)bringup_usb_stop();
+}
+static void usb_auto_task(void *arg)
+{
+    (void)arg;
+    /* Priority 1: probe whether a PC USB data host is present on FE1.1s Hub.
+     * If PC enumerates: keep USB CDC active and let H1 mouse pass through FE1.1s Hub directly to PC.
+     * Priority 2: if unplugged (or 5V wall charger without USB enumeration), close CDC and switch
+     * GPIO4=1 to USB Host so H1 mouse forwards wirelessly over BLE / Wi-Fi / ESP-NOW. */
+    if (s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
+    if (!s_switching) {
+        bringup_usb_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(5));
+        board_set_usb_mux(false, false);
+        vTaskDelay(pdMS_TO_TICKS(25));
+        bringup_usb_connect();
+    }
+    if (s_usb_role_lock) xSemaphoreGive(s_usb_role_lock);
+
+    bool pc_online = false;
+    for (unsigned elapsed_ms = 0; elapsed_ms < 1800 && !s_switching; elapsed_ms += 25) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+        if (bringup_usb_mounted() && !bringup_usb_suspended()) {
+            pc_online = true;
+            break;
+        }
+        if (elapsed_ms >= 850 && !bringup_usb_mounted() && !board_vbus_present()) {
+            break;
+        }
+    }
+
+    if (pc_online && !s_switching) {
+        s_rtc_vbus_probe_magic = 0;
+        printf("LX_USB_AUTO state=pc_cdc_hub mode=%u\n", s_mode);
+        unsigned lost_ticks = 0;
+        while (!s_switching) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            bool lost = !bringup_usb_mounted() || (bringup_usb_suspended() && !board_vbus_present());
+            if (!lost) {
+                lost_ticks = 0;
+                continue;
+            }
+            if (++lost_ticks >= 5) {
+                if (s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
+                if (!s_switching) {
+                    printf("LX_USB_AUTO pc_unplugged->h1_wireless_host mode=%u\n", s_mode);
+                    usb_device_detach_and_stop();
+                    s_host = true;
+                    esp_err_t hrc = usb_host_base_start(s_mode == 4 ? NULL : mouse_input);
+                    printf("LX_USB_AUTO host_start=%s\n", esp_err_to_name(hrc));
+                }
+                if (s_usb_role_lock) xSemaphoreGive(s_usb_role_lock);
+                break;
+            }
+        }
+    } else if (!s_switching) {
+        if (s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
+        if (!s_switching && !s_host) {
+            usb_device_detach_and_stop();
+            s_host = true;
+            esp_err_t hrc = usb_host_base_start(s_mode == 4 ? NULL : mouse_input);
+            printf("LX_USB_AUTO state=h1_wireless_host mode=%u host_start=%s\n",
+                   s_mode, esp_err_to_name(hrc));
+        }
+        if (s_usb_role_lock) xSemaphoreGive(s_usb_role_lock);
+    }
+
+    /* In H1 wireless host mode, watch for a new Type-C VBUS cable plug-in (0 -> 1)
+     * so plugging into a PC automatically hands back USB CDC + FE1.1s Hub mouse. */
+    bool vbus_armed = !board_vbus_present() && (s_rtc_vbus_probe_magic != LX_RTC_VBUS_PROBE_MAGIC);
+    unsigned low_cnt = 0, high_cnt = 0;
+    while (!s_switching) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        bool vbus = board_vbus_present();
+        if (!vbus) {
+            high_cnt = 0;
+            if (++low_cnt >= 2) {
+                vbus_armed = true;
+                s_rtc_vbus_probe_magic = 0;
+            }
+        } else {
+            low_cnt = 0;
+            if (vbus_armed && ++high_cnt >= 2) {
+                bool safe = !s_switching && !s_physical && !text_busy() &&
+                            !voice_busy() && !device_setup_busy() && !power_policy_shutting_down();
+                if (safe) {
+                    s_rtc_vbus_probe_magic = LX_RTC_VBUS_PROBE_MAGIC;
+                    printf("LX_USB_AUTO vbus_plug_detected->probe_pc mode=%u\n", s_mode);
+                    fflush(stdout);
+                    request_mode(253);
+                    vTaskSuspend(NULL);
+                }
+            }
+        }
+    }
+    vTaskSuspend(NULL);
+}
+static void change_mode_policy_ex(uint8_t mode,uint8_t usb_policy,bool already_saved,bool show_effect)
 {
     if(mode>4) return;
-    nvs_handle_t handle;
-    esp_err_t result=nvs_open("lx_dev",NVS_READWRITE,&handle);
-    if(result==ESP_OK) {
-        result=nvs_set_u8(handle,"mode",mode);
-        if(result==ESP_OK) result=nvs_commit(handle);
-        nvs_close(handle);
-    }
-    printf("LX_M0 role_change=%s\n",esp_err_to_name(result)); fflush(stdout);
+    esp_err_t result = already_saved ? ESP_OK : save_mode_policy_nvs(mode, usb_policy);
+    if (result == ESP_OK) { s_saved_mode = mode; s_saved_usb_policy = usb_policy; }
+    printf("LX_M0 role_change=%s mode=%u usb_policy=%u\n",esp_err_to_name(result),mode,usb_policy); fflush(stdout);
     if(result==ESP_OK) {
         s_switching=true;
+        if (!already_saved) s_rtc_vbus_probe_magic = 0;
         bool output_pending=false;text_output_room(&output_pending);
         portENTER_CRITICAL(&s_lock);
         bool composing=s_pinyin_pending && (lx_text_busy(&s_text) || output_pending);
@@ -486,17 +745,39 @@ static void change_mode(uint8_t mode)
         else if(s_mode==2) { wifi_keys_cancel_pending();wifi_mouse_submit(&release);wifi_consumer_submit(0); }
         else if(s_mode==3) { radio_keys_cancel_pending();radio_mouse_submit(&release);radio_consumer_submit(0); }
         else if(s_mode==4) { sle_keys_cancel_pending(); }
-        else if(!s_host) { usb_keys_cancel_pending();usb_mouse_submit(&release);usb_consumer_submit(0); }
+        else if(s_usb_policy==LX_USB_POLICY_HID_CDC) { usb_keys_cancel_pending();usb_mouse_submit(&release);usb_consumer_submit(0); }
         if(composing && s_mode<=4) ime_cancel(esp_timer_get_time());
-        board_audio_stop(); vTaskDelay(pdMS_TO_TICKS(100)); esp_restart();
+        board_audio_stop();
+        if(show_effect) {
+            mode_switch_effect(mode);
+            vTaskDelay(pdMS_TO_TICKS(60));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(40));
+        }
+        if(s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
+        if(!s_host) usb_device_detach_and_stop();
+        if(s_usb_role_lock) xSemaphoreGive(s_usb_role_lock);
+        esp_restart();
     }
+}
+static void change_mode_policy(uint8_t mode,uint8_t usb_policy,bool already_saved)
+{
+    change_mode_policy_ex(mode, usb_policy, already_saved, true);
+}
+static void change_mode(uint8_t mode)
+{
+    uint8_t next_in = mode, next_pol = s_usb_policy;
+    if (lx_v3_resolve_mode_policy(s_mode, s_usb_policy, mode, LX_USB_POLICY_KEEP,
+            board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol) != LX_V3_OK)
+        return;
+    change_mode_policy(next_in, next_pol, false);
 }
 static void mode_task(void *arg)
 {
-    (void)arg;uint8_t mode;
-    while(xQueueReceive(s_modes,&mode,portMAX_DELAY)==pdTRUE) {
-        vTaskDelay(pdMS_TO_TICKS(200)); /* Let the configuration ACK leave USB/TCP. */
-        if(mode==254) {
+    (void)arg;mode_req_t req;
+    while(xQueueReceive(s_modes,&req,portMAX_DELAY)==pdTRUE) {
+        vTaskDelay(pdMS_TO_TICKS(200)); /* Let the configuration ACK leave USB/TCP/BLE. */
+        if(req.mode==254) {
             if(!power_policy_commit_shutdown()) continue;
             s_switching=true;s_load_stop=true;
             printf("LX_POWER shutdown_begin\n");
@@ -507,13 +788,16 @@ static void mode_task(void *arg)
             else if(s_mode==2) { wifi_keys_cancel_pending();wifi_mouse_submit(&mouse_release);wifi_consumer_submit(0); }
             else if(s_mode==3) { radio_keys_cancel_pending();radio_mouse_submit(&mouse_release);radio_consumer_submit(0); }
             else if(s_mode==4) { sle_keys_cancel_pending(); }
-            else if(!s_host) { usb_keys_cancel_pending();usb_mouse_submit(&mouse_release);usb_consumer_submit(0); }
+            else if(s_usb_policy==LX_USB_POLICY_HID_CDC) { usb_keys_cancel_pending();usb_mouse_submit(&mouse_release);usb_consumer_submit(0); }
             if(s_mode<=4) keyboard_submit(&release,0,esp_timer_get_time());
             for(unsigned i=0;i<500 && !voice_audio_stopped();i++) vTaskDelay(pdMS_TO_TICKS(10));
             board_lights_off();vTaskDelay(pdMS_TO_TICKS(100));
             if(s_mode==1) ble_keys_shutdown();
             if(s_mode==4) sle_keys_shutdown();
             esp_wifi_stop();
+            if(s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
+            if(!s_host) usb_device_detach_and_stop();
+            if(s_usb_role_lock) xSemaphoreGive(s_usb_role_lock);
             printf("LX_POWER latch_release audio_stopped=%u gpio39=1 gpio45=0\n",voice_audio_stopped());
             fflush(stdout);uart_wait_tx_done(UART_NUM_0,pdMS_TO_TICKS(200));
             board_power_off();
@@ -522,7 +806,9 @@ static void mode_task(void *arg)
             vTaskSuspend(NULL);
         }
         s_load_stop=true;while(s_load_task) vTaskDelay(pdMS_TO_TICKS(10));
-        change_mode(mode==255?s_mode:mode);
+        if(req.mode==253) change_mode_policy_ex(s_mode, s_usb_policy, true, false);
+        else if(req.mode==255) change_mode_policy(s_mode, s_usb_policy, true);
+        else change_mode_policy(req.mode, req.usb_policy, req.already_saved);
     }
 }
 static void load_task(void *arg)
@@ -537,9 +823,11 @@ void app_main(void)
 {
     /* Hold board power before optional peripherals or USB initialization. */
     gpio_set_level(PIN_POWER,1); gpio_set_direction(PIN_POWER,GPIO_MODE_OUTPUT);
-    /* Keep SD disabled until the saved input mode has been loaded. */
+    /* Keep SD disabled and ESP32-S3 USB isolated from FE1.1s Hub until TinyUSB is ready. */
     ESP_ERROR_CHECK(gpio_set_level(PIN_USB_SD_EN,1));
     ESP_ERROR_CHECK(gpio_set_direction(PIN_USB_SD_EN,GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(PIN_USB_MODE,1));
+    ESP_ERROR_CHECK(gpio_set_direction(PIN_USB_MODE,GPIO_MODE_OUTPUT));
     /* Only our new partition after the app can be initialized/erased here. */
     esp_err_t nvs=nvs_flash_init();
     if(nvs==ESP_ERR_NVS_NO_FREE_PAGES || nvs==ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -547,9 +835,15 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(nvs);
     nvs_handle_t handle;
+    bool have_usb_policy = false;
     if(nvs_open("lx_dev",NVS_READONLY,&handle)==ESP_OK) {
         uint8_t encoding=LX_TEXT_GBK;
+        uint8_t stored_policy=LX_USB_POLICY_HID_CDC;
         nvs_get_u8(handle,"mode",&s_mode);
+        if(nvs_get_u8(handle,"usb_pol",&stored_policy)==ESP_OK && stored_policy<=LX_USB_POLICY_AUTO) {
+            s_usb_policy=stored_policy;
+            have_usb_policy=true;
+        }
         nvs_get_u8(handle,"text_encoding",&encoding);
         if(encoding<=LX_TEXT_PINYIN) s_text_encoding=encoding;
         nvs_close(handle);
@@ -558,12 +852,20 @@ void app_main(void)
     custom_keys_init();
     lighting_settings_init();
     battery_led_display_init();
+    ble_keys_config_init();
     if(s_mode>4) s_mode=0;
+    if(s_mode==0) {
+        s_usb_policy=LX_USB_POLICY_HID_CDC;
+    } else if(!have_usb_policy || s_usb_policy==LX_USB_POLICY_HID_CDC) {
+        s_usb_policy=LX_USB_POLICY_AUTO;
+    }
+    s_saved_mode=s_mode;
+    s_saved_usb_policy=s_usb_policy;
     ESP_ERROR_CHECK(link_control_start(false,s_mode));
     /* Wi-Fi -> PC bypasses this generator. Keep the receiver HID route at
      * its original rate: sustained fast TCP VUC tests were not reliable. */
     if(s_mode==2) { s_text_interval_us=12000;s_text_gap_us=0; }
-    s_host=s_mode!=0;
+    s_host=(s_usb_policy==LX_USB_POLICY_HOST);
     ESP_ERROR_CHECK(board_init(s_host));
 #if ROCKER_ENABLED
     if (board_hw_version() == BOARD_HW_V1_SW6224) {
@@ -572,7 +874,7 @@ void app_main(void)
 #endif
     status_led_set_mode(s_mode);
     ESP_ERROR_CHECK(board_audio_setup());
-    s_modes=xQueueCreate(1,1);
+    s_modes=xQueueCreate(1,sizeof(mode_req_t));
     power_policy_init(s_mode,request_shutdown);
     /* This worker commits NVS before rebooting. Flash writes can disable cache
      * even with code/rodata in PSRAM (e.g. while the voice model is mapped).
@@ -587,9 +889,23 @@ void app_main(void)
     link_control_set_stats_handler(knob_host_stats);
     radio_set_stats_handler(knob_host_stats);
     wifi_set_stats_handler(knob_host_stats);
+    s_usb_role_lock = xSemaphoreCreateMutex();
+    if (!s_usb_role_lock) abort();
+    lx_v3_set_handlers(v3_get_status,v3_set_mode);
+    ESP_ERROR_CHECK(lx_v3_start());
     bringup_usb_set_handler(host_packet,NULL);
-    ESP_ERROR_CHECK(s_host?usb_host_base_start(s_mode==4?NULL:mouse_input):bringup_usb_start(false));
-    if(!s_host) ESP_ERROR_CHECK(usb_keys_start());
+    if (s_usb_policy == LX_USB_POLICY_HOST) {
+        board_set_usb_mux(true, false);
+        ESP_ERROR_CHECK(usb_host_base_start(s_mode == 4 ? NULL : mouse_input));
+    } else if (s_usb_policy == LX_USB_POLICY_AUTO) {
+        ESP_ERROR_CHECK(bringup_usb_start_ex(false, true));
+        if (xTaskCreatePinnedToCoreWithCaps(usb_auto_task, "usb_auto", 4096, NULL, 3, NULL, 0,
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) abort();
+    } else {
+        ESP_ERROR_CHECK(usb_device_attach(s_usb_policy == LX_USB_POLICY_CDC_ONLY,
+                                          s_usb_policy == LX_USB_POLICY_HID_CDC));
+    }
+    if(s_usb_policy==LX_USB_POLICY_HID_CDC) ESP_ERROR_CHECK(usb_keys_start());
     if(s_mode==3) ESP_ERROR_CHECK(radio_keys_start(false));
     if(s_mode==1) ESP_ERROR_CHECK(ble_keys_start());
     if(s_mode==2) ESP_ERROR_CHECK(wifi_keys_start(false));
@@ -650,7 +966,7 @@ void app_main(void)
                 uart_set_baudrate(UART_NUM_0,baud); /* RAM-only diagnostic; boot remains at configured rate. */
             } else puts("LX_SERIAL_BAUD invalid");
         }
-        else if(!strcmp(line,"selftest")) printf("LX_SELFTEST failures=%u\n",ble_keys_policy_selftest()+network_discovery_selftest()+lx_consumer_selftest()+lx_input_selftest()+lx_unicode_selftest()+lx_gbk_selftest()+lx_text_selftest()+lx_voice_focus_selftest()+asr_baidu_selftest()+chat_protocol_selftest()+chat_official_selftest()+lx_protocol_selftest()+lx_mouse_selftest()+lx_mouse_queue_selftest());
+        else if(!strcmp(line,"selftest")) printf("LX_SELFTEST failures=%u\n",ble_keys_policy_selftest()+network_discovery_selftest()+lx_consumer_selftest()+lx_input_selftest()+lx_unicode_selftest()+lx_gbk_selftest()+lx_text_selftest()+lx_voice_focus_selftest()+asr_baidu_selftest()+chat_protocol_selftest()+chat_official_selftest()+lx_protocol_selftest()+lx_v3_selftest()+lx_mouse_selftest()+lx_mouse_queue_selftest());
         else if(!strcmp(line,"opus test")) printf("LX_OPUS request=%s\n",esp_err_to_name(voice_test_opus()));
         else if(!strcmp(line,"asr test")) printf("LX_ASR_TEST request=%s\n",esp_err_to_name(voice_test_asr()));
         else if(!strncmp(line,"asr capture ",12)) {

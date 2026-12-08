@@ -110,6 +110,7 @@ bool sle_keys_text_room(bool *pending)
 }
 
 void sle_keys_cancel_pending(void) {}
+bool sle_keys_active(void) { return s_inited; }
 
 void sle_keys_shutdown(void)
 {

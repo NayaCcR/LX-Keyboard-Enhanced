@@ -8,7 +8,9 @@ from verify_portability import ROOT, verify
 
 def included(p):
     rel=p.relative_to(ROOT)
+    if rel.parts[0] in ('AGENTS.md','tools'):return False
     if rel.parts[0]=='pc_app' and any(n in {'dist','build','.venv','venv'} for n in rel.parts[1:-1]):return False
+    if rel.parts[0]=='new_pc_app' and any(n in {'node_modules','dist','.vite','target','gen'} for n in rel.parts[1:-1]):return False
     if any(n in {'artifacts','managed_components','__pycache__','.git'} for n in rel.parts[:-1]):return False
     if '.idea' in rel.parts[:-1]:return False
     if rel.parts[0]!='third_party' and any(n=='build' or n.startswith('build-') for n in rel.parts[:-1]):return False

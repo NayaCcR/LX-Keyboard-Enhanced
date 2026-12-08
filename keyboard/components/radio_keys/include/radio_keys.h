@@ -11,6 +11,7 @@ esp_err_t radio_keys_start(bool receiver);
 void radio_keys_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us);
 bool radio_keys_text_room(bool *pending);
 bool radio_input_active(void);
+bool radio_keys_connected(void);
 void radio_keys_stats(void);
 void radio_keys_pause(unsigned milliseconds);
 esp_err_t radio_keys_rate(unsigned mbps);

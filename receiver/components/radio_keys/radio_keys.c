@@ -26,6 +26,7 @@ static trace_t *s_trace;
 static unsigned s_trace_count;
 static bool s_receiver;
 static int64_t s_last_input;
+static int64_t s_last_ack_us;
 static uint8_t s_peer_storage[6];
 static const uint8_t *s_peer;
 static unsigned s_rate=1;
@@ -43,6 +44,11 @@ bool radio_input_active(void)
 {
     portENTER_CRITICAL(&s_lock);int64_t last=s_last_input;portEXIT_CRITICAL(&s_lock);
     return last && esp_timer_get_time()-last<500000;
+}
+bool radio_keys_connected(void)
+{
+    portENTER_CRITICAL(&s_lock);int64_t ack_us=s_last_ack_us;portEXIT_CRITICAL(&s_lock);
+    return ack_us && esp_timer_get_time()-ack_us<2000000;
 }
 static item_t s_queue[32],s_latest;
 static int64_t s_key_delivered_us;
@@ -111,7 +117,7 @@ static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int leng
     s_rssi=info->rx_ctrl->rssi;
     if(!s_receiver && p.type==LX_MSG_ACK && (p.length==1 || p.length==4)) {
         portENTER_CRITICAL(&s_lock);
-        if(p.session==s_session && p.sequence==s_wait_seq) { s_acked=true;s_leds=p.payload[0]; }
+        if(p.session==s_session && p.sequence==s_wait_seq) { s_acked=true;s_leds=p.payload[0];s_last_ack_us=esp_timer_get_time(); }
         portEXIT_CRITICAL(&s_lock);
         if(p.length==4 && s_stats_handler) s_stats_handler(p.payload+1);
         if(s_task) xTaskNotifyGive(s_task);

@@ -215,7 +215,7 @@ unsigned lx_input_selftest(void)
     uint8_t toggle_map[]={LX_CUSTOM_BATTERY_TOGGLE,0x4c};
     CHECK(lx_input_set_custom(&s,toggle_map));
     set(raw,82,true);lx_input_scan(&s,raw,1000);
-    CHECK(lx_input_scan(&s,raw,6000) && s.battery_toggle && s.report.keys[0]==0 && s.report.modifiers==0);
+    CHECK(!lx_input_scan(&s,raw,6000) && s.battery_toggle && s.report.keys[0]==0 && s.report.modifiers==0);
     CHECK(!lx_input_scan(&s,raw,7000) && !s.battery_toggle);
     set(raw,82,false);lx_input_scan(&s,raw,8000);lx_input_scan(&s,raw,13000);
     CHECK(!s.battery_toggle && s.report.keys[0]==0);
@@ -224,7 +224,7 @@ unsigned lx_input_selftest(void)
     lx_input_init(&s,false);memset(raw,0xff,sizeof(raw));
     set(raw,69,true);set(raw,25,true); /* bit69=Fn，bit25=HID 0x1e（数字 1） */
     lx_input_scan(&s,raw,1000);
-    CHECK(lx_input_scan(&s,raw,6000) && s.fn && s.mode_request==0 && s.report.keys[0]==0);
+    CHECK(!lx_input_scan(&s,raw,6000) && s.fn && s.mode_request==0 && s.report.keys[0]==0);
     CHECK(!lx_input_scan(&s,raw,7000) && s.mode_request==0xFF);
     set(raw,25,false);lx_input_scan(&s,raw,8000);lx_input_scan(&s,raw,13000);
     CHECK(s.mode_request==0xFF && s.report.keys[0]==0);

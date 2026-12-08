@@ -1,5 +1,40 @@
 # 发布说明
 
+## v1.0.2 · ModdedVersion
+
+2026-12-08：基于 `ModdedVersion` 分支新增 LX v3 控制协议、USB CDC 与 `H1` 外接鼠标自动优先级路由、编译期无语音精简变体，以及内置纯 Rust UART 烧录与实测定位板 360° 灯环预览的新一代 Tauri 桌面端上位机。
+
+### 新增
+
+- **LX v3 轻量键盘控制协议（`version = 3`）**：
+  - 在不改动既有 HID 输入链路、旋钮 LX v1 UART 与旧版 LX v2 配置接口的前提下，于产品 USB CDC 与 BLE GATT（`7db8c003-...`）新增独立线版本 `version = 3` 消息集（`0x40..0x4B`、`0x7F`），见 [LX_V3.md](keyboard/components/protocol/LX_V3.md)。
+  - 支持设备身份与 `CAP_*` 能力位掩码自描述（`INFO_GET`）、运行态与链路查询（`STATUS_GET`）、后台缓存零 I2C 阻塞实时电量读取（`BATTERY_GET`，无有效采样时返回 `0xFF` 不伪造 `0%`）、传输模式与 USB 策略控制（`MODE_SET`），以及蓝牙 3 主机槽位切换、公开配对广播、清除单槽/全部绑定、射频功率档位与广播改名（`BLE_STATUS_GET` / `BLE_ACTION`，槽位 0 保持原版静态随机地址免重配）。
+  - 新增标准 BLE Battery Service（`0x180F` / `0x2A19`），向蓝牙主机同步缓存实时电量百分比。
+- **无线模式自动 USB CDC 配置口与 `H1` 外接鼠标优先级切换（`LX_USB_POLICY_AUTO = 3`）**：
+  - 无线模式（蓝牙 BLE / 接收器 Wi-Fi / 接收器 ESP-NOW / 星闪 SLE）默认启用自动检测，且**插线电脑优先级高于无线鼠标转发**：
+    1. **插入电脑 USB 时**：检测到主机枚举后自动保留 USB CDC 配置口随时调参（不启动 `usb_keys`，零 USB 按键漏出），同时 `H1` 外接鼠标经板载 `FE1.1s` USB Hub 直连插线电脑。
+    2. **未插电脑 USB / 仅插充电器 / 拔下电脑线时**：免重启就地卸载关闭 TinyUSB CDC 节能，并切换 `GPIO4 = 1` 至 `USB Host` 读取 `H1` 外接鼠标跟随当前无线模式上报（SLE 外置模组协议暂不支持鼠标报文）。纯无线运行期间监测到新的 Type-C 供电接入时，于无按键/无语音空闲窗口自动探测并回切电脑模式。
+- **键盘编译期 `no-voice` 无语音精简固件变体**：
+  - 新增 `LX_NO_VOICE` CMake 选项与 `CONFIG_LX_VOICE_ENABLED=n`（`python scripts/build.py keyboard --no-voice`，独立输出至 `keyboard/build-no-voice`），在构建期排除 `esp-sr` / `esp-dl` / `esp_codec_dev` 等语音组件及 `srmodels.bin` 分区打包，INFO 能力位清零 `CAP_VOICE`，语音专属指令明确返回 `ESP_ERR_NOT_SUPPORTED`。
+  - 扩展 `scripts/package_firmware.py` 支持 `--flavor` 与 `--keyboard-variant`，打包产物与 `manifest.json` 明确标注风味及 Git 修订号。
+- **新一代 Tauri v2 桌面端上位机（`new_pc_app/`）**：
+  - 基于 Rust (Tauri v2) + React + TypeScript + NyaStack 构建（安装包约 2 MiB），支持 USB CDC 与已连接 Windows 蓝牙 GATT 双通道控制及旧版 v2 固件自动识别降级。
+  - **实测魔改定位板 + 360° 完整灯环 + 内嵌旋钮灯光工作台**：按魔改版 CAD 定位板 1:1 还原 80 键配列、胶囊状态导光窗（`#80..#82`）、右上 360° 完整 12 灯珠环形灯带（`#84..#95`，支持「实机电量+灯效 / 全环灯效」预览切换）与同心内嵌可交互旋钮舱（支持拖动金属滚花外圈实时调色/调光、点击圆屏切换表盘，并预留真旋钮接入插槽）；调参过程零 NVS 写入，点击「保存到键盘」后持久化并回读校验。
+  - **内置纯 Rust 免依赖 UART 串口烧录中心**：基于 `espflash` 支持键盘（16MB）、旋钮（16MB）、接收器（8MB）三端烧录；支持从 **GitHub / Gitee / CNB** 拉取 Releases 固件包（SHA-256 校验）或自选本地 `.zip` / `.bin`，自动优选 CH342/CH343/CP210x 下载口、硬拦截产品运行态 USB CDC 口误刷、核对 `esp_app_desc` 防跨端错刷，支持「仅升级主程序（键盘/接收器 `0x10000`、旋钮 `0x20000`，保留 NVS 配置）」与「全量出厂烧录」及写入后 MD5 校验。
+  - **全局设置面板与开发者选项**：集中管理三渠道固件下载源；默认精简界面，开启「开发者选项」后按需展示手动 USB 角色覆写、蓝牙发射功率、底层 `CAP_*` 掩码矩阵、`#灯珠号` 标定及烧录底层参数与 `espflash` 终端日志。
+
+### 调整与修复
+
+- **修复无线保留 CDC 时 Windows 设备管理器报 `未知 USB 设备(设备描述符请求失败)`（代码 43）**：
+  - 启动早期保持 `GPIO4 = 1` 与 `GPIO6 = 1`（无线模式全程禁能 SD 读卡路径），隔离 ESP32-S3 ROM 默认 `USB_SERIAL_JTAG` 的 `D+` 上拉，待 TinyUSB `USB_OTG` 协议栈安装就绪后再经干净 `SE0` 时序接入板载 `FE1.1s` Hub；软重启、关机与角色切换前先执行 `25 ms` 软断开。
+  - 统一有线与无线 CDC 的 TinyUSB 复合配置描述符，消除同一 `0x303A:0x4001` 序列号下接口数变化引发的 Windows `usbccgp.sys` 注册表缓存冲突。
+- **修复已绑定蓝牙主机升级固件后刷新 LX v3 GATT 特征失败**：
+  - 将 `7db8c001` 控制服务置于新增 `0x180F` 电量服务之前以保持既有句柄偏移稳定，并在 NimBLE 同步时发送 `ble_svc_gatt_changed` 指示；上位机在缓存未命中 `7db8c003` 时自动执行设备级 `BluetoothCacheMode::Uncached` 重发现。
+- **修复桌面端窄窗口下底部 Dock 按钮溢出容器边界**：窗口宽度 `<= 860px` 时自动切换为 2 行 × 3 列上下双排网格布局并隐藏竖向分隔线。
+- **优化无线动态扫键策略与电源 I2C 并发保护**：
+  - USB 有线模式保持恒定 `2000 Hz` 不降频；无线空闲阶梯调整为 `1000 / 500 / 250 Hz`（最深档 `4 ms`），并在消抖前通过原始边沿（含 `Fn`、`语音 PTT` 与自定义键）瞬时唤醒回 `2000 Hz`，消除空闲后短按漏采与首键迟滞。
+  - 为 `board.c` 电源 I2C0 总线增加互斥锁，保护后台电量采样与 VBUS 在线检测并发访问；同步更新独立工程 `receiver/components` 与 `pc_app/lx_protocol.py` 并补充 `tests/test_v3_protocol.py`、`tests/test_scan_policy.py`、`tests/test_qq_merge.py` 测试套件。
+
 ## v1.0.1 · ModdedVersion
 
 2026-12-07：基于魔改基线合并功能，本节记录工作区源码变化，不代表已经发布或验收新的固件、上位机程序。

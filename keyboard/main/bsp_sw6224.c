@@ -111,6 +111,24 @@ bool bsp_sw6224_is_charging(void)
     return s_inited && (sw6224_read_reg8(SW6224_REG_SYS_STATUS) >> 7);
 }
 
+bool bsp_sw6224_vbus_present(void)
+{
+    if (!s_inited) {
+        return false;
+    }
+    if (sw6224_read_reg8(SW6224_REG_SYS_STATUS) >> 7) {
+        return true;
+    }
+    /* 满电停充时：有外部 5V 输入时 I_IN 有输入或电池放电电流接近 0；纯电池供电时主控放电 >= 15 mA。 */
+    uint16_t iin_ma = (uint16_t)(sw6224_read_adc(SW6224_ADC_I_IN) * 25 / 11);
+    if (iin_ma >= 10) {
+        return true;
+    }
+    uint16_t iout_ma = (uint16_t)(sw6224_read_adc(SW6224_ADC_I_OUT) * 25 / 11);
+    uint8_t soc = sw6224_read_reg8(SW6224_REG_PROCESSED_SOC);
+    return soc >= 98 && iout_ma < 10;
+}
+
 void bsp_sw6224_power_off(void)
 {
     if (!s_inited) {

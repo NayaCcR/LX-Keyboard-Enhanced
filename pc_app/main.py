@@ -1,4 +1,4 @@
-"""LX Keyboard Setup: provisioning, Xiaozhi, custom keys, lighting and load monitoring."""
+"""LX Keyboard Setup: provisioning, voice, lighting, power and load monitoring."""
 import argparse
 import ctypes as C
 import json
@@ -90,7 +90,7 @@ class App:
         self.load_stop=threading.Event();self.load_enabled=threading.Event();self.load_enabled.set()
         from load_monitor import ChannelSelection
         self.load_selection=ChannelSelection()
-        self.available=[];self.next_refresh=0
+        self.available=[];self.next_refresh=0;self.port_refresh_thread=None
         from appearance import build
         build(self);self.refresh();self.refresh_startup()
         from window_icons import WindowIcons
@@ -156,7 +156,20 @@ class App:
         self.root.update_idletasks();self.canvas.yview_moveto(0)
 
     def refresh(self):
-        self.available=devices()
+        found=devices()
+        if found!=self.available:
+            self.available=found
+            return True
+        return False
+
+    def refresh_async(self):
+        if self.alive(self.port_refresh_thread):return
+        def scan():
+            try:self.jobs.put({'devices':devices()})
+            except Exception as error:
+                logging.getLogger('lx.lifecycle').debug('device refresh failed: %s',error)
+        self.port_refresh_thread=threading.Thread(target=scan,name='device-refresh',daemon=True)
+        self.port_refresh_thread.start()
 
     def candidate(self):
         self.refresh()
@@ -257,14 +270,17 @@ class App:
         while not self.load_events.empty():
             event=self.load_events.get_nowait()
             for key,var in self.load_values.items():
-                value=event.get(key);var.set('—' if value is None else f'{value}%')
-            note=' · GPU 未取得数据，旋钮暂显示 0' if event.get('gpu') is None else ''
+                value=event.get(key);text='—' if value is None else f'{value}%'
+                if var.get()!=text:var.set(text)
+            note=' · GPU 未取得数据，旋钮显示 --' if event.get('gpu') is None else ''
             if event.get('channel_revision',self.load_selection.get()[1])==self.load_selection.get()[1]:
                 self.show_load_status(event['status'],note)
         if not self.working and time.monotonic()>=self.next_refresh:
-            self.refresh();self.next_refresh=time.monotonic()+1
+            self.refresh_async();self.next_refresh=time.monotonic()+1
         while not self.jobs.empty():
             event=self.jobs.get_nowait()
+            if 'devices' in event and event['devices']!=self.available:
+                self.available=event['devices']
             if event.get('tray_action')=='show':self.show_window()
             elif event.get('tray_action')=='quit':
                 self.close()

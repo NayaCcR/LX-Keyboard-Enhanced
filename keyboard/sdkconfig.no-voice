@@ -1,0 +1,3 @@
+# Layered after sdkconfig.defaults for the compile-time no-voice firmware variant.
+CONFIG_LX_VOICE_ENABLED=n
+CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=n

@@ -1,0 +1,10 @@
+menu "LX Keyboard Features"
+    config LX_VOICE_ENABLED
+        bool "Enable voice capture, wake word, AI chat, and onboard audio cues"
+        default y
+        help
+            Disable to build the no-voice variant. Excludes voice capture, wake word
+            detection, ASR, AI chat, AEC, onboard tone/cue PCM assets, and dedicated
+            audio/SR components at compile time while retaining typing, USB/BLE/Wi-Fi/
+            ESP-NOW/SLE, lighting, battery, knob, PC music/spectrum, and text input.
+endmenu

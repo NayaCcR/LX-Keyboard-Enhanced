@@ -3,5 +3,6 @@
     "IDF_TARGET": "esp32s3"
   },
   "idf.buildPath": "${workspaceFolder}/build",
-  "idf.buildPathWin": "${workspaceFolder}\\build"
+  "idf.buildPathWin": "${workspaceFolder}\\build",
+  "idf.flashType": "UART"
 }

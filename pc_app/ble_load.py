@@ -74,31 +74,31 @@ class BleLoad:
         return self.execute(self._send_bands(bands),timeout=1)
 
     async def _send_bands(self,bands):
-        from winrt.windows.devices.bluetooth.genericattributeprofile import GattWriteOption
+        from winrt.windows.devices.bluetooth.genericattributeprofile import GattCommunicationStatus,GattWriteOption
         from winrt.windows.storage.streams import Buffer
         if self.characteristic is None:raise SyncUnavailable('蓝牙连接已变化，正在自动重试')
         payload=bytes([35]+[max(0,min(255,int(v))) for v in list(bands)[:8]])
         buffer=Buffer(len(payload));buffer.length=len(payload)
         with memoryview(buffer) as view:view[:]=payload
-        try:
-            await self.characteristic.write_value_without_response_async(buffer,GattWriteOption.WRITE_WITHOUT_RESPONSE)
-        except Exception:
-            await self.characteristic.write_value_with_result_and_option_async(buffer,GattWriteOption.WRITE_WITHOUT_RESPONSE)
+        # The firmware control characteristic advertises WRITE, not WRITE_NO_RSP.
+        result=await self.characteristic.write_value_with_result_and_option_async(buffer,GattWriteOption.WRITE_WITH_RESPONSE)
+        if result.status!=GattCommunicationStatus.SUCCESS:
+            raise SyncUnavailable('蓝牙键盘未接受音乐数据，正在重试')
 
     def send_level(self,level,base_pct=10,radius=10,hue_shift=30):
         """Stream a music level (CONTROL op 34) without waiting for a reply."""
         return self.execute(self._send_level(level,base_pct,radius,hue_shift),timeout=1)
 
     async def _send_level(self,level,base_pct=10,radius=10,hue_shift=30):
-        from winrt.windows.devices.bluetooth.genericattributeprofile import GattWriteOption
+        from winrt.windows.devices.bluetooth.genericattributeprofile import GattCommunicationStatus,GattWriteOption
         from winrt.windows.storage.streams import Buffer
         if self.characteristic is None:raise SyncUnavailable('蓝牙连接已变化，正在自动重试')
         payload=bytes((34,int(level)&0xFF,max(0,min(40,int(base_pct))),max(4,min(20,int(radius))),max(0,min(180,int(hue_shift)))));buffer=Buffer(len(payload));buffer.length=len(payload)
         with memoryview(buffer) as view:view[:]=payload
-        try:
-            await self.characteristic.write_value_without_response_async(buffer,GattWriteOption.WRITE_WITHOUT_RESPONSE)
-        except Exception:
-            await self.characteristic.write_value_with_result_and_option_async(buffer,GattWriteOption.WRITE_WITHOUT_RESPONSE)
+        # The firmware control characteristic advertises WRITE, not WRITE_NO_RSP.
+        result=await self.characteristic.write_value_with_result_and_option_async(buffer,GattWriteOption.WRITE_WITH_RESPONSE)
+        if result.status!=GattCommunicationStatus.SUCCESS:
+            raise SyncUnavailable('蓝牙键盘未接受音乐数据，正在重试')
 
     async def _send(self,values,peer):
         from winrt.windows.devices.bluetooth.genericattributeprofile import GattCommunicationStatus,GattWriteOption

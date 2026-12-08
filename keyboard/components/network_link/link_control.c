@@ -147,7 +147,7 @@ static void control_task(void *arg)
                 portEXIT_CRITICAL(&s_lock);
                 if(match) bringup_usb_packet(item.type,item.sequence,item.data,item.length);
             } else if(!s_receiver && item.type==LX_MSG_CONTROL) {
-                bool route_ok=(item.route==LX_CONTROL_USB && s_mode==0) ||
+                bool route_ok=(item.route==LX_CONTROL_USB && (s_mode==0 || bringup_usb_cdc_active())) ||
                     (item.route==LX_CONTROL_RADIO && s_mode==3) || (item.route==LX_CONTROL_WIFI && s_mode==2);
                 portENTER_CRITICAL(&s_lock);bool room=!s_out_valid;portEXIT_CRITICAL(&s_lock);
                 if(route_ok && room) {
