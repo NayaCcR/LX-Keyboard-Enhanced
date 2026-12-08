@@ -15,3 +15,6 @@ bool keypad_link_attached(void);
 /* 大键盘 → 小键盘灯效同步。mode 为主键盘灯效编号(0..14)，h/s/v/speed 直接透传。
  * 未吸附或尚未启动时自动缓存，热插拔吸附后自动补发。 */
 esp_err_t keypad_link_sync_lighting(uint8_t mode, uint8_t h, uint8_t s, uint8_t v, uint8_t speed);
+
+/* 伪关机深度待机联动：待机时熄灭已吸附小键盘 RGB 并降频至 50 Hz 扫键（任意小键盘按键仍可 <20ms 唤醒主键盘）。 */
+void keypad_link_set_standby(bool standby);

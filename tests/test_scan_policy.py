@@ -18,6 +18,7 @@ class ScanPolicyTests(unittest.TestCase):
             'SCAN_PERIOD_IDLE_US': 1000,
             'SCAN_PERIOD_DEEP_IDLE_US': 2000,
             'SCAN_PERIOD_SLEEP_US': 4000,
+            'SCAN_PERIOD_STANDBY_US': 20000,
             'IDLE_US_TO_IDLE': 30_000_000,
             'IDLE_US_TO_DEEP_IDLE': 90_000_000,
             'IDLE_US_TO_SLEEP': 300_000_000,
@@ -27,6 +28,24 @@ class ScanPolicyTests(unittest.TestCase):
                 match = re.search(r'^#define\s+' + name + r'\s+(\d+)', MAIN, re.M)
                 self.assertIsNotNone(match)
                 self.assertEqual(int(match[1]), value)
+
+    def test_pseudo_off_standby_tier_and_instant_wake(self):
+        power_c = (ROOT / 'keyboard/main/power_policy.c').read_text(encoding='utf-8')
+        controls_c = (ROOT / 'keyboard/main/user_controls.c').read_text(encoding='utf-8')
+        ble_c = (ROOT / 'keyboard/main/ble_keys.c').read_text(encoding='utf-8')
+        sdk_def = (ROOT / 'keyboard/sdkconfig.defaults').read_text(encoding='utf-8')
+
+        self.assertIn('CONFIG_PM_ENABLE=y', sdk_def)
+        self.assertIn('if (power_policy_standby())', TASK)
+        self.assertIn('if(raw_active && (power_policy_standby() || power_policy_dark())) power_policy_activity();', TASK)
+        self.assertIn('POWER_TIER_STANDBY', power_c)
+        self.assertIn('low_stby_s', power_c)
+        self.assertIn('uint8_t reply[13]={1,op,', power_c)
+        self.assertIn('uint8_t reply[17]={2,op,', power_c)
+        self.assertIn('board_lights_off()', controls_c)
+        self.assertIn('keypad_link_set_standby(standby)', controls_c)
+        self.assertIn('void ble_keys_standby(bool enabled)', ble_c)
+        self.assertIn('.latency = 16', ble_c)
 
     def test_usb_forces_active_even_without_keys(self):
         self.assertIn('if(s_mode==0 || raw_active)', TASK)

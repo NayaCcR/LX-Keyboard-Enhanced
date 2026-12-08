@@ -20,6 +20,7 @@ typedef struct { uint8_t type,p[4]; } command_t;
 static preferences_t s_p={.s=255,.mute=1};
 static QueueHandle_t s_commands;
 static SemaphoreHandle_t s_lock;
+static TaskHandle_t s_controls_task;
 static uint8_t s_speed=60;
 static uint32_t s_applied,s_saved,s_errors;
 static int64_t s_last_audio;
@@ -33,7 +34,9 @@ esp_err_t user_controls_command(uint8_t type,const uint8_t *p,size_t n)
          (type==0x21 && n==3 && (p[0]==5 || p[0]==6)) ||
          (type==0x30 && n==3 && (p[0]==7 || p[0]==8)))) return ESP_ERR_INVALID_ARG;
     command_t command={.type=type};memcpy(command.p,p,n);
-    return xQueueSend(s_commands,&command,0)==pdTRUE?ESP_OK:ESP_ERR_TIMEOUT;
+    if(xQueueSend(s_commands,&command,0)!=pdTRUE) return ESP_ERR_TIMEOUT;
+    if(s_controls_task) xTaskNotifyGive(s_controls_task);
+    return ESP_OK;
 }
 static esp_err_t save(const preferences_t *prefs,uint8_t speed)
 {
@@ -65,7 +68,10 @@ esp_err_t user_controls_lighting_set(const user_lighting_t *value)
         if(rc==ESP_OK) { s_p=next;s_speed=value->speed;s_applied++; }
     }
     xSemaphoreGive(s_lock);
-    if(rc==ESP_OK)power_policy_activity();
+    if(rc==ESP_OK) {
+        power_policy_activity();
+        if(s_controls_task) xTaskNotifyGive(s_controls_task);
+    }
     return rc;
 }
 static void rgb(unsigned h,unsigned s,unsigned v,uint8_t out[3])
@@ -258,7 +264,9 @@ static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int
 
 static void controls_task(void *arg)
 {
-    (void)arg;int64_t dirty=0;uint8_t previous[3]={255,255,255};bool dark=false,off=false;uint32_t activation_rev=0;
+    (void)arg;int64_t dirty=0;uint8_t previous[3]={255,255,255};
+    bool dark=false,standby=false,standby_lights_cut=false,off=false;
+    uint32_t activation_rev=0;
     while(1) {
         command_t command;int64_t now=esp_timer_get_time();
         xSemaphoreTake(s_lock,portMAX_DELAY);
@@ -267,7 +275,7 @@ static void controls_task(void *arg)
             preferences_t before=s_p;
             if(command.type==0x20) { s_p.mode=0;s_p.h=command.p[1];s_p.s=command.p[2];s_p.v=command.p[3]; }
             else if(command.type==0x21) s_p.mode=command.p[0]==5?1:2;
-            else { s_p.mute=command.p[0]==7;voice_audio_enable(!s_p.mute); }
+            else { s_p.mute=command.p[0]==7;if(!power_policy_standby()) voice_audio_enable(!s_p.mute); }
             s_applied++;
             if(memcmp(&before,&s_p,sizeof(s_p))) dirty=now+500000;
             if(command.p[0]==9 && dirty) dirty=now;
@@ -289,7 +297,18 @@ static void controls_task(void *arg)
         }
         power_policy_tick();
         uint32_t next_activation_rev=activation_ui_revision();
+        bool next_standby=power_policy_standby();
         bool next_dark=power_policy_dark();
+        if(next_standby!=standby) {
+            standby=next_standby;
+            keypad_link_set_standby(standby);
+            if(standby) {
+                standby_lights_cut=false;
+                voice_audio_enable(false);
+            } else {
+                voice_audio_enable(!p.mute);
+            }
+        }
         uint8_t peak[3];rgb(p.h,p.s,p.v*128/255,peak);
         /* Rainbow can reach a two-channel peak regardless of its starting hue. */
         if(p.mode==4) { peak[0]=p.v*128/255;peak[1]=peak[0];peak[2]=peak[0]*(255-p.s)/255; }
@@ -302,12 +321,28 @@ static void controls_task(void *arg)
             if(!off) { if(board_lights_off()==ESP_OK)off=true;else s_errors++; }
             vTaskDelay(pdMS_TO_TICKS(20));continue;
         }
+        if(next_standby) {
+            /* 伪关机深度待机：拉高 GPIO5 彻底切断 96 颗 WS2812 灯带 5V 供电（消除 ~80mA 静态电流），
+             * 并以长周期阻塞等待按键唤醒通知（按键触发时 <0.1ms 立即唤醒恢复灯光）。 */
+            if(!standby_lights_cut) {
+                if(board_lights_off()==ESP_OK) { standby_lights_cut=true;dark=true; }
+                else s_errors++;
+            }
+            ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(dirty?40:250));
+            continue;
+        }
+        if(standby_lights_cut) {
+            standby_lights_cut=false;
+            dark=false;
+            memset(previous,255,sizeof(previous));
+            s_last_audio=0;
+        }
         if(next_dark) {
             if(!dark || battery_led_refresh_needed() || now-s_last_audio>=500000) {
                 if(board_led_rgb(0,0,0,p.v*128/255)==ESP_OK)dark=true;else s_errors++;
                 s_last_audio=now;
             }
-            vTaskDelay(pdMS_TO_TICKS(20));continue;
+            ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(dirty?20:60));continue;
         }
         if(dark) { memset(previous,255,sizeof(previous));s_last_audio=0;dark=false; }
         unsigned value=p.v*128/255,hue=p.h;
@@ -400,7 +435,10 @@ esp_err_t user_controls_start(void)
     voice_audio_enable(!s_p.mute);
     s_lock=xSemaphoreCreateMutex();if(!s_lock)return ESP_ERR_NO_MEM;
     s_commands=xQueueCreate(8,sizeof(command_t));if(!s_commands) return ESP_ERR_NO_MEM;
-    return xTaskCreatePinnedToCore(controls_task,"user_controls",3072,NULL,2,NULL,0)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;
+    if(xTaskCreatePinnedToCore(controls_task,"user_controls",3072,NULL,2,&s_controls_task,0)!=pdPASS)
+        return ESP_ERR_NO_MEM;
+    power_policy_set_wake_task(s_controls_task);
+    return ESP_OK;
 }
 void user_controls_stats(void)
 {

@@ -242,7 +242,7 @@ pub fn parse_repo_slug(channel: ReleaseChannel, raw: Option<&str>) -> Result<Opt
 
 fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
-        .user_agent("LX-Keyboard-Desktop/1.0.3")
+        .user_agent("LX-Keyboard-Desktop/1.0.4")
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(12))
         .build()

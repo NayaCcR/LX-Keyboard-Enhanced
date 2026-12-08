@@ -199,8 +199,10 @@ export interface CustomKeysState {
 
 export interface PowerSettingsState {
   lightsOffSeconds: number;
+  standbySeconds: number;
   shutdownSeconds: number;
   lowBatteryPercent: number;
+  standbySupported?: boolean;
 }
 
 export interface BatteryPaletteState {

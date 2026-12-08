@@ -35,9 +35,9 @@ void keyboard_timer_wake_scan(void)
 esp_err_t app_timer_init_us(uint64_t alarm_us)
 {
     gptimer_config_t cfg = {
-        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .clk_src = GPTIMER_CLK_SRC_XTAL,
         .direction = GPTIMER_COUNT_UP,
-        .resolution_hz = 1000000, /* 1 MHz -> 1 tick = 1 us */
+        .resolution_hz = 1000000, /* 1 MHz -> 1 tick = 1 us (XTAL invariant across DFS) */
     };
     esp_err_t ret = gptimer_new_timer(&cfg, &s_timer);
     if (ret != ESP_OK) {

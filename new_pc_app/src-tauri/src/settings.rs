@@ -16,7 +16,12 @@ const VALID_CUSTOM_ACTIONS: [u8; 11] = [
 ];
 
 const LIGHTS_MAX_S: u32 = 12 * 3600;
+const STANDBY_MAX_S: u32 = 24 * 3600;
 const SHUTDOWN_MAX_S: u32 = 24 * 3600;
+
+fn default_standby_supported() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +34,12 @@ pub struct CustomKeysState {
 #[serde(rename_all = "camelCase")]
 pub struct PowerSettingsState {
     pub lights_off_seconds: u32,
+    #[serde(default)]
+    pub standby_seconds: u32,
     pub shutdown_seconds: u32,
     pub low_battery_percent: u8,
+    #[serde(default = "default_standby_supported")]
+    pub standby_supported: bool,
 }
 
 pub const BATTERY_PALETTE_SLOTS: usize = 7;
@@ -117,8 +126,23 @@ pub fn validate_power_settings(s: &PowerSettingsState) -> Result<(), String> {
     if s.lights_off_seconds != 0 && !(1..=LIGHTS_MAX_S).contains(&s.lights_off_seconds) {
         return Err("空闲熄灯时间需在 1 秒到 12 小时之间（0 表示关闭）。".to_string());
     }
+    if s.standby_seconds != 0 && !(1..=STANDBY_MAX_S).contains(&s.standby_seconds) {
+        return Err("伪关机深度待机时间需在 1 秒到 24 小时之间（0 表示关闭）。".to_string());
+    }
     if s.shutdown_seconds != 0 && !(1..=SHUTDOWN_MAX_S).contains(&s.shutdown_seconds) {
         return Err("自动关机时间需在 1 秒到 24 小时之间（0 表示关闭）。".to_string());
+    }
+    if s.lights_off_seconds != 0
+        && s.standby_seconds != 0
+        && s.standby_seconds < s.lights_off_seconds
+    {
+        return Err("伪关机深度待机时间不能早于空闲熄灯时间。".to_string());
+    }
+    if s.standby_seconds != 0
+        && s.shutdown_seconds != 0
+        && s.shutdown_seconds < s.standby_seconds
+    {
+        return Err("彻底断电真关机时间不能早于伪关机深度待机时间。".to_string());
     }
     if s.lights_off_seconds != 0
         && s.shutdown_seconds != 0
@@ -132,7 +156,7 @@ pub fn validate_power_settings(s: &PowerSettingsState) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_power_reply(p: &[u8], expected_op: u8) -> Result<PowerSettingsState, String> {
+fn parse_power_reply_v1(p: &[u8], expected_op: u8) -> Result<PowerSettingsState, String> {
     if p.len() != 13 || p[0] != 1 || p[1] != expected_op {
         return Err("电源策略响应格式不正确。".to_string());
     }
@@ -142,23 +166,53 @@ fn parse_power_reply(p: &[u8], expected_op: u8) -> Result<PowerSettingsState, St
     }
     let state = PowerSettingsState {
         lights_off_seconds: u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+        standby_seconds: 0,
         shutdown_seconds: u32::from_le_bytes([p[8], p[9], p[10], p[11]]),
         low_battery_percent: p[12],
+        standby_supported: false,
     };
     validate_power_settings(&state)?;
     Ok(state)
 }
 
+fn parse_power_reply_v2(p: &[u8], expected_op: u8) -> Result<PowerSettingsState, String> {
+    if p.len() != 17 || p[0] != 2 || p[1] != expected_op {
+        return Err("电源策略 v2 响应格式不正确。".to_string());
+    }
+    let rc = u16::from_le_bytes([p[2], p[3]]);
+    if rc != 0 {
+        return Err(format!("键盘未接受电源策略设置（0x{rc:04x}）。"));
+    }
+    let state = PowerSettingsState {
+        lights_off_seconds: u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+        standby_seconds: u32::from_le_bytes([p[8], p[9], p[10], p[11]]),
+        shutdown_seconds: u32::from_le_bytes([p[12], p[13], p[14], p[15]]),
+        low_battery_percent: p[16],
+        standby_supported: true,
+    };
+    validate_power_settings(&state)?;
+    Ok(state)
+}
+
+fn read_power_from_device(dev: &mut UsbDevice, timeout: Duration) -> Result<PowerSettingsState, String> {
+    let pkt = dev.exchange_v2(KIND_POWER, &[2, 0], KIND_POWER_REPLY, timeout)?;
+    if pkt.payload.len() == 17 && pkt.payload[0] == 2 {
+        return parse_power_reply_v2(&pkt.payload, 0);
+    }
+    // Fallback for pre-standby firmware (`ver == 1`, 13-byte reply)
+    let legacy = dev.exchange_v2(KIND_POWER, &[1, 0], KIND_POWER_REPLY, timeout)?;
+    parse_power_reply_v1(&legacy.payload, 0)
+}
+
 pub fn read_power_settings(port: Option<String>) -> Result<PowerSettingsState, String> {
     let candidate = resolve_keyboard_usb(port.as_deref())?;
     let mut dev = UsbDevice::open(&candidate.port)?;
-    let pkt = dev.exchange_v2(KIND_POWER, &[1, 0], KIND_POWER_REPLY, Duration::from_millis(1500))?;
-    parse_power_reply(&pkt.payload, 0)
+    read_power_from_device(&mut dev, Duration::from_millis(1500))
 }
 
 pub fn save_power_settings(
     port: Option<String>,
-    desired: PowerSettingsState,
+    mut desired: PowerSettingsState,
 ) -> Result<PowerSettingsState, String> {
     validate_power_settings(&desired)?;
     let candidate = resolve_keyboard_usb(port.as_deref())?;
@@ -167,13 +221,39 @@ pub fn save_power_settings(
     }
     let mut dev = UsbDevice::open(&candidate.port)?;
     let timeout = Duration::from_millis(1500);
-    let cur_pkt = dev.exchange_v2(KIND_POWER, &[1, 0], KIND_POWER_REPLY, timeout)?;
-    let current = parse_power_reply(&cur_pkt.payload, 0)?;
+    let current = read_power_from_device(&mut dev, timeout)?;
+    desired.standby_supported = current.standby_supported;
+
+    if !current.standby_supported && desired.standby_seconds != 0 {
+        return Err(
+            "当前键盘固件版本较旧，暂不支持伪关机深度待机，请先烧录最新固件后再启用伪关机。"
+                .to_string(),
+        );
+    }
 
     if current != desired {
         if !is_device_present(&candidate) {
             return Err("目标键盘连接已变化，请重新读取。".to_string());
         }
+        if current.standby_supported {
+            let mut req = Vec::with_capacity(15);
+            req.push(2);
+            req.push(1);
+            req.extend_from_slice(&desired.lights_off_seconds.to_le_bytes());
+            req.extend_from_slice(&desired.standby_seconds.to_le_bytes());
+            req.extend_from_slice(&desired.shutdown_seconds.to_le_bytes());
+            req.push(desired.low_battery_percent);
+
+            let set_pkt = dev.exchange_v2(KIND_POWER, &req, KIND_POWER_REPLY, timeout)?;
+            let ack = parse_power_reply_v2(&set_pkt.payload, 1)?;
+            let verify_pkt = dev.exchange_v2(KIND_POWER, &[2, 0], KIND_POWER_REPLY, timeout)?;
+            let verified = parse_power_reply_v2(&verify_pkt.payload, 0)?;
+            if ack != desired || verified != desired || !is_device_present(&candidate) {
+                return Err("电源策略保存后回读校验不一致，请重新读取。".to_string());
+            }
+            return Ok(verified);
+        }
+
         let mut req = Vec::with_capacity(11);
         req.push(1);
         req.push(1);
@@ -182,9 +262,9 @@ pub fn save_power_settings(
         req.push(desired.low_battery_percent);
 
         let set_pkt = dev.exchange_v2(KIND_POWER, &req, KIND_POWER_REPLY, timeout)?;
-        let ack = parse_power_reply(&set_pkt.payload, 1)?;
+        let ack = parse_power_reply_v1(&set_pkt.payload, 1)?;
         let verify_pkt = dev.exchange_v2(KIND_POWER, &[1, 0], KIND_POWER_REPLY, timeout)?;
-        let verified = parse_power_reply(&verify_pkt.payload, 0)?;
+        let verified = parse_power_reply_v1(&verify_pkt.payload, 0)?;
         if ack != desired || verified != desired || !is_device_present(&candidate) {
             return Err("电源策略保存后回读校验不一致，请重新读取。".to_string());
         }
@@ -287,22 +367,79 @@ mod tests {
     fn validates_power_ranges_and_order() {
         assert!(validate_power_settings(&PowerSettingsState {
             lights_off_seconds: 0,
+            standby_seconds: 0,
             shutdown_seconds: 0,
             low_battery_percent: 0,
+            standby_supported: true,
         })
         .is_ok());
+        // Traditional wireless keyboard mode: 3 min lights off -> 10 min pseudo-off standby -> never hard shutdown
+        assert!(validate_power_settings(&PowerSettingsState {
+            lights_off_seconds: 180,
+            standby_seconds: 600,
+            shutdown_seconds: 0,
+            low_battery_percent: 20,
+            standby_supported: true,
+        })
+        .is_ok());
+        // Standby earlier than lights-off is rejected
+        assert!(validate_power_settings(&PowerSettingsState {
+            lights_off_seconds: 600,
+            standby_seconds: 300,
+            shutdown_seconds: 1800,
+            low_battery_percent: 20,
+            standby_supported: true,
+        })
+        .is_err());
+        // Hard shutdown earlier than standby is rejected
+        assert!(validate_power_settings(&PowerSettingsState {
+            lights_off_seconds: 180,
+            standby_seconds: 900,
+            shutdown_seconds: 600,
+            low_battery_percent: 20,
+            standby_supported: true,
+        })
+        .is_err());
         assert!(validate_power_settings(&PowerSettingsState {
             lights_off_seconds: 300,
+            standby_seconds: 0,
             shutdown_seconds: 120,
             low_battery_percent: 20,
+            standby_supported: true,
         })
         .is_err());
         assert!(validate_power_settings(&PowerSettingsState {
             lights_off_seconds: 180,
+            standby_seconds: 600,
             shutdown_seconds: 1800,
             low_battery_percent: 105,
+            standby_supported: true,
         })
         .is_err());
+    }
+
+    #[test]
+    fn parses_power_v2_and_legacy_v1_replies() {
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&[2u8, 0, 0, 0]);
+        v2.extend_from_slice(&180u32.to_le_bytes());
+        v2.extend_from_slice(&600u32.to_le_bytes());
+        v2.extend_from_slice(&0u32.to_le_bytes());
+        v2.push(20);
+        let parsed_v2 = parse_power_reply_v2(&v2, 0).expect("valid v2 reply");
+        assert_eq!(parsed_v2.lights_off_seconds, 180);
+        assert_eq!(parsed_v2.standby_seconds, 600);
+        assert_eq!(parsed_v2.shutdown_seconds, 0);
+        assert!(parsed_v2.standby_supported);
+
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&[1u8, 0, 0, 0]);
+        v1.extend_from_slice(&180u32.to_le_bytes());
+        v1.extend_from_slice(&1800u32.to_le_bytes());
+        v1.push(15);
+        let parsed_v1 = parse_power_reply_v1(&v1, 0).expect("valid v1 reply");
+        assert_eq!(parsed_v1.standby_seconds, 0);
+        assert!(!parsed_v1.standby_supported);
     }
 
     #[test]

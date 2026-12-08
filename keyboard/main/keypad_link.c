@@ -13,10 +13,12 @@
 
 /* 小键盘 I2C 从机地址。 */
 #define KEYPAD_I2C_ADDR         0x50
-/* 已吸附时轮询周期（ms）。 */
+/* 已吸附时轮询周期（ms），伪关机待机时降至 20ms (50Hz) 兼顾低功耗与任意键唤醒。 */
 #define KEYPAD_POLL_MS          5
-/* 未吸附时热插拔探测周期（ms）：避免无外设时高频空轮询占用电源 I2C0。 */
+#define KEYPAD_STANDBY_POLL_MS  20
+/* 未吸附时热插拔探测周期（ms）：待机时拉长至 1000ms 减少 I2C0 唤醒。 */
 #define KEYPAD_DETECT_MS        250
+#define KEYPAD_STANDBY_DETECT_MS 1000
 /* 吸附态复核在线间隔（轮询次数，100 * 5ms = 500ms）。 */
 #define KEYPAD_VERIFY_POLLS     100
 /* 空读超时（ms）：小键盘只在按键变化时向从机 FIFO 投递报文，无变化时超时属正常现象。 */
@@ -54,6 +56,7 @@ static const uint8_t s_effect_map[15] = {
 
 static bool s_ready;
 static bool s_attached;
+static bool s_standby;
 static bool s_have_lighting;
 static bool s_lighting_pending;
 static uint8_t s_light_mode, s_light_h, s_light_s, s_light_v, s_light_speed;
@@ -81,6 +84,18 @@ esp_err_t keypad_link_sync_lighting(uint8_t mode, uint8_t h, uint8_t s, uint8_t 
     return ready ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
+void keypad_link_set_standby(bool standby)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (s_standby != standby) {
+        s_standby = standby;
+        if (s_attached && s_have_lighting) {
+            s_lighting_pending = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
 static bool probe_keypad(uint32_t timeout_ms)
 {
     i2c_master_bus_handle_t bus = board_power_bus();
@@ -95,6 +110,7 @@ static bool probe_keypad(uint32_t timeout_ms)
 static void flush_pending_lighting(void)
 {
     uint8_t mode, h, s, v, speed;
+    bool standby;
     portENTER_CRITICAL(&s_lock);
     if (!s_attached || !s_have_lighting || !s_lighting_pending || !s_dev) {
         portEXIT_CRITICAL(&s_lock);
@@ -105,12 +121,13 @@ static void flush_pending_lighting(void)
     s = s_light_s;
     v = s_light_v;
     speed = s_light_speed;
+    standby = s_standby;
     s_lighting_pending = false;
     portEXIT_CRITICAL(&s_lock);
 
     uint8_t frame[KEYPAD_CMD_LEN] = {
         KEYPAD_CMD_SYNC,
-        (mode == 5) ? 0 : 1,
+        (standby || mode == 5) ? 0 : 1,
         s_effect_map[mode > 14 ? 0 : mode],
         h, s, v, speed,
     };
@@ -152,6 +169,12 @@ static void poll_task(void *arg)
     unsigned idle_polls = 0;
 
     while (1) {
+        portENTER_CRITICAL(&s_lock);
+        bool standby = s_standby;
+        portEXIT_CRITICAL(&s_lock);
+        uint32_t detect_ms = standby ? KEYPAD_STANDBY_DETECT_MS : KEYPAD_DETECT_MS;
+        uint32_t poll_ms = standby ? KEYPAD_STANDBY_POLL_MS : KEYPAD_POLL_MS;
+
         if (!keypad_link_attached()) {
             if (probe_keypad(10)) {
                 portENTER_CRITICAL(&s_lock);
@@ -164,7 +187,7 @@ static void poll_task(void *arg)
                 printf("LX_KEYPAD attached=1 addr=0x%02X\n", KEYPAD_I2C_ADDR);
                 flush_pending_lighting();
             } else {
-                vTaskDelay(pdMS_TO_TICKS(KEYPAD_DETECT_MS));
+                vTaskDelay(pdMS_TO_TICKS(detect_ms));
                 continue;
             }
         }
@@ -202,11 +225,11 @@ static void poll_task(void *arg)
                     }
                 }
                 have_prev = false;
-                vTaskDelay(pdMS_TO_TICKS(KEYPAD_DETECT_MS));
+                vTaskDelay(pdMS_TO_TICKS(detect_ms));
                 continue;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(KEYPAD_POLL_MS));
+        vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
 }
 

@@ -18,10 +18,12 @@ import {
 } from "@nayaccr/ui";
 import {
   Keyboard,
+  Moon,
   Power,
   RefreshCw,
   RotateCcw,
   Save,
+  Zap,
 } from "lucide-react";
 import { BatteryPaletteCard } from "@/components/settings/battery-palette-card";
 import { useDeviceConnection } from "@/components/providers/device-provider";
@@ -46,20 +48,27 @@ const LIGHTS_OFF_PRESETS: ReadonlyArray<{ label: string; seconds: number }> = [
   { label: "3 分钟", seconds: 180 },
   { label: "5 分钟", seconds: 300 },
   { label: "15 分钟", seconds: 900 },
+];
+
+const STANDBY_PRESETS: ReadonlyArray<{ label: string; seconds: number }> = [
+  { label: "关闭伪关机", seconds: 0 },
+  { label: "5 分钟", seconds: 300 },
+  { label: "10 分钟", seconds: 600 },
+  { label: "15 分钟", seconds: 900 },
   { label: "30 分钟", seconds: 1800 },
+  { label: "1 小时", seconds: 3600 },
 ];
 
 const SHUTDOWN_PRESETS: ReadonlyArray<{ label: string; seconds: number }> = [
-  { label: "不自动关机", seconds: 0 },
-  { label: "15 分钟", seconds: 900 },
+  { label: "仅伪关机（不真关机）", seconds: 0 },
   { label: "30 分钟", seconds: 1800 },
   { label: "1 小时", seconds: 3600 },
   { label: "2 小时", seconds: 7200 },
   { label: "4 小时", seconds: 14400 },
 ];
 
-function formatDurationLabel(seconds: number): string {
-  if (seconds === 0) return "已关闭（常亮 / 不自动关机）";
+function formatDurationLabel(seconds: number, zeroLabel = "已关闭"): string {
+  if (seconds === 0) return zeroLabel;
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const s = seconds % 60;
@@ -136,9 +145,11 @@ export function SettingsPage() {
   const powerQuery = useQuery(powerSettingsQueryOptions(usbConfigPort, powerEnabled));
 
   const [powerDraft, setPowerDraft] = useState<PowerSettingsState>({
-    lightsOffSeconds: 300,
+    lightsOffSeconds: 180,
+    standbySeconds: 600,
     shutdownSeconds: 1800,
     lowBatteryPercent: 20,
+    standbySupported: true,
   });
 
   useEffect(() => {
@@ -147,9 +158,12 @@ export function SettingsPage() {
     }
   }, [powerQuery.data]);
 
+  const standbySupported = powerQuery.data?.standbySupported ?? true;
+
   const powerDirty =
     Boolean(powerQuery.data) &&
     (powerDraft.lightsOffSeconds !== powerQuery.data!.lightsOffSeconds ||
+      powerDraft.standbySeconds !== powerQuery.data!.standbySeconds ||
       powerDraft.shutdownSeconds !== powerQuery.data!.shutdownSeconds ||
       powerDraft.lowBatteryPercent !== powerQuery.data!.lowBatteryPercent);
 
@@ -157,8 +171,28 @@ export function SettingsPage() {
     if (powerDraft.lightsOffSeconds > 12 * 3600) {
       return "空闲自动熄灯时间不能超过 12 小时（43200 秒）。";
     }
+    if (powerDraft.standbySeconds > 24 * 3600) {
+      return "伪关机深度待机时间不能超过 24 小时（86400 秒）。";
+    }
     if (powerDraft.shutdownSeconds > 24 * 3600) {
       return "空闲自动关机时间不能超过 24 小时（86400 秒）。";
+    }
+    if (!standbySupported && powerDraft.standbySeconds > 0) {
+      return "当前键盘固件版本较旧，暂不支持伪关机深度待机，请前往「固件烧录」升级最新固件或将伪关机设为 0。";
+    }
+    if (
+      powerDraft.lightsOffSeconds > 0 &&
+      powerDraft.standbySeconds > 0 &&
+      powerDraft.standbySeconds < powerDraft.lightsOffSeconds
+    ) {
+      return "伪关机深度待机时间不能早于空闲熄灯时间，请调大伪关机时间或调小熄灯时间。";
+    }
+    if (
+      powerDraft.standbySeconds > 0 &&
+      powerDraft.shutdownSeconds > 0 &&
+      powerDraft.shutdownSeconds < powerDraft.standbySeconds
+    ) {
+      return "彻底断电真关机时间不能早于伪关机深度待机时间（若想保持按任意键秒醒，可将真关机设为 0）。";
     }
     if (
       powerDraft.lightsOffSeconds > 0 &&
@@ -171,7 +205,7 @@ export function SettingsPage() {
       return "低电量关灯百分比需在 0%～100% 之间。";
     }
     return undefined;
-  }, [powerDraft]);
+  }, [powerDraft, standbySupported]);
 
   const savePowerMutation = useMutation({
     mutationFn: () =>
@@ -404,12 +438,19 @@ export function SettingsPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Power className="h-4 w-4 text-primary" />
-                    <CardTitle className="text-base">空闲节能与低电量关灯策略</CardTitle>
+                    <CardTitle className="text-base">三级空闲节能与伪关机秒醒策略</CardTitle>
                   </div>
-                  {powerDirty && <Badge variant="warning">未保存修改</Badge>}
+                  <div className="flex items-center gap-1.5">
+                    {standbySupported ? (
+                      <Badge variant="success">支持伪关机任意键秒醒</Badge>
+                    ) : (
+                      <Badge variant="outline">旧版两级电源固件</Badge>
+                    )}
+                    {powerDirty && <Badge variant="warning">未保存修改</Badge>}
+                  </div>
                 </div>
                 <CardDescription>
-                  设置无按键活动后的自动熄灭背光时长、深度自动关机时长（需大于或等于熄灯时长）及低电量自动关灯百分比。
+                  按「一级熄灯 → 二级伪关机深度待机（彻底断灯带/旋钮/语音电，蓝牙高跳帧不断连，按任意键 &lt;20ms 秒醒且不丢首键）→ 三级彻底断电真关机」顺序生效；任意级别设为 0 即关闭该级。
                 </CardDescription>
               </CardHeader>
 
@@ -424,15 +465,72 @@ export function SettingsPage() {
 
                 {!powerQuery.error && (
                   <>
-                    <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                      {/* 1. 空闲熄灯时间 */}
+                    {/* 一键场景方案 */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5">
+                      <div className="flex items-center gap-2 text-xs">
+                        <Zap className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="font-medium">快捷续航方案：</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={
+                            powerDraft.lightsOffSeconds === 180 &&
+                            powerDraft.standbySeconds === 600 &&
+                            powerDraft.shutdownSeconds === 0
+                              ? "default"
+                              : "outline"
+                          }
+                          disabled={!standbySupported}
+                          onClick={() =>
+                            setPowerDraft((prev) => ({
+                              ...prev,
+                              lightsOffSeconds: 180,
+                              standbySeconds: 600,
+                              shutdownSeconds: 0,
+                            }))
+                          }
+                        >
+                          传统无线键盘体验（3分熄灯 · 10分伪关机 · 按键即醒不真关机）
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={
+                            powerDraft.lightsOffSeconds === 180 &&
+                            powerDraft.standbySeconds === 600 &&
+                            powerDraft.shutdownSeconds === 3600
+                              ? "default"
+                              : "outline"
+                          }
+                          disabled={!standbySupported}
+                          onClick={() =>
+                            setPowerDraft((prev) => ({
+                              ...prev,
+                              lightsOffSeconds: 180,
+                              standbySeconds: 600,
+                              shutdownSeconds: 3600,
+                            }))
+                          }
+                        >
+                          均衡三级省电（3分熄灯 · 10分伪关机 · 1小时真关机）
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                      {/* 1. 一级：空闲熄灯时间 */}
                       <div className="space-y-2.5 rounded-xl border border-border/75 bg-muted/25 p-4">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold">空闲自动熄灯时间</span>
-                          <span className="text-xs text-primary font-medium">
-                            {formatDurationLabel(powerDraft.lightsOffSeconds)}
+                          <span className="text-xs font-semibold">① 空闲自动熄灯</span>
+                          <span className="text-xs font-medium text-primary">
+                            {formatDurationLabel(powerDraft.lightsOffSeconds, "不熄灯（常亮）")}
                           </span>
                         </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          熄灭主键区与灯环装饰背光、关闭旋钮屏，保留状态指示与满速扫描响应。
+                        </p>
                         <div className="flex flex-wrap gap-1.5">
                           {LIGHTS_OFF_PRESETS.map((preset) => (
                             <Button
@@ -455,9 +553,7 @@ export function SettingsPage() {
                             </Button>
                           ))}
                         </div>
-                        <FormField
-                          label="精确秒数（0 表示关闭，最大 43200 秒 = 12 小时）"
-                        >
+                        <FormField label="精确秒数（0=关闭，最大 43200）">
                           <Input
                             type="number"
                             min={0}
@@ -476,14 +572,77 @@ export function SettingsPage() {
                         </FormField>
                       </div>
 
-                      {/* 2. 空闲自动关机时间 */}
-                      <div className="space-y-2.5 rounded-xl border border-border/75 bg-muted/25 p-4">
+                      {/* 2. 二级：伪关机深度待机 */}
+                      <div className="space-y-2.5 rounded-xl border border-primary/35 bg-primary/[0.04] p-4">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold">空闲自动关机时间</span>
-                          <span className="text-xs text-primary font-medium">
-                            {formatDurationLabel(powerDraft.shutdownSeconds)}
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                            <Moon className="h-3.5 w-3.5 text-primary" />
+                            ② 伪关机深度待机
+                          </span>
+                          <span className="text-xs font-medium text-primary">
+                            {formatDurationLabel(powerDraft.standbySeconds, "已关闭伪关机")}
                           </span>
                         </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          物理切断 96 颗灯珠 5V 总电源与语音供电，蓝牙高跳帧低功耗不断连，主控降频 + 50 Hz 巡检，按任意键秒醒不丢首键。
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {STANDBY_PRESETS.map((preset) => (
+                            <Button
+                              key={preset.seconds}
+                              type="button"
+                              size="sm"
+                              disabled={!standbySupported && preset.seconds > 0}
+                              variant={
+                                powerDraft.standbySeconds === preset.seconds
+                                  ? "default"
+                                  : "outline"
+                              }
+                              onClick={() =>
+                                setPowerDraft((prev) => ({
+                                  ...prev,
+                                  standbySeconds: preset.seconds,
+                                }))
+                              }
+                            >
+                              {preset.label}
+                            </Button>
+                          ))}
+                        </div>
+                        <FormField label="精确秒数（0=关闭，最大 86400）">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={86400}
+                            disabled={!standbySupported}
+                            value={powerDraft.standbySeconds}
+                            onChange={(e) =>
+                              setPowerDraft((prev) => ({
+                                ...prev,
+                                standbySeconds: Math.max(
+                                  0,
+                                  Math.floor(Number(e.target.value) || 0)
+                                ),
+                              }))
+                            }
+                          />
+                        </FormField>
+                      </div>
+
+                      {/* 3. 三级：彻底断电真关机 */}
+                      <div className="space-y-2.5 rounded-xl border border-border/75 bg-muted/25 p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">③ 彻底断电真关机</span>
+                          <span className="text-xs font-medium text-primary">
+                            {formatDurationLabel(
+                              powerDraft.shutdownSeconds,
+                              "仅伪关机（不真关机）"
+                            )}
+                          </span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          关断电源管理芯片输出（真关机后需按电源键重新开机；设为 0 可长期停留在伪关机随时按键唤醒）。
+                        </p>
                         <div className="flex flex-wrap gap-1.5">
                           {SHUTDOWN_PRESETS.map((preset) => (
                             <Button
@@ -506,9 +665,7 @@ export function SettingsPage() {
                             </Button>
                           ))}
                         </div>
-                        <FormField
-                          label="精确秒数（0 表示关闭，最大 86400 秒 = 24 小时）"
-                        >
+                        <FormField label="精确秒数（0=不真关机，最大 86400）">
                           <Input
                             type="number"
                             min={0}

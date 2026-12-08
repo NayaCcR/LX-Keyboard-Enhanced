@@ -1,6 +1,6 @@
 [package]
 name = "lx-keyboard-desktop"
-version = "1.0.3"
+version = "1.0.4"
 description = "LX Keyboard Desktop Configurator & Firmware Flasher"
 authors = ["LX Keyboard"]
 edition = "2021"

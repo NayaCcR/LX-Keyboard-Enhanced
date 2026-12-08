@@ -32,6 +32,11 @@ LX v2 最大帧 250 字节，字段为 `4C 58` 帧头、版本 2、类型、uint
 - `op 36`：电量条 7 色调色板单槽写入（`36,slot,r,g,b`，`slot` 0..4 对应 `≥80% / ≥60% / ≥40% / ≥20% / ≥10%` 档位色，`5` 为跌破阈值没电色，`6` 为 USB/充电中统一颜色；内存标脏后由灯光任务统一写入 NVS `lx_dev/batt_pal`）。
 - `op 37`：电量条 7 色调色板读取（`37,first`，返回 10 字节：`first` + 连续 3 个槽位的 RGB，越界槽位补 0）。
 
+`POWER` / `POWER_REPLY`（22 / 23）支持双子版本并存：
+
+- `ver = 1`（兼容旧版 `pc_app`）：读取 `[1, 0]`，写入 `[1, 1, lights_u32, shutdown_u32, low_batt_u8]`（11 字节），应答固定 13 字节 `[1, op, rc_u16, lights_u32, shutdown_u32, low_batt_u8]`。
+- `ver = 2`（三级电源阶梯，含伪关机深度待机）：读取 `[2, 0]`，写入 `[2, 1, lights_u32, standby_u32, shutdown_u32, low_batt_u8]`（15 字节），应答固定 17 字节 `[2, op, rc_u16, lights_u32, standby_u32, shutdown_u32, low_batt_u8]`（NVS 键 `lx_dev/low_stby_s`，任意大于 0 的级别须满足 `lights <= standby <= shutdown`，`0` 表示关闭该级别）。
+
 此外，产品 USB CDC 与 BLE GATT（`7db8c003-...`）同时支持独立线版本 `version = 3` 的轻量控制协议，详见 [LX_V3.md](../components/protocol/LX_V3.md)。磁吸小键盘通过电源 I2C0（`0x50`，100 kHz）轮询 8 字节 HID 报文并接收 7 字节 `[0x01, enable, mode, h, s, v, speed]` 灯效同步帧。
 
 协议枚举中的保留编号不代表启用相应功能；本版不提供 Wi-Fi 直连电脑输入和上位机代打。接入时以当前处理函数的参数校验与返回值为准。

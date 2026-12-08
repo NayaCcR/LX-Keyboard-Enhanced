@@ -73,17 +73,19 @@ typedef struct {
     bool already_saved;
 } mode_req_t;
 
-/* USB stays at 2 kHz; wireless idle scanning steps down to 1000/500/250 Hz. */
+/* USB stays at 2 kHz; wireless idle scanning steps down to 1000/500/250 Hz, and 50 Hz in pseudo-off standby. */
 typedef enum {
     SCAN_STATE_ACTIVE = 0,
     SCAN_STATE_IDLE,
     SCAN_STATE_DEEP_IDLE,
     SCAN_STATE_SLEEP,
+    SCAN_STATE_STANDBY,
 } scan_state_t;
 #define SCAN_PERIOD_ACTIVE_US     500       /* 2000 Hz */
 #define SCAN_PERIOD_IDLE_US       1000      /* 1000 Hz */
 #define SCAN_PERIOD_DEEP_IDLE_US  2000      /* 500 Hz */
 #define SCAN_PERIOD_SLEEP_US      4000      /* 250 Hz */
+#define SCAN_PERIOD_STANDBY_US    20000     /* 50 Hz (pseudo-off deep standby, <20 ms key wake) */
 #define IDLE_US_TO_IDLE           30000000LL
 #define IDLE_US_TO_DEEP_IDLE      90000000LL
 #define IDLE_US_TO_SLEEP          300000000LL
@@ -377,6 +379,7 @@ static void scan_task(void *arg)
         keypad_snapshot=s_keypad_report;
         portEXIT_CRITICAL(&s_lock);
         if(keypad_edge) raw_active=true;
+        if(raw_active && (power_policy_standby() || power_policy_dark())) power_policy_activity();
         if(s_mode==0 || raw_active) {
             last_activity_us=begin;
             if(scan_state!=SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
@@ -546,7 +549,8 @@ static void scan_task(void *arg)
             int64_t idle_us = begin - last_activity_us;
             scan_state_t target;
             uint32_t period_us;
-            if (idle_us >= IDLE_US_TO_SLEEP)        { target = SCAN_STATE_SLEEP;      period_us = SCAN_PERIOD_SLEEP_US; }
+            if (power_policy_standby())               { target = SCAN_STATE_STANDBY;   period_us = SCAN_PERIOD_STANDBY_US; }
+            else if (idle_us >= IDLE_US_TO_SLEEP)     { target = SCAN_STATE_SLEEP;     period_us = SCAN_PERIOD_SLEEP_US; }
             else if (idle_us >= IDLE_US_TO_DEEP_IDLE) { target = SCAN_STATE_DEEP_IDLE; period_us = SCAN_PERIOD_DEEP_IDLE_US; }
             else if (idle_us >= IDLE_US_TO_IDLE)      { target = SCAN_STATE_IDLE;      period_us = SCAN_PERIOD_IDLE_US; }
             else                                      { target = SCAN_STATE_ACTIVE;    period_us = SCAN_PERIOD_ACTIVE_US; }
@@ -744,8 +748,16 @@ static void usb_auto_task(void *arg)
     bool vbus_armed = !board_vbus_present() && (s_rtc_vbus_probe_magic != LX_RTC_VBUS_PROBE_MAGIC);
     unsigned low_cnt = 0, high_cnt = 0;
     while (!s_switching) {
-        vTaskDelay(pdMS_TO_TICKS(500));
+        bool was_standby = power_policy_standby();
+        vTaskDelay(pdMS_TO_TICKS(was_standby ? 1500 : 500));
         bool vbus = board_vbus_present();
+        if (vbus && was_standby) {
+            /* Guard against full-charge (SOC>=98%) light-load current drop masquerading as VBUS:
+             * wake CPU to 240 MHz active load and re-confirm VBUS after 60 ms before probing USB. */
+            power_policy_activity();
+            vTaskDelay(pdMS_TO_TICKS(60));
+            vbus = board_vbus_present();
+        }
         if (!vbus) {
             high_cnt = 0;
             if (++low_cnt >= 2) {
@@ -980,6 +992,7 @@ void app_main(void)
         else if(!strcmp(line,"customkeys")) { custom_keys_print();printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled()); }
         else if(!strcmp(line,"power test")) printf("LX_POWER_TEST failures=%u hardware_cut=0\n",power_policy_selftest());
         else if(!strcmp(line,"power lights test")) { power_policy_lights_test();puts("LX_POWER_TEST lights_off_lease_ms=10000 hardware_cut=0"); }
+        else if(!strcmp(line,"power standby test")) { power_policy_standby_test();puts("LX_POWER_TEST standby_lease_ms=15000 hardware_cut=0"); }
         else if(!strcmp(line,"power wake")) { power_policy_activity();puts("LX_POWER_TEST activity=1"); }
         else if(!strcmp(line,"serial test")) {
             for(unsigned i=0;i<1024;i++) printf("LX_SERIAL %04u 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n",i);

@@ -8,6 +8,7 @@
 #include "network_link.h"
 #include "radio_keys.h"
 #include "sle_keys.h"
+#include "power_policy.h"
 #include "voice_capture.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
@@ -19,10 +20,10 @@
 #include "sdkconfig.h"
 
 #ifdef CONFIG_LX_VOICE_ENABLED
-#define LX_V3_FW_VERSION_STR "1.0.3-modded"
+#define LX_V3_FW_VERSION_STR "1.0.4-modded"
 #define LX_V3_VOICE_COMPILED 1
 #else
-#define LX_V3_FW_VERSION_STR "1.0.3-modded-novoice"
+#define LX_V3_FW_VERSION_STR "1.0.4-modded-novoice"
 #define LX_V3_VOICE_COMPILED 0
 #endif
 
@@ -211,6 +212,10 @@ static void handle_status_get(const v3_request_t *req)
 
     uint32_t uptime_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
 
+    uint8_t power_flags = 0;
+    if (power_policy_dark()) power_flags |= 1u << 0;
+    if (power_policy_standby()) power_flags |= 1u << 1;
+
     reply[0] = LX_V3_OK;
     reply[1] = st.active_input;
     reply[2] = st.saved_input;
@@ -223,7 +228,7 @@ static void handle_status_get(const v3_request_t *req)
     reply[9] = ble.bond_count;
     put32(reply + 10, uptime_ms);
     reply[14] = voice_flags;
-    reply[15] = 0;
+    reply[15] = power_flags;
     send_reply(req->route, LX_V3_MSG_STATUS_REPLY, req->sequence, req->session, reply, sizeof(reply));
 }
 

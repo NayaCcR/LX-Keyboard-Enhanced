@@ -191,6 +191,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       pathname={location.pathname}
       defaultLayout="dock"
       allowedLayouts={ALLOWED_LAYOUTS}
+      dockCompactMode="two-row"
       cursorAura={false}
       onNavigate={(href) => void navigate({ to: href as "/" })}
       renderLink={({ href, children: linkChildren, ...rest }) => (
@@ -199,8 +200,8 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
         </Link>
       )}
       actions={
-        <div className="flex items-center gap-1.5">
-          <div className="hidden items-center sm:flex">{connectionBadge}</div>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <div className="hidden items-center md:flex">{connectionBadge}</div>
           <SelectMenu
             size="sm"
             align="end"
@@ -209,6 +210,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
             onValueChange={setSelectedTargetKey}
             options={targetOptions}
             searchable={false}
+            triggerClassName="max-w-[9.5rem] sm:max-w-[14rem]"
           />
           <Button
             type="button"
@@ -243,7 +245,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       }
       footer={
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 px-6 text-xs text-muted-foreground">
-          <span>LX Keyboard Desktop v1.0.3 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
+          <span>LX Keyboard Desktop v1.0.4 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
           <span>
             {overview?.info
               ? `${overview.info.hwLabel} · ${overview.info.flavorLabel} · FW ${overview.info.fwVersion}`

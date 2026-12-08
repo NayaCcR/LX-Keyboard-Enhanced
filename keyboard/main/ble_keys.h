@@ -41,6 +41,7 @@ void ble_keys_power(bool high);
 void ble_keys_shutdown(void);
 void ble_keys_power_tick(void);
 void ble_keys_sleep(bool enabled);
+void ble_keys_standby(bool enabled);
 void ble_keys_notify_battery(uint8_t percent);
 void ble_keys_v3_status(ble_v3_status_t *out);
 lx_v3_status_t ble_keys_v3_action(uint8_t op, const uint8_t *args, size_t arg_len,

@@ -33,6 +33,7 @@ set(LX_MAIN_REQUIRES
     esp_driver_ledc
     esp_driver_gptimer
     esp_adc
+    esp_pm
     esp_timer
     esp_psram
     spi_flash

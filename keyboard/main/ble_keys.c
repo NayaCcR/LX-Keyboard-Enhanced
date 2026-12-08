@@ -57,6 +57,7 @@ static bool s_advertising, s_pairing_open;
 static volatile bool s_running;
 static volatile bool s_stopping;
 static volatile bool s_host_synced;
+static bool s_standby;
 static int s_sleep = -1;
 static uint8_t s_protocol = 1, s_leds;
 static uint32_t s_sent, s_full, s_errors;
@@ -334,13 +335,26 @@ static const struct ble_gatt_svc_def services[] = {
 
 static void advertise(void);
 
+static void request_conn_params(uint16_t conn, bool standby)
+{
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return;
+    struct ble_gap_upd_params params = standby
+        ? (struct ble_gap_upd_params){.itvl_min = 12, .itvl_max = 24, .latency = 16, .supervision_timeout = 600}
+        : (struct ble_gap_upd_params){.itvl_min = 6, .itvl_max = 6, .latency = 0, .supervision_timeout = 400};
+    int rc = ble_gap_update_params(conn, &params);
+    printf("LX_BLE interval_request_us=%u latency=%u standby=%u result=%d\n",
+           (unsigned)params.itvl_min * 1250u, (unsigned)params.latency, standby ? 1u : 0u, rc);
+}
+
 static void apply_power_profile(void)
 {
     uint8_t mode;
+    bool standby;
     portENTER_CRITICAL(&s_lock);
     mode = s_power_mode;
+    standby = s_standby;
     portEXIT_CRITICAL(&s_lock);
-    if (mode == LX_V3_BLE_PWR_LOW) ble_keys_power(false);
+    if (standby || mode == LX_V3_BLE_PWR_LOW) ble_keys_power(false);
     else ble_keys_power(true);
 }
 
@@ -399,9 +413,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         portEXIT_CRITICAL(&s_lock);
         apply_power_profile();
         {
-            struct ble_gap_upd_params params = {.itvl_min = 6, .itvl_max = 6, .latency = 0, .supervision_timeout = 400};
-            int rc = ble_gap_update_params(s_conn, &params);
-            printf("LX_BLE interval_request_us=7500 result=%d\n", rc);
+            bool standby;
+            portENTER_CRITICAL(&s_lock);
+            standby = s_standby;
+            portEXIT_CRITICAL(&s_lock);
+            request_conn_params(s_conn, standby);
         }
         ble_gap_security_initiate(s_conn);
         {
@@ -488,8 +504,10 @@ static void advertise(void)
     if (s_stopping) return;
     static ble_uuid16_t hid = BLE_UUID16_INIT(0x1812);
     char name[LX_V3_BLE_NAME_MAX + 1];
+    bool slow_adv;
     portENTER_CRITICAL(&s_lock);
     memcpy(name, s_ble_name, sizeof(name));
+    slow_adv = s_standby && !s_pairing_open;
     portEXIT_CRITICAL(&s_lock);
 
     size_t full_len = strnlen(name, LX_V3_BLE_NAME_MAX);
@@ -509,8 +527,8 @@ static void advertise(void)
     struct ble_gap_adv_params params = {
         .conn_mode = BLE_GAP_CONN_MODE_UND,
         .disc_mode = BLE_GAP_DISC_MODE_GEN,
-        .itvl_min = 48,
-        .itvl_max = 80,
+        .itvl_min = slow_adv ? 800 : 48,
+        .itvl_max = slow_adv ? 1280 : 80,
     };
 
     int rc = ble_gap_adv_set_fields(&fields);
@@ -527,11 +545,11 @@ static void advertise(void)
     s_advertising = (rc == 0);
     portEXIT_CRITICAL(&s_lock);
     if (!rc) {
-        esp_power_level_t adv_pwr = (s_power_mode == LX_V3_BLE_PWR_LOW) ? ESP_PWR_LVL_P9 : ESP_PWR_LVL_P20;
+        esp_power_level_t adv_pwr = (slow_adv || s_power_mode == LX_V3_BLE_PWR_LOW) ? ESP_PWR_LVL_P9 : ESP_PWR_LVL_P20;
         int before = esp_ble_tx_power_get_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_ADV, 0);
         s_adv_power_result = esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_ADV, 0, adv_pwr);
-        printf("LX_BLE adv_power_result=%s before_level=%d level=%d\n", esp_err_to_name(s_adv_power_result), before,
-               (int)esp_ble_tx_power_get_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_ADV, 0));
+        printf("LX_BLE adv_power_result=%s before_level=%d level=%d slow=%u\n", esp_err_to_name(s_adv_power_result), before,
+               (int)esp_ble_tx_power_get_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_ADV, 0), slow_adv ? 1u : 0u);
     }
     printf("LX_BLE advertising=%d slot=%u\n", rc, s_active_slot);
 }
@@ -1099,9 +1117,15 @@ void ble_keys_power_tick(void)
 {
     if (s_stopping || !s_host_synced) return;
     uint8_t mode;
+    bool standby;
     portENTER_CRITICAL(&s_lock);
     mode = s_power_mode;
+    standby = s_standby;
     portEXIT_CRITICAL(&s_lock);
+    if (standby) {
+        if (s_power != ESP_PWR_LVL_P9 || s_power_result != ESP_OK) ble_keys_power(false);
+        return;
+    }
     if (mode != LX_V3_BLE_PWR_AUTO) {
         bool want_high = (mode == LX_V3_BLE_PWR_HIGH);
         if (want_high != (s_power == ESP_PWR_LVL_P20) || s_power_result != ESP_OK) ble_keys_power(want_high);
@@ -1121,6 +1145,32 @@ void ble_keys_sleep(bool enabled)
     if (s_stopping || s_sleep == (int)enabled) return;
     esp_err_t rc = enabled ? esp_bt_sleep_enable() : esp_bt_sleep_disable();
     if (rc == ESP_OK) { s_sleep = enabled; printf("LX_BLE modem_sleep=%u\n", enabled); }
+}
+
+void ble_keys_standby(bool enabled)
+{
+    uint16_t conn;
+    bool adv, pairing_open, changed;
+    portENTER_CRITICAL(&s_lock);
+    changed = (s_standby != enabled);
+    s_standby = enabled;
+    conn = s_conn;
+    adv = s_advertising;
+    pairing_open = s_pairing_open;
+    portEXIT_CRITICAL(&s_lock);
+
+    if (!changed || s_stopping || !s_host_synced) return;
+    if (enabled) ble_keys_sleep(true);
+    apply_power_profile();
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
+        request_conn_params(conn, enabled);
+    } else if (adv && !pairing_open) {
+        ble_gap_adv_stop();
+        portENTER_CRITICAL(&s_lock);
+        s_advertising = false;
+        portEXIT_CRITICAL(&s_lock);
+        advertise();
+    }
 }
 
 void ble_keys_trace_clear(void)

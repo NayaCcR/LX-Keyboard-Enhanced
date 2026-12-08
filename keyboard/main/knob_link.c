@@ -94,8 +94,9 @@ static void knob_task(void *arg)
         if(ready && stats_pending && send_frame(0x80,desired,3)) {
             s_written++;memcpy(s_values,desired,3);stats_pending=false;
         }
+        bool standby=power_policy_standby();
         if(now>=next_power) {
-            next_power=now+500000;
+            next_power=now+(standby?5000000:500000);
             if(board_power_read(&s_mv,&s_ma)==ESP_OK) {
                 uint8_t pct=board_battery_percent();
                 bool chg=board_battery_charging();
@@ -114,7 +115,7 @@ static void knob_task(void *arg)
         }
         int n=0;
         if(ready)n=uart_read_bytes(UART_NUM_1,buffer+used,sizeof(buffer)-used,pdMS_TO_TICKS(20));
-        else { uart_flush_input(UART_NUM_1);vTaskDelay(pdMS_TO_TICKS(20)); }
+        else { uart_flush_input(UART_NUM_1);vTaskDelay(pdMS_TO_TICKS(standby?200:20)); }
         if(n>0) used+=n;
         while(used>=6) {
             size_t total=6+buffer[4];
