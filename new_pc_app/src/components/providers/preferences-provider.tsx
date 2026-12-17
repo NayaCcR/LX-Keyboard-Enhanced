@@ -1,5 +1,10 @@
-import React, { createContext, useCallback, useContext, useMemo, useState } from "react";
-import { DEFAULT_CHANNEL_REPOS, type ReleaseChannel } from "@/lib/tauri";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  DEFAULT_CHANNEL_REPOS,
+  setBackendDeveloperMode,
+  type DeveloperApiStatus,
+  type ReleaseChannel,
+} from "@/lib/tauri";
 
 const PREFS_STORAGE_KEY = "lx_app_preferences_v1";
 const LEGACY_REPO_STORAGE_KEY = "lx_firmware_channel_repos_v1";
@@ -97,6 +102,7 @@ function persistPreferences(next: StoredPreferences) {
 export interface AppPreferencesContextValue {
   developerMode: boolean;
   setDeveloperMode: (enabled: boolean) => void;
+  devApiStatus: DeveloperApiStatus | null;
   firmwareChannel: ReleaseChannel;
   setFirmwareChannel: (channel: ReleaseChannel) => void;
   channelRepos: Record<ReleaseChannel, string>;
@@ -112,6 +118,15 @@ const AppPreferencesContext = createContext<AppPreferencesContextValue | null>(n
 export function AppPreferencesProvider({ children }: { children: React.ReactNode }) {
   const [prefs, setPrefs] = useState<StoredPreferences>(loadInitialPreferences);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [devApiStatus, setDevApiStatus] = useState<DeveloperApiStatus | null>(null);
+
+  useEffect(() => {
+    void setBackendDeveloperMode(prefs.developerMode)
+      .then((st) => setDevApiStatus(st))
+      .catch(() => {
+        /* ignore in browser preview */
+      });
+  }, [prefs.developerMode]);
 
   const setDeveloperMode = useCallback((enabled: boolean) => {
     setPrefs((prev) => {
@@ -157,6 +172,7 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     () => ({
       developerMode: prefs.developerMode,
       setDeveloperMode,
+      devApiStatus,
       firmwareChannel: prefs.firmwareChannel,
       setFirmwareChannel,
       channelRepos: prefs.channelRepos,
@@ -168,6 +184,7 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     }),
     [
       openSettings,
+      devApiStatus,
       prefs.channelRepos,
       prefs.developerMode,
       prefs.firmwareChannel,

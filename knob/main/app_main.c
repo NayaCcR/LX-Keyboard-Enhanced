@@ -8,6 +8,7 @@
 
 #include "app.h"
 #include "board.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
@@ -25,8 +26,9 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    esp_rom_printf("LX_KNOB_BOOT\n");
-    ESP_LOGI(TAG, "LX Knob IDF firmware starting");
+    const char *fw_ver = esp_app_get_description()->version;
+    esp_rom_printf("LX_KNOB_BOOT ver=%s\n", fw_ver);
+    ESP_LOGI(TAG, "LX Knob IDF firmware starting (%s)", fw_ver);
 
     ESP_ERROR_CHECK(app_init());
     ESP_ERROR_CHECK(app_start());

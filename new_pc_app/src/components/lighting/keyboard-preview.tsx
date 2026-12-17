@@ -1,7 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Badge, Button } from "@nayaccr/ui";
-import { CircleDot, Hash, Pause, Play, Sparkles } from "lucide-react";
+import {
+  CircleDot,
+  Grid3X3,
+  Hash,
+  Magnet,
+  MonitorSmartphone,
+  Pause,
+  Play,
+  Sparkles,
+} from "lucide-react";
 import { KnobRingModule } from "@/components/lighting/knob-ring-module";
+import { MagneticKeypadSvgModule } from "@/components/lighting/magnetic-keypad-module";
+import { useKeypadHub } from "@/components/providers/keypad-provider";
 import { useAppPreferences } from "@/components/providers/preferences-provider";
 import {
   ACTIVE_KEYBOARD_PLATE_LAYOUT,
@@ -75,9 +86,38 @@ export function KeyboardLightingPreview({
   knobScreenSlot,
 }: KeyboardLightingPreviewProps) {
   const { developerMode } = useAppPreferences();
+  const {
+    hub: keypadHub,
+    hardwareAttached,
+    effectiveAttached,
+    effectiveSide,
+    effectiveModule,
+    seamWaveEpoch,
+    triggerMagneticPreview,
+    wallpaperPreviewUrl,
+  } = useKeypadHub();
   const [paused, setPaused] = useState(false);
   const [showLedIndex, setShowLedIndex] = useState(false);
   const [ringOverlayMode, setRingOverlayMode] = useState<RingOverlayMode>("hardware");
+  const [seamShockProgress, setSeamShockProgress] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (seamWaveEpoch <= 0) return;
+    let raf = 0;
+    const t0 = performance.now();
+    const duration = 620;
+    const step = (now: number) => {
+      const p = Math.min(1, (now - t0) / duration);
+      setSeamShockProgress(p);
+      if (p < 1) {
+        raf = window.requestAnimationFrame(step);
+      } else {
+        setSeamShockProgress(null);
+      }
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [seamWaveEpoch]);
 
   useEffect(() => {
     if (!developerMode && showLedIndex) {
@@ -162,8 +202,24 @@ export function KeyboardLightingPreview({
     ringOverlayMode,
   ]);
 
-  const svgWidth = layout.widthU * UNIT_PX + PAD_X * 2;
+  const mainWidth = layout.widthU * UNIT_PX + PAD_X * 2;
   const svgHeight = layout.heightU * UNIT_PX + PAD_Y * 2;
+  const keypadOuterW = 4.65 * UNIT_PX + 24;
+  const seamGap = 6;
+  const totalSvgWidth = effectiveAttached
+    ? mainWidth + keypadOuterW + seamGap
+    : mainWidth;
+  const mainOffsetX =
+    effectiveAttached && effectiveSide === "left" ? keypadOuterW + seamGap : 0;
+  const keypadX =
+    effectiveSide === "left" ? 6 : mainWidth - 6 + seamGap;
+
+  // 采样主键盘左/右边缘 6 行灯珠色彩，让彩虹与音乐律动无缝流入磁吸小键盘
+  const leftEdgeIndices = [0, 26, 27, 53, 54, 73];
+  const rightEdgeIndices = [12, 13, 40, 74, 76, 79];
+  const edgeColors: RgbTuple[] = (
+    effectiveSide === "left" ? leftEdgeIndices : rightEdgeIndices
+  ).map((idx) => frame.pixels[idx] ?? [34, 211, 238]);
 
   const pillX = PAD_X + layout.statusPill.x * UNIT_PX;
   const pillY = PAD_Y + layout.statusPill.y * UNIT_PX;
@@ -195,6 +251,92 @@ export function KeyboardLightingPreview({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* 双侧磁吸小键盘方位切换（◀ 左吸 | 分离 | 右吸 ▶） */}
+          <div
+            className="inline-flex items-center rounded-xl border border-border/80 bg-muted/45 p-0.5 text-xs"
+            role="group"
+            aria-label="磁吸小键盘左右吸附预览控制"
+          >
+            <Magnet className="mx-1.5 h-3.5 w-3.5 text-primary" />
+            <button
+              type="button"
+              onClick={() => triggerMagneticPreview("left")}
+              className={`rounded-lg px-2 py-1 font-medium transition-colors ${
+                effectiveAttached && effectiveSide === "left"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+              title="将小键盘吸附在主键盘左侧磁吸触点并触发飞入动效"
+            >
+              ◀ 左吸
+            </button>
+            <button
+              type="button"
+              onClick={() => triggerMagneticPreview("detached")}
+              className={`rounded-lg px-2 py-1 font-medium transition-colors ${
+                !effectiveAttached
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+              title="分离磁吸小键盘"
+            >
+              分离
+            </button>
+            <button
+              type="button"
+              onClick={() => triggerMagneticPreview("right")}
+              className={`rounded-lg px-2 py-1 font-medium transition-colors ${
+                effectiveAttached && effectiveSide === "right"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+              title="将小键盘吸附在主键盘右侧磁吸触点并触发飞入动效"
+            >
+              右吸 ▶
+            </button>
+          </div>
+
+          {/* 顶部热更换磁吸模块切换（5寸触控副屏 ↔ 74HC165D 机械轴座） */}
+          {effectiveAttached && (
+            <div
+              className="inline-flex items-center rounded-xl border border-border/80 bg-muted/45 p-0.5 text-xs"
+              role="group"
+              aria-label="热更换顶部模块切换"
+            >
+              <button
+                type="button"
+                onClick={() => triggerMagneticPreview(effectiveSide, "screen")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors ${
+                  effectiveModule === "screen"
+                    ? "bg-cyan-500/20 text-cyan-500 dark:text-cyan-300"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+                title="热更换为 5.0 寸 480×854 IPS 触控副屏模块"
+              >
+                <MonitorSmartphone className="h-3.5 w-3.5" />
+                5寸副屏
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerMagneticPreview(effectiveSide, "matrix")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors ${
+                  effectiveModule === "matrix"
+                    ? "bg-cyan-500/20 text-cyan-500 dark:text-cyan-300"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+                title="热更换为 74HC165D 21 键机械轴座矩阵模块"
+              >
+                <Grid3X3 className="h-3.5 w-3.5" />
+                机械轴座
+              </button>
+            </div>
+          )}
+          {hardwareAttached && (
+            <Badge variant="success" className="text-[11px]">
+              实机磁吸在线
+            </Badge>
+          )}
+
           <Button
             type="button"
             variant={ringOverlayMode === "effect" ? "secondary" : "ghost"}
@@ -249,13 +391,15 @@ export function KeyboardLightingPreview({
         </div>
       </div>
 
-      {/* CNC 阳极氧化铝外壳与定位板画布 */}
+      {/* CNC 阳极氧化铝外壳与定位板画布（支持左右双侧磁吸小键盘平滑延展） */}
       <div className="overflow-x-auto rounded-2xl border border-slate-800/90 bg-gradient-to-b from-slate-900 via-slate-950 to-slate-900 p-3 shadow-inner sm:p-4">
         <svg
-          viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-          className="mx-auto block h-auto w-full max-w-[1060px] select-none"
+          viewBox={`0 0 ${totalSvgWidth} ${svgHeight}`}
+          className={`mx-auto block h-auto w-full select-none transition-all duration-500 ${
+            effectiveAttached ? "max-w-[1340px]" : "max-w-[1060px]"
+          }`}
           role="img"
-          aria-label={`魔改版键盘与 360° 灯环实时预览：${modeLabel}`}
+          aria-label={`魔改版键盘与磁吸模块实时预览：${modeLabel}`}
         >
           <defs>
             <linearGradient id="lx-chassis-bezel" x1="0" y1="0" x2="0" y2="1">
@@ -270,28 +414,80 @@ export function KeyboardLightingPreview({
             </radialGradient>
           </defs>
 
-          {/* 键盘外框倒角底壳 */}
-          <rect
-            x={6}
-            y={6}
-            width={svgWidth - 12}
-            height={svgHeight - 12}
-            rx={18}
-            fill="url(#lx-chassis-bezel)"
-            stroke="#24324a"
-            strokeWidth={1.5}
-          />
-          {/* 定位板内沉阶梯线 */}
-          <rect
-            x={13}
-            y={13}
-            width={svgWidth - 26}
-            height={svgHeight - 26}
-            rx={13}
-            fill="#090e18"
-            stroke="#172133"
-            strokeWidth={1}
-          />
+          {/* 模块化磁吸小键盘（左吸或右吸时呈现，含接缝冲击波与副屏/轴座热更换形态） */}
+          {effectiveAttached && (
+            <MagneticKeypadSvgModule
+              x={keypadX}
+              y={6}
+              width={keypadOuterW - 12}
+              height={svgHeight - 12}
+              side={effectiveSide}
+              activeModule={effectiveModule}
+              edgeColors={edgeColors}
+              seamShockProgress={seamShockProgress}
+              telemetry={keypadHub.pcTelemetry}
+              pressedMask={keypadHub.pressedMask}
+              wallpaperPreviewUrl={wallpaperPreviewUrl}
+              liveBands={liveMusic?.bands ?? null}
+            />
+          )}
+
+          {/* 80 键主键盘主体（左吸时自动右移让出左侧磁吸舱位） */}
+          <g transform={`translate(${mainOffsetX}, 0)`}>
+            {/* 左侧与右侧实物镀金磁吸 Pogo 触点组（左右双侧对称布置） */}
+            {[0.3, 0.43, 0.57, 0.7].map((ratio, idx) => (
+              <React.Fragment key={idx}>
+                <rect
+                  x={3.5}
+                  y={svgHeight * ratio - 4}
+                  width={4.5}
+                  height={8}
+                  rx={2}
+                  fill={
+                    effectiveAttached && effectiveSide === "left"
+                      ? "#38bdf8"
+                      : "#d97706"
+                  }
+                  opacity={effectiveAttached && effectiveSide === "left" ? 0.95 : 0.72}
+                />
+                <rect
+                  x={mainWidth - 8}
+                  y={svgHeight * ratio - 4}
+                  width={4.5}
+                  height={8}
+                  rx={2}
+                  fill={
+                    effectiveAttached && effectiveSide === "right"
+                      ? "#38bdf8"
+                      : "#d97706"
+                  }
+                  opacity={effectiveAttached && effectiveSide === "right" ? 0.95 : 0.72}
+                />
+              </React.Fragment>
+            ))}
+
+            {/* 键盘外框倒角底壳 */}
+            <rect
+              x={6}
+              y={6}
+              width={mainWidth - 12}
+              height={svgHeight - 12}
+              rx={18}
+              fill="url(#lx-chassis-bezel)"
+              stroke="#24324a"
+              strokeWidth={1.5}
+            />
+            {/* 定位板内沉阶梯线 */}
+            <rect
+              x={13}
+              y={13}
+              width={mainWidth - 26}
+              height={svgHeight - 26}
+              rx={13}
+              fill="#090e18"
+              stroke="#172133"
+              strokeWidth={1}
+            />
 
           {/* CAD 定位板开槽（Flex Cuts）细节还原 */}
           {layout.flexCuts.map((slot, idx) => (
@@ -521,6 +717,7 @@ export function KeyboardLightingPreview({
               </g>
             );
           })}
+          </g>
         </svg>
       </div>
 

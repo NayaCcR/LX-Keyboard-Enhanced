@@ -69,9 +69,17 @@ def environment(idf):
     env['CCACHE_DIR']=str(ROOT/'artifacts/ccache')
     return env
 
+BOARD_PROJECTS={
+    'keyboard':(Path('keyboard'),'esp32s3'),
+    'knob':(Path('knob'),'esp32s3'),
+    'receiver':(Path('receiver'),'esp32s3'),
+    'keypad':(Path('keypad'),'esp32p4'),
+    'keypad_c6':(Path('keypad/c6_slave'),'esp32c6'),
+}
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('board',choices=('keyboard','knob','receiver','all'))
+    parser.add_argument('board',choices=('keyboard','knob','receiver','keypad','keypad_c6','all'))
     parser.add_argument('--idf',default=os.environ.get('IDF_PATH'))
     parser.add_argument('--action',choices=('build','reconfigure','save-defconfig'),default='build')
     parser.add_argument('--flash',action='store_true',help='Build, back up and flash one board, including bootloader')
@@ -84,17 +92,20 @@ def main():
     args=parser.parse_args()
     if args.no_voice and args.board!='keyboard':
         parser.error('--no-voice applies only to board keyboard')
-    if args.flash and (args.board=='all' or args.action!='build' or not args.port):
-        parser.error('--flash requires one board, --action build and --port')
+    if args.flash and (args.board in ('all','keypad','keypad_c6') or args.action!='build' or not args.port):
+        parser.error('--flash requires one esp32s3 board (keyboard/knob/receiver), --action build and --port')
     if args.power_port and (args.board!='knob' or args.power_port==args.port):
         parser.error('--power-port must be the separate keyboard diagnostic port, with board knob')
     if not args.idf:parser.error('Set IDF_PATH in an activated ESP-IDF terminal, or use --idf PATH')
     idf=Path(args.idf).expanduser().resolve();env=environment(idf)
     logs=ROOT/'artifacts/logs';logs.mkdir(parents=True,exist_ok=True)
-    boards=('keyboard','knob','receiver') if args.board=='all' else (args.board,)
+    boards=tuple(BOARD_PROJECTS.keys()) if args.board=='all' else (args.board,)
     with KnobPower(args.power_port) as power:
       for board in boards:
-        project=ROOT/board
+        rel_proj,target_chip=BOARD_PROJECTS[board]
+        project=ROOT/rel_proj
+        board_env=env.copy()
+        board_env['IDF_TARGET']=target_chip
         variant='-no-voice' if (board=='keyboard' and args.no_voice) else ''
         path=logs/f'{datetime.datetime.now():%Y%m%d-%H%M%S}-{board}{variant}-{args.action}.log'
         command=[sys.executable,str(idf/'tools/idf.py'),'-C',str(project)]
@@ -102,9 +113,9 @@ def main():
             nv_build=project/'build-no-voice'
             command += ['-B',str(nv_build),'-DLX_NO_VOICE=1',f'-DSDKCONFIG={nv_build/"sdkconfig"}']
         command.append(args.action)
-        print(f'{board}{variant}: ESP-IDF {VERSION}; log={path}',flush=True)
+        print(f'{board}{variant} ({target_chip}): ESP-IDF {VERSION}; log={path}',flush=True)
         with path.open('w',encoding='utf8') as log:
-            result=subprocess.run(command,env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+            result=subprocess.run(command,env=board_env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
         if result.returncode:
             print(path.read_text(encoding='utf8',errors='replace')[-12000:])
             raise SystemExit(result.returncode)

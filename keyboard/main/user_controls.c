@@ -8,6 +8,7 @@
 #include "battery_led.h"
 #include "activation_ui.h"
 #include "keypad_link.h"
+#include "touch_bar.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -27,6 +28,7 @@ static int64_t s_last_audio;
 /* 上次已同步给磁吸小键盘的灯效状态（来自清秋）。 */
 static struct { uint8_t mode,h,s,v,speed; bool valid; } s_keypad_synced;
 bool user_controls_sound_on(void) { return !s_p.mute; }
+void user_controls_wake(void) { if(s_controls_task) xTaskNotifyGive(s_controls_task); }
 esp_err_t user_controls_command(uint8_t type,const uint8_t *p,size_t n)
 {
     if(power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
@@ -262,11 +264,40 @@ static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int
     }
 }
 
+/* 磁吸小键盘吸附瞬间：沿主键区横向扫过一道 450ms 电磁吸附光波。 */
+static void magnetic_snap_wave_pixels(unsigned base_h,unsigned base_s,unsigned base_val,int64_t age_us)
+{
+    const int64_t duration_us = 450000LL;
+    /* 波前从右侧边缘 x=31 向左推进至 x=-3 */
+    int front_x = 31 - (int)(age_us * 34LL / duration_us);
+    unsigned wave_h = (base_h + 96) & 0xFF; /* 互补青/紫高光色相 */
+    for (unsigned i = 0; i < BOARD_LED_COUNT; i++) {
+        unsigned val = base_val / 3;
+        unsigned hue = base_h;
+        unsigned sat = base_s;
+        if (i < 80) {
+            int dx = s_key_xy[i][0] - front_x;
+            if (dx < 0) dx = -dx;
+            if (dx <= 6) {
+                unsigned boost = (unsigned)((7 - dx) * RIPPLE_TOP / 7);
+                if (val + boost > RIPPLE_TOP) val = RIPPLE_TOP;
+                else val += boost;
+                hue = dx <= 2 ? wave_h : ((base_h + wave_h) / 2);
+                sat = dx <= 1 ? 180 : 255;
+            }
+        }
+        rgb(hue, sat, val, s_flow[i]);
+    }
+}
+
 static void controls_task(void *arg)
 {
     (void)arg;int64_t dirty=0;uint8_t previous[3]={255,255,255};
     bool dark=false,standby=false,standby_lights_cut=false,off=false;
     uint32_t activation_rev=0;
+    uint32_t touch_rev=0;
+    uint32_t snap_epoch=keypad_link_attach_epoch();
+    int64_t snap_wave_start=0;
     while(1) {
         command_t command;int64_t now=esp_timer_get_time();
         xSemaphoreTake(s_lock,portMAX_DELAY);
@@ -297,6 +328,7 @@ static void controls_task(void *arg)
         }
         power_policy_tick();
         uint32_t next_activation_rev=activation_ui_revision();
+        uint32_t next_touch_rev=touch_bar_revision();
         bool next_standby=power_policy_standby();
         bool next_dark=power_policy_dark();
         if(next_standby!=standby) {
@@ -345,6 +377,23 @@ static void controls_task(void *arg)
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(dirty?20:60));continue;
         }
         if(dark) { memset(previous,255,sizeof(previous));s_last_audio=0;dark=false; }
+        uint32_t cur_snap_epoch=keypad_link_attach_epoch();
+        if(cur_snap_epoch!=snap_epoch) {
+            snap_epoch=cur_snap_epoch;
+            snap_wave_start=now;
+        }
+        if(snap_wave_start && now>=snap_wave_start && now-snap_wave_start<450000LL) {
+            unsigned wave_cap=p.v>48?(p.v*128/255):64;
+            magnetic_snap_wave_pixels(p.h,p.s,p.v*128/255,now-snap_wave_start);
+            if(board_led_pixels(s_flow,wave_cap)!=ESP_OK) s_errors++;
+            memset(previous,255,sizeof(previous));
+            s_flow_at=0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        } else if(snap_wave_start) {
+            snap_wave_start=0;
+            memset(previous,255,sizeof(previous));
+        }
         unsigned value=p.v*128/255,hue=p.h;
         unsigned period_ms=6000-speed*50;
         unsigned phase=(now/1000)%period_ms;
@@ -365,7 +414,7 @@ static void controls_task(void *arg)
         }
         uint8_t color[3];rgb(hue,p.s,value,color);
         /* Also restore the selected effect after a temporary LED diagnostic. */
-        bool redraw=activation_rev!=next_activation_rev || battery_led_refresh_needed() || memcmp(previous,color,3) || now-s_last_audio>=500000;
+        bool redraw=activation_rev!=next_activation_rev || touch_rev!=next_touch_rev || battery_led_refresh_needed() || memcmp(previous,color,3) || now-s_last_audio>=500000;
         if(p.mode>=6 && p.mode<=8) {
             /* 彩虹渐变逐像素刷新，按 25 fps 重绘，其余模式仍按颜色变化触发。 */
             if(redraw || now-s_flow_at>=40000) {
@@ -374,7 +423,7 @@ static void controls_task(void *arg)
                 else if(p.mode==7) rainbow_flow(&p,value,(unsigned)(ms%(period_ms*6))*360/(period_ms*6));
                 else rainbow_wipe(&p,value,ms/period_ms,(unsigned)(ms%period_ms)*BOARD_LED_COUNT/period_ms);
                 if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) {
-                    memcpy(previous,color,3);activation_rev=next_activation_rev;s_flow_at=now;
+                    memcpy(previous,color,3);activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now;
                 } else s_errors++;
                 s_last_audio=now;
             }
@@ -382,7 +431,7 @@ static void controls_task(void *arg)
             /* 音乐涟漪：底亮固定，鼓点随机位置向外扩散。 */
             if(redraw || now-s_flow_at>=40000) {
                 ripple_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now,0,0);
-                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
         } else if(p.mode==11) {
@@ -390,32 +439,32 @@ static void controls_task(void *arg)
             if(redraw || now-s_flow_at>=40000) {
                 unsigned shift=(unsigned)((now/1000)%period_ms)*360/period_ms;
                 ripple_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now,1,shift);
-                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
         } else if(p.mode==12) {
             /* 区域涟漪：按物理键位二维扩散。 */
             if(redraw || now-s_flow_at>=40000) {
                 ripple2d_pixels(p.h,p.s,link_control_audio_level(),link_control_ripple_base_pct()*RIPPLE_TOP/100,now);
-                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
         } else if(p.mode==13) {
             /* 频谱·渐进：整条不亮，按段一个个亮起。 */
             if(redraw || now-s_flow_at>=40000) {
                 spectrum_pixels(p.h,p.s,0,RIPPLE_TOP,0);
-                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
         } else if(p.mode==14) {
             /* 频谱·翻转：底亮常驻，激活段颜色翻转。 */
             if(redraw || now-s_flow_at>=40000) {
                 spectrum_pixels(p.h,p.s,link_control_ripple_base_pct()*RIPPLE_TOP/100,RIPPLE_TOP,1);
-                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;s_flow_at=now; }
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
         } else if(redraw) {
-            if(board_led_rgb(color[0],color[1],color[2],p.v*128/255)==ESP_OK) { memcpy(previous,color,3);activation_rev=next_activation_rev; }
+            if(board_led_rgb(color[0],color[1],color[2],p.v*128/255)==ESP_OK) { memcpy(previous,color,3);activation_rev=next_activation_rev;touch_rev=next_touch_rev; }
             else s_errors++;
             s_last_audio=now;
         }

@@ -15,6 +15,7 @@ def included(p):
     if '.idea' in rel.parts[:-1]:return False
     if rel.parts[0]!='third_party' and any(n=='build' or n.startswith('build-') for n in rel.parts[:-1]):return False
     if p.name in ('sdkconfig','sdkconfig.old','Thumbs.db','.DS_Store'):return False
+    if rel.as_posix()=='keypad/c6_slave/dependencies.lock':return False
     if rel.parts[0]!='third_party' and (p.name=='.env' or p.name.startswith('.env.') or p.suffix in ('.pyc','.log','.bak')):return False
     return p.is_file()
 

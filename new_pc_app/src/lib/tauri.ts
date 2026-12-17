@@ -40,6 +40,7 @@ export interface CapabilityFlags {
   lighting: boolean;
   powerPolicy: boolean;
   customKeys: boolean;
+  knobCtrl?: boolean;
 }
 
 export interface V3DeviceInfo {
@@ -78,11 +79,14 @@ export interface V3RuntimeStatus {
   espnowReceiverOnline: boolean;
   sleActive: boolean;
   switching: boolean;
+  keypadAttached?: boolean;
   bleActiveSlot: number;
   bleBondCount: number;
   uptimeMs: number;
   voiceCompiledIn: boolean;
   voiceActive: boolean;
+  lightsOffDark?: boolean;
+  pseudoOffStandby?: boolean;
 }
 
 export interface V3BatteryStatus {
@@ -770,7 +774,7 @@ export async function savePowerSettings(params: {
 // ==================== 固件拉取（GitHub / Gitee / CNB）与纯 Rust 烧录接口 ====================
 
 export type ReleaseChannel = "github" | "gitee" | "cnb";
-export type TargetBoard = "keyboard" | "knob" | "receiver";
+export type TargetBoard = "keyboard" | "knob" | "receiver" | "keypad" | "keypad_c6";
 
 export interface ReleaseAssetInfo {
   name: string;
@@ -988,4 +992,532 @@ export async function updateMusicReactiveParams(
 
 export async function stopMusicReactive(): Promise<MusicReactiveSnapshot> {
   return invokeDesktop<MusicReactiveSnapshot>("stop_music_reactive");
+}
+
+// ==================== 模块化磁吸小键盘（ESP32-P4 + C6）无线通信与工作台接口 ====================
+
+export type KeypadActiveModule = "screen" | "matrix";
+export type KeypadDockSide = "right" | "left";
+
+export interface DiscoveredKeypad {
+  name: string;
+  ip: string;
+  port: number;
+  fw: string;
+  module: KeypadActiveModule | string;
+  side: KeypadDockSide | string;
+  lastSeenMs: number;
+}
+
+export interface KeypadDeviceStatus {
+  wifi: boolean;
+  ip: string;
+  ap: string;
+  rssi: number;
+  usbCount: number;
+  msc: boolean;
+  mscName: string;
+  mscGb: number;
+  voice: string;
+  uptime: number;
+  heapKb: number;
+  module: KeypadActiveModule | string;
+  moduleMode: number; // 0=auto, 1=screen, 2=matrix
+  side: KeypadDockSide | string;
+  gt911: boolean;
+  usbRole: "wireless" | "wired" | string;
+  pressedMask: number;
+}
+
+export interface PcTelemetrySnapshot {
+  cpu: number;
+  mem: number;
+  memUsedMb: number;
+  memTotalMb: number;
+  netUpKbps: number;
+  netDownKbps: number;
+  title: string;
+  artist: string;
+  playing: boolean;
+}
+
+export interface VoiceChatEntry {
+  timestampMs: number;
+  role: "user" | "reply" | "state" | string;
+  text: string;
+}
+
+export interface KeypadMacroStep {
+  mod: number;
+  key: number;
+  delay: number;
+}
+
+export interface KeypadMacroItem {
+  name: string;
+  steps: KeypadMacroStep[];
+}
+
+export interface KeypadKeyBinding {
+  index: number;
+  label: string;
+  mod: number;
+  key: number;
+  macroName: string;
+}
+
+export interface KeypadUsbDeviceEntry {
+  addr: number;
+  vid: number;
+  pid: number;
+  devClass: number;
+  speed: number;
+  product: string;
+}
+
+export interface KeypadUsbOverview {
+  devices: KeypadUsbDeviceEntry[];
+  msc: boolean;
+  mscName: string;
+  mscBytes: number;
+}
+
+export interface KeypadFsEntry {
+  name: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface KeypadFsListResponse {
+  path: string;
+  totalBytes: number;
+  freeBytes: number;
+  entries: KeypadFsEntry[];
+}
+
+export interface KeypadTransferStats {
+  filesCount: number;
+  totalBytes: number;
+  elapsedMs: number;
+  speedKbps: number;
+}
+
+export interface KeypadSpeedTestResult {
+  targetRoot: string;
+  testBytes: number;
+  writeKbps: number;
+  readKbps: number;
+}
+
+export interface KeypadHubSnapshot {
+  connected: boolean;
+  connecting: boolean;
+  simulated?: boolean;
+  host: string;
+  port: number;
+  autoConnect: boolean;
+  pushStats: boolean;
+  injectKeys: boolean;
+  lastError: string | null;
+  discovered: DiscoveredKeypad[];
+  status: KeypadDeviceStatus | null;
+  pcTelemetry: PcTelemetrySnapshot;
+  voiceLogs: VoiceChatEntry[];
+  pressedMask: number;
+}
+
+export interface KeypadRealtimeEvent {
+  kind: "connected" | "disconnected" | "module" | "status" | "matrix_key" | "voice" | "usb" | string;
+  host: string;
+  module: string;
+  side: string;
+  keyIndex: number | null;
+  keyPressed: boolean | null;
+  message: string | null;
+}
+
+export interface KeypadRemoteConfig {
+  wifi_ssid?: string;
+  wifi_pass?: string;
+  hostname?: string;
+  stt_base?: string;
+  stt_key?: string;
+  stt_model?: string;
+  llm_base?: string;
+  llm_key?: string;
+  llm_model?: string;
+  tts_base?: string;
+  tts_key?: string;
+  tts_model?: string;
+  tts_voice?: string;
+  system_prompt?: string;
+  weather_city?: string;
+  latitude?: number;
+  longitude?: number;
+  utc_offset_min?: number;
+  volume?: number;
+  mic_gain_db?: number;
+  brightness?: number;
+  keyboard_link?: number;
+  led_on?: number;
+  led_mode?: number;
+  led_brightness?: number;
+  led_hue?: number;
+  led_speed?: number;
+  led_count?: number;
+  led_sensitivity?: number;
+  bg_path?: string;
+  module_mode?: number;
+  dock_side?: number;
+  active_module?: string;
+  gt911?: boolean;
+  ap_ssid?: string;
+}
+
+const FALLBACK_KEYPAD_SNAPSHOT: KeypadHubSnapshot = {
+  connected: false,
+  connecting: false,
+  simulated: false,
+  host: "",
+  port: 80,
+  autoConnect: true,
+  pushStats: true,
+  injectKeys: true,
+  lastError: null,
+  discovered: [],
+  status: null,
+  pcTelemetry: {
+    cpu: 14,
+    mem: 48,
+    memUsedMb: 15600,
+    memTotalMb: 32768,
+    netUpKbps: 12.4,
+    netDownKbps: 168.5,
+    title: "磁吸副屏待命",
+    artist: "LX Keyboard Hub",
+    playing: false,
+  },
+  voiceLogs: [],
+  pressedMask: 0,
+};
+
+export async function keypadGetHubState(): Promise<KeypadHubSnapshot> {
+  if (!isTauriRuntime()) return FALLBACK_KEYPAD_SNAPSHOT;
+  return invokeDesktop<KeypadHubSnapshot>("keypad_get_hub_state");
+}
+
+export async function keypadSetHubOptions(params: {
+  autoConnect?: boolean;
+  pushStats?: boolean;
+  injectKeys?: boolean;
+}): Promise<KeypadHubSnapshot> {
+  if (!isTauriRuntime()) return FALLBACK_KEYPAD_SNAPSHOT;
+  return invokeDesktop<KeypadHubSnapshot>("keypad_set_hub_options", {
+    autoConnect: params.autoConnect ?? null,
+    pushStats: params.pushStats ?? null,
+    injectKeys: params.injectKeys ?? null,
+  });
+}
+
+export async function keypadConnect(host: string, port = 80): Promise<KeypadHubSnapshot> {
+  return invokeDesktop<KeypadHubSnapshot>("keypad_connect", { host, port });
+}
+
+export type KeypadSimAction =
+  | "snap_left"
+  | "snap_right"
+  | "detach"
+  | "swap_screen"
+  | "swap_matrix"
+  | "toggle_usb_drive"
+  | "press_key";
+
+export async function keypadDisconnect(): Promise<KeypadHubSnapshot> {
+  return invokeDesktop<KeypadHubSnapshot>("keypad_disconnect");
+}
+
+export async function keypadSimTrigger(
+  action: KeypadSimAction,
+  keyIndex?: number
+): Promise<KeypadHubSnapshot> {
+  return invokeDesktop<KeypadHubSnapshot>("keypad_sim_trigger", {
+    action,
+    keyIndex: keyIndex ?? null,
+  });
+}
+
+export async function keypadReadConfig(): Promise<KeypadRemoteConfig> {
+  return invokeDesktop<KeypadRemoteConfig>("keypad_read_config");
+}
+
+export async function keypadSaveConfig(config: KeypadRemoteConfig): Promise<void> {
+  return invokeDesktop<void>("keypad_save_config", { config });
+}
+
+export async function keypadSetWifi(ssid: string, pass: string): Promise<void> {
+  return invokeDesktop<void>("keypad_set_wifi", { ssid, pass });
+}
+
+export async function keypadSetLed(led: Partial<KeypadRemoteConfig>): Promise<void> {
+  return invokeDesktop<void>("keypad_set_led", { led });
+}
+
+export async function keypadReadMacros(): Promise<KeypadMacroItem[]> {
+  return invokeDesktop<KeypadMacroItem[]>("keypad_read_macros");
+}
+
+export async function keypadSaveMacros(macros: KeypadMacroItem[]): Promise<KeypadMacroItem[]> {
+  return invokeDesktop<KeypadMacroItem[]>("keypad_save_macros", { macros });
+}
+
+export async function keypadPlayMacro(name: string): Promise<void> {
+  return invokeDesktop<void>("keypad_play_macro", { name });
+}
+
+export async function keypadReadKeymap(): Promise<KeypadKeyBinding[]> {
+  return invokeDesktop<KeypadKeyBinding[]>("keypad_read_keymap");
+}
+
+export async function keypadSaveKeymap(bindings: KeypadKeyBinding[]): Promise<KeypadKeyBinding[]> {
+  return invokeDesktop<KeypadKeyBinding[]>("keypad_save_keymap", { bindings });
+}
+
+export async function keypadListUsbDevices(): Promise<KeypadUsbOverview> {
+  return invokeDesktop<KeypadUsbOverview>("keypad_list_usb_devices");
+}
+
+export async function keypadFsList(path: string): Promise<KeypadFsListResponse> {
+  return invokeDesktop<KeypadFsListResponse>("keypad_fs_list", { path });
+}
+
+export async function keypadFsAction(
+  endpoint: "delete" | "mkdir" | "rename" | "copy",
+  body: Record<string, unknown>
+): Promise<void> {
+  return invokeDesktop<void>("keypad_fs_action", { endpoint, body });
+}
+
+export async function keypadFsUpload(
+  remoteDir: string,
+  explicitPaths?: string[]
+): Promise<KeypadTransferStats | null> {
+  return invokeDesktop<KeypadTransferStats | null>("keypad_fs_upload", {
+    remoteDir,
+    explicitPaths: explicitPaths ?? null,
+  });
+}
+
+export async function keypadFsDownload(remotePath: string): Promise<KeypadTransferStats | null> {
+  return invokeDesktop<KeypadTransferStats | null>("keypad_fs_download", { remotePath });
+}
+
+export async function keypadFsSpeedTest(
+  targetRoot: "/usb" | "/storage"
+): Promise<KeypadSpeedTestResult> {
+  return invokeDesktop<KeypadSpeedTestResult>("keypad_fs_speed_test", { targetRoot });
+}
+
+export async function keypadUploadWallpaperRgb565(bytes: Uint8Array): Promise<void> {
+  return invokeDesktop<void>("keypad_upload_wallpaper_rgb565", {
+    rgb565Bytes: Array.from(bytes),
+  });
+}
+
+export async function keypadClearWallpaper(): Promise<void> {
+  return invokeDesktop<void>("keypad_clear_wallpaper");
+}
+
+export async function keypadVoiceAction(
+  action: "start" | "stop" | "text",
+  text?: string
+): Promise<void> {
+  return invokeDesktop<void>("keypad_voice_action", {
+    action,
+    text: text ?? null,
+  });
+}
+
+export async function keypadSystemAction(
+  action: "usb_toggle" | "reboot" | "poweroff" | "factory"
+): Promise<void> {
+  return invokeDesktop<void>("keypad_system_action", { action });
+}
+
+// ==================== 开发者模式本地 HTTP API 门控 & 智能电机旋钮接口 ====================
+
+export interface DeveloperApiStatus {
+  enabled: boolean;
+  listening: boolean;
+  bindAddr: string;
+  baseUrl: string;
+}
+
+export async function getDeveloperApiStatus(): Promise<DeveloperApiStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: false,
+      listening: false,
+      bindAddr: "127.0.0.1:3233",
+      baseUrl: "http://127.0.0.1:3233",
+    };
+  }
+  return invokeDesktop<DeveloperApiStatus>("get_developer_api_status");
+}
+
+export async function setBackendDeveloperMode(enabled: boolean): Promise<DeveloperApiStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled,
+      listening: false,
+      bindAddr: "127.0.0.1:3233",
+      baseUrl: "http://127.0.0.1:3233",
+    };
+  }
+  return invokeDesktop<DeveloperApiStatus>("set_developer_mode", { enabled });
+}
+
+export type KnobActionKind = "none" | "key" | "consumer" | "mouse" | "builtin";
+
+export interface KnobBinding {
+  kind: KnobActionKind;
+  modifier: number;
+  keycode: number;
+  pulses: number;
+  consumerUsage: number;
+  mouseSubkind: number; // 0 = vertical wheel, 1 = horizontal pan, 2 = mouse click
+  mouseAmount: number;
+  builtinOp: number;
+}
+
+export interface KnobPreset {
+  name: string;
+  hapticProfile: number;
+  stepMultiplier: number;
+  cw: KnobBinding;
+  ccw: KnobBinding;
+  click: KnobBinding;
+  holdCw: KnobBinding;
+  holdCcw: KnobBinding;
+}
+
+export interface KnobConfig {
+  customModeEnabled: boolean;
+  activePreset: number;
+  presets: KnobPreset[];
+}
+
+export interface KnobStateSnapshot {
+  config: KnobConfig;
+  liveHapticProfile: number;
+  virtualAngleDeg: number;
+  stepCounter: number;
+  knobPressed?: boolean;
+  knobMode?: number;
+  strainPressPct?: number;
+  strainDebounceMs?: number;
+  strainLiveLoadPct?: number;
+  strainSpanCounts?: number;
+  strainSupported?: boolean;
+  hostInjectOnRotate: boolean;
+  hardwareSynced: boolean;
+  knobUartOnline: boolean;
+  lastAction: string;
+  updatedAtMs: number;
+}
+
+export interface KnobRealtimeEvent {
+  kind: string;
+  virtualAngleDeg: number;
+  stepCounter: number;
+  deltaDeg: number;
+  activePreset: number;
+  customModeEnabled: boolean;
+  liveHapticProfile: number;
+  summary: string;
+}
+
+export type KnobActionInput =
+  | { kind: "rotateSteps"; steps: number; triggerAction?: boolean; holdDown?: boolean }
+  | { kind: "rotateDegrees"; degrees: number; triggerAction?: boolean }
+  | {
+      kind: "servoAngle";
+      angleDeg: number;
+      triggerAction?: boolean;
+      release?: boolean;
+      holdDown?: boolean;
+    }
+  | { kind: "hapticPulse"; strength?: number }
+  | { kind: "virtualPress"; longPress?: boolean }
+  | { kind: "selectPreset"; presetIndex?: number | null; customMode?: boolean | null }
+  | { kind: "setHapticProfile"; profileId: number }
+  | {
+      kind: "setStrainTuning";
+      pressPct?: number | null;
+      debounceMs?: number | null;
+      saveNvs?: boolean;
+      tareZero?: boolean;
+    }
+  | { kind: "setHostInject"; enabled: boolean }
+  | { kind: "resetCounter" };
+
+export interface KnobHapticProfileMeta {
+  id: number;
+  label: string;
+  shortLabel: string;
+  stepDeg: number;
+  description: string;
+}
+
+export const KNOB_HAPTIC_PROFILES: ReadonlyArray<KnobHapticProfileMeta> = [
+  { id: 0, label: "原厂 10° 无限棘轮（36 档/圈，推荐）", shortLabel: "10° 无限棘轮", stepDeg: 10, description: "原版 SmartKnob 标准无限旋转棘轮手感，无首尾限位墙，适合音量与通用快捷调节" },
+  { id: 1, label: "1° 极细飞梭（360 档/圈）", shortLabel: "1° 极细", stepDeg: 2, description: "高密度微棘轮刻度，适合色相微调与高精度时间轴" },
+  { id: 2, label: "100 档单圈边界（0..99 止挡）", shortLabel: "100档边界", stepDeg: 3.6, description: "带首尾物理电子限位墙，适合 0%~100% 音量/不透明度" },
+  { id: 4, label: "3° 细腻棘轮（Surface Dial 原版同款）", shortLabel: "3° 细腻棘轮", stepDeg: 3, description: "原版拨盘模式同款连续细齿感，适合视频逐帧步进与画布缩放" },
+  { id: 5, label: "256 档无棘轮线性限位（0..255）", shortLabel: "256档顺滑", stepDeg: 2, description: "行程内无段落阻尼滑动，两端带电子限位" },
+  { id: 6, label: "256 档微棘轮限位（0..255）", shortLabel: "256档微齿", stepDeg: 2, description: "256 级细腻刻度 + 首尾电子弹性限位" },
+  { id: 7, label: "32 档强机械棘轮（0..31 重段落）", shortLabel: "32档重齿", stepDeg: 8.23, description: "原版高增益定位扭力，每格落点感明确" },
+  { id: 8, label: "32 档轻柔机械棘轮（0..31 轻段落）", shortLabel: "32档轻齿", stepDeg: 8.23, description: "原版轻柔 32 档刻度，适合低阻力拨动" },
+  { id: 9, label: "磁吸锚点吸附轨（关键档落点）", shortLabel: "磁吸锚点", stepDeg: 7, description: "特定关键档位呈现强磁吸落点手感" },
+  { id: 10, label: "±6 档弹簧回中拨杆（60° 大跨距）", shortLabel: "弹簧回中", stepDeg: 30, description: "偏转触发后带回中偏置力感，适合撤销/重做与快进拨杆" },
+];
+
+export async function knobGetState(): Promise<KnobStateSnapshot> {
+  return invokeDesktop<KnobStateSnapshot>("knob_get_state");
+}
+
+export async function knobReadConfig(
+  target?: ConnectionTarget | null
+): Promise<KnobStateSnapshot> {
+  return invokeDesktop<KnobStateSnapshot>("knob_read_config", {
+    target: target ?? null,
+  });
+}
+
+export async function knobSaveConfig(params: {
+  target?: ConnectionTarget | null;
+  config: KnobConfig;
+}): Promise<KnobStateSnapshot> {
+  return invokeDesktop<KnobStateSnapshot>("knob_save_config", {
+    target: params.target ?? null,
+    config: params.config,
+  });
+}
+
+export async function knobExecuteAction(params: {
+  target?: ConnectionTarget | null;
+  action: KnobActionInput;
+}): Promise<KnobStateSnapshot> {
+  return invokeDesktop<KnobStateSnapshot>("knob_execute_action", {
+    target: params.target ?? null,
+    action: params.action,
+  });
+}
+
+export async function knobPollTelemetry(
+  target?: ConnectionTarget | null
+): Promise<KnobStateSnapshot> {
+  return invokeDesktop<KnobStateSnapshot>("knob_poll_telemetry", {
+    target: target ?? null,
+  });
 }

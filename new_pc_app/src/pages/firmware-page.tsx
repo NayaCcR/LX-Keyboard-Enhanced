@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Badge,
@@ -29,6 +29,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Copy,
   Cpu,
   FileArchive,
   FolderOpen,
@@ -37,6 +38,7 @@ import {
   Settings2,
   ShieldCheck,
   Terminal,
+  Trash2,
   Zap,
 } from "lucide-react";
 import { useDeviceConnection } from "@/components/providers/device-provider";
@@ -64,15 +66,27 @@ import {
 } from "@/lib/tauri";
 
 const BOARD_OPTIONS: ReadonlyArray<SegmentedOption<TargetBoard>> = [
-  { value: "keyboard", label: "蓝星键盘 (16MB)" },
-  { value: "knob", label: "多媒体旋钮 (16MB)" },
-  { value: "receiver", label: "无线接收器 (8MB)" },
+  { value: "keyboard", label: "蓝星键盘 (S3·16MB)" },
+  { value: "knob", label: "多媒体旋钮 (S3·16MB)" },
+  { value: "receiver", label: "无线接收器 (S3·8MB)" },
+  { value: "keypad", label: "磁吸小键盘 (P4·16MB)" },
+  { value: "keypad_c6", label: "小键盘无线 (C6·4MB)" },
 ];
 
 const BOARD_SHORT_NAMES: Record<TargetBoard, string> = {
   keyboard: "蓝星键盘",
   knob: "多媒体旋钮",
   receiver: "无线接收器",
+  keypad: "磁吸小键盘主控 (ESP32-P4)",
+  keypad_c6: "小键盘无线协处理器 (ESP32-C6)",
+};
+
+const BOARD_CHIP_LABELS: Record<TargetBoard, string> = {
+  keyboard: "ESP32-S3 · DIO 80MHz",
+  knob: "ESP32-S3 · DIO 80MHz",
+  receiver: "ESP32-S3 · DIO 80MHz",
+  keypad: "ESP32-P4 · DIO 80MHz",
+  keypad_c6: "ESP32-C6 · DIO 80MHz",
 };
 
 const BAUD_OPTIONS: ReadonlyArray<SelectMenuOption<string>> = [
@@ -84,11 +98,22 @@ const BAUD_OPTIONS: ReadonlyArray<SelectMenuOption<string>> = [
 
 const BOARD_WIRING_HINTS: Record<TargetBoard, string> = {
   keyboard:
-    "请连接键盘独立烧录接口（板载或外接 CH342 / CH343 / 3.3V UART）；产品打字/调光 USB 口并非 ROM 下载口。",
-  knob: "请使用 3.3V UART0 下载器连接旋钮下载触点（TX/RX 交叉共地）；若由键盘供电，请保持键盘开机不休眠。",
+    "请连接键盘独立烧录接口（双通道 CH342 中 USB-Enhanced-SERIAL-A 一般用于烧录键盘）；产品打字/调光 USB 口并非 ROM 下载口。",
+  knob: "请连接旋钮烧录串口（双通道 CH342 中 USB-Enhanced-SERIAL-B 一般用于烧录旋钮，或外接 3.3V UART0）；若由键盘供电，请保持键盘开机不休眠。",
   receiver:
     "请连接接收器 UART 下载口，或按住接收器 BOOT 键插入 USB 进入 ESP32-S3 原生 ROM 下载模式。",
+  keypad:
+    "请连接磁吸小键盘板载 CH342F 调试/下载口（P4 UART0 GPIO37/38）或 P4 原生 USB-JTAG 下载口；仅升级主程序 (0x10000) 时会完整保留 0x410000 处的副屏壁纸与宏配置。",
+  keypad_c6:
+    "请连接小键盘板上 ESP32-C6 协处理器下载口（刷写 ESP-Hosted SDIO 从机固件 network_adapter.bin）；日常仅修改 P4 功能时无需重刷 C6。",
 };
+
+function detectCh342Channel(p: FlashSerialPortInfo): "A" | "B" | null {
+  const hay = `${p.product ?? ""} ${p.bridgeLabel}`.toUpperCase();
+  if (hay.includes("SERIAL-A") || hay.includes("SERIAL A")) return "A";
+  if (hay.includes("SERIAL-B") || hay.includes("SERIAL B")) return "B";
+  return null;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "未知大小";
@@ -138,6 +163,24 @@ export function FirmwarePage() {
   const [flashing, setFlashing] = useState(false);
   const [flashProgress, setFlashProgress] = useState<FlashProgressEvent | null>(null);
   const [flashLogs, setFlashLogs] = useState<string[]>([]);
+  const terminalPanelRef = useRef<HTMLDivElement | null>(null);
+  const terminalScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const appendTerminalLines = useCallback((raw: string) => {
+    const incoming = raw
+      .split(/\r?\n/)
+      .map((s) => s.trimEnd())
+      .filter((s) => s.length > 0);
+    if (incoming.length === 0) return;
+    setFlashLogs((prev) => [...prev.slice(-260), ...incoming]);
+  }, []);
+
+  useEffect(() => {
+    const el = terminalScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [flashLogs, flashProgress]);
 
   useEffect(() => {
     if (!developerMode) {
@@ -162,8 +205,7 @@ export function FirmwarePage() {
     void listen<FlashProgressEvent>("lx://firmware-flash-progress", (ev) => {
       setFlashProgress(ev.payload);
       if (ev.payload.logLine) {
-        const line = ev.payload.logLine;
-        setFlashLogs((prev) => [...prev.slice(-120), line]);
+        appendTerminalLines(ev.payload.logLine);
       }
     }).then((fn) => {
       unlistenFlash = fn;
@@ -173,7 +215,22 @@ export function FirmwarePage() {
       unlistenDownload?.();
       unlistenFlash?.();
     };
-  }, [desktopReady]);
+  }, [appendTerminalLines, desktopReady]);
+
+  const syncPreferredCh342Port = useCallback(
+    (board: TargetBoard, portList: FlashSerialPortInfo[]) => {
+      if (board !== "keyboard" && board !== "knob") return;
+      const wantCh = board === "keyboard" ? "A" : "B";
+      const matched = portList.find(
+        (p) => !p.isProductCdc && detectCh342Channel(p) === wantCh
+      );
+      if (matched) {
+        setSelectedPort(matched.port);
+        setProbedChip(null);
+      }
+    },
+    []
+  );
 
   // 刷新烧录串口列表
   const refreshPorts = useCallback(async () => {
@@ -185,6 +242,13 @@ export function FirmwarePage() {
       setSelectedPort((prev) => {
         if (prev && list.some((p) => p.port === prev && !p.isProductCdc)) {
           return prev;
+        }
+        if (targetBoard === "keyboard" || targetBoard === "knob") {
+          const wantCh = targetBoard === "keyboard" ? "A" : "B";
+          const chMatch = list.find(
+            (p) => !p.isProductCdc && detectCh342Channel(p) === wantCh
+          );
+          if (chMatch) return chMatch.port;
         }
         const preferred = list.find((p) => p.isLikelyFlashPort && !p.isProductCdc);
         if (preferred) return preferred.port;
@@ -200,7 +264,7 @@ export function FirmwarePage() {
     } finally {
       setPortsLoading(false);
     }
-  }, [desktopReady, toast]);
+  }, [desktopReady, targetBoard, toast]);
 
   useEffect(() => {
     void refreshPorts();
@@ -301,6 +365,7 @@ export function FirmwarePage() {
       // 若包内仅包含单一目标板，自动切过去方便操作
       if (loaded.boards.length === 1 && loaded.boards[0].board !== targetBoard) {
         setTargetBoard(loaded.boards[0].board);
+        syncPreferredCh342Port(loaded.boards[0].board, ports);
       }
       toast({
         title: "固件包已下载并通过结构校验",
@@ -326,6 +391,7 @@ export function FirmwarePage() {
       setBundle(loaded);
       if (loaded.boards.length === 1 && loaded.boards[0].board !== targetBoard) {
         setTargetBoard(loaded.boards[0].board);
+        syncPreferredCh342Port(loaded.boards[0].board, ports);
       }
       toast({
         title: "已载入本地固件",
@@ -346,21 +412,41 @@ export function FirmwarePage() {
     if (!selectedPort) return;
     setProbingChip(true);
     setProbedChip(null);
+    appendTerminalLines(
+      `> espflash board-info --port ${selectedPort}${manualBootMode ? " --before no-reset" : ""}\nSerial port ${selectedPort}\nConnecting...`
+    );
+    window.requestAnimationFrame(() => {
+      terminalPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
     try {
       const info = await probeFlashSerialChip({
         port: selectedPort,
         manualBootMode,
       });
       setProbedChip(info);
+      appendTerminalLines(
+        [
+          `Chip is ${info.chip} (${info.revision})`,
+          info.features.length > 0 ? `Features: ${info.features.join(", ")}` : "",
+          `Crystal is ${info.crystal}`,
+          info.macAddress ? `MAC: ${info.macAddress}` : "",
+          `Auto-detected Flash size: ${info.flashSizeLabel}`,
+          "Probe completed (read-only, Flash untouched).",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      );
       toast({
         title: `芯片连接成功：${info.chip} (${info.flashSizeLabel})`,
         description: info.macAddress ? `MAC: ${info.macAddress}` : `端口 ${info.port}`,
         variant: "success",
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendTerminalLines(`A fatal error occurred: ${msg}`);
       toast({
         title: "芯片握手检测失败",
-        description: err instanceof Error ? err.message : String(err),
+        description: msg,
         variant: "error",
       });
     } finally {
@@ -385,10 +471,16 @@ export function FirmwarePage() {
     if (!selectedPort || activeSegments.length === 0) return;
     setConfirmFlashOpen(false);
     setFlashing(true);
+    const segArgs = activeSegments
+      .map((s) => `${s.offsetHex} ${s.fileName}`)
+      .join(" ");
     setFlashLogs([
-      `[START] 目标设备=${targetBoard} | 端口=${selectedPort} | 波特率=${baud} | 模式=${
-        flashMode === "upgrade" ? "仅升级主程序(保留配置)" : "全量烧录"
-      }`,
+      `> idf.py -p ${selectedPort} -b ${baud} flash  (${BOARD_SHORT_NAMES[targetBoard]} · ${
+        flashMode === "upgrade" ? "仅升级主程序" : "全量烧录"
+      })`,
+      `Executing: espflash write-flash --port ${selectedPort} --baud ${baud}${
+        manualBootMode ? " --before no-reset --after no-reset" : ""
+      }${flashMode === "full" && eraseAllFirst ? " --erase-all" : ""} --flash-freq 80m ${segArgs}`,
     ]);
     setFlashProgress({
       phase: "connecting",
@@ -396,8 +488,11 @@ export function FirmwarePage() {
       segmentIndex: 0,
       segmentCount: activeSegments.length,
       currentAddrHex: "0x0",
-      message: "正在准备烧录任务…",
+      message: `Connecting to ${selectedPort} @ ${baud} bps…`,
       logLine: null,
+    });
+    window.requestAnimationFrame(() => {
+      terminalPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
 
     try {
@@ -429,7 +524,7 @@ export function FirmwarePage() {
       }, 2200);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setFlashLogs((prev) => [...prev, `[ERROR] ${msg}`]);
+      appendTerminalLines(`A fatal error occurred: ${msg}`);
       setFlashProgress((prev) =>
         prev
           ? {
@@ -473,31 +568,54 @@ export function FirmwarePage() {
 
   const portSelectOptions = useMemo<SelectMenuOption<string>[]>(
     () =>
-      ports.map((p) => ({
-        value: p.port,
-        label: p.isLikelyFlashPort
-          ? `${p.port} · ${p.bridgeLabel} [推荐]`
-          : `${p.port} · ${p.bridgeLabel}`,
-        description: p.isProductCdc
-          ? "产品运行态 USB 配置口，不可用于 ROM 烧录"
-          : p.serialNumber
-            ? `SN: ${p.serialNumber}`
-            : p.product ?? undefined,
-        disabled: p.isProductCdc,
-      })),
+      ports.map((p) => {
+        const descParts = [
+          p.product?.trim() || null,
+          p.serialNumber ? `SN: ${p.serialNumber}` : null,
+        ].filter(Boolean);
+        return {
+          value: p.port,
+          label: p.isLikelyFlashPort
+            ? `${p.port} · ${p.bridgeLabel} [推荐]`
+            : `${p.port} · ${p.bridgeLabel}`,
+          description: p.isProductCdc
+            ? "产品运行态 USB 配置口，不可用于 ROM 烧录"
+            : descParts.length > 0
+              ? descParts.join(" · ")
+              : undefined,
+          disabled: p.isProductCdc,
+        };
+      }),
     [ports]
   );
+
+  const selectedPortInfo = useMemo(
+    () => ports.find((p) => p.port === selectedPort) ?? null,
+    [ports, selectedPort]
+  );
+
+  const recommendedCh342MismatchPort = useMemo(() => {
+    if (!selectedPortInfo) return null;
+    const curCh = detectCh342Channel(selectedPortInfo);
+    if (targetBoard === "keyboard" && curCh === "B") {
+      return ports.find((p) => !p.isProductCdc && detectCh342Channel(p) === "A") ?? null;
+    }
+    if (targetBoard === "knob" && curCh === "A") {
+      return ports.find((p) => !p.isProductCdc && detectCh342Channel(p) === "B") ?? null;
+    }
+    return null;
+  }, [ports, selectedPortInfo, targetBoard]);
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
       <PageHeader
-        eyebrow="Pure-Rust ESP32-S3 Flasher · Multi-Mirror Releases"
+        eyebrow="Pure-Rust Multi-Chip Flasher (ESP32-S3 / P4 / C6)"
         title="固件获取与内置烧录中心"
-        description="无需安装 Python 或外部烧录工具，支持从 GitHub / Gitee / CNB 拉取发行版固件包或自选本地镜像，一键烧录键盘、旋钮与接收器。"
+        description="无需安装 Python 或外部烧录工具，支持从 GitHub / Gitee / CNB 拉取发行版固件包或自选本地镜像，一键烧录主键盘、旋钮、接收器及磁吸小键盘 (P4 主控 / C6 协处理)。"
         actions={
           overview?.info && (
             <Badge variant="secondary">
-              当前在线键盘：v{overview.info.fwVersion} ({overview.info.flavorLabel})
+              当前在线键盘：{overview.info.fwVersion.startsWith("v") ? overview.info.fwVersion : `v${overview.info.fwVersion}`} ({overview.info.flavorLabel})
             </Badge>
           )
         }
@@ -513,11 +631,11 @@ export function FirmwarePage() {
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge variant="secondary">烧录方式：UART 串口 (SLIP)</Badge>
-              <Badge variant="outline">ESP32-S3 · DIO 80MHz</Badge>
+              <Badge variant="outline">{BOARD_CHIP_LABELS[targetBoard]}</Badge>
             </div>
           </div>
           <CardDescription>
-            三端外围引脚与 Flash 容量不同，烧录引擎会自动核对固件内 `esp_app_desc` 工程签名与芯片物理 Flash 容量，防止跨端错刷。
+            五端芯片架构（ESP32-S3 / ESP32-P4 / ESP32-C6）、引脚与 Flash 容量不同，烧录引擎会自动核对固件内 `chip_id`、`esp_app_desc` 工程签名与芯片物理 Flash 容量，严禁跨芯片或跨端错刷。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -529,6 +647,7 @@ export function FirmwarePage() {
             onValueChange={(val) => {
               setTargetBoard(val);
               setProbedChip(null);
+              syncPreferredCh342Port(val, ports);
             }}
           />
           <div className="rounded-xl border border-border/75 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground">
@@ -763,12 +882,12 @@ export function FirmwarePage() {
                 <div className="space-y-1">
                   <div className="text-sm font-semibold">选择本地固件压缩包或镜像文件</div>
                   <p className="max-w-xl text-xs leading-5 text-muted-foreground">
-                    兼容：(1) 官方打包 <code>LX-Firmware*.zip</code>（含{" "}
-                    <code>manifest.json</code> 与三端 <code>*-factory.bin</code>）；(2) 单一合并出厂镜像{" "}
+                    兼容：(1) 官方打包 <code>LX-Firmware*.zip</code>；(2) 单一合并出厂镜像{" "}
                     <code>*-factory.bin</code>（自动映射 <code>0x0</code>）；(3) 单一主程序升级镜像{" "}
                     <code>lx_keyboard.bin</code> / <code>lx_knob_idf.bin</code> /{" "}
-                    <code>lx_receiver.bin</code> / <code>cursor_keyboard.bin</code>（自动映射{" "}
-                    <code>0x10000</code> 或旋钮 <code>0x20000</code>）；(4) 社区多分区 <code>.bin</code> 多选或压缩包。
+                    <code>lx_receiver.bin</code> / <code>lx_keypad.bin</code> /{" "}
+                    <code>network_adapter.bin</code>（自动校验 Chip ID 并映射{" "}
+                    <code>0x10000</code> 或旋钮 <code>0x20000</code>）；(4) 多分区 <code>.bin</code> 多选或压缩包。
                   </p>
                 </div>
                 <Button
@@ -797,7 +916,11 @@ export function FirmwarePage() {
                 </CardTitle>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {bundle.version && <Badge variant="success">v{bundle.version}</Badge>}
+                {bundle.version && (
+                  <Badge variant="success">
+                    {bundle.version.startsWith("v") ? bundle.version : `v${bundle.version}`}
+                  </Badge>
+                )}
                 {bundle.flavor && <Badge variant="secondary">硬件分支：{bundle.flavor}</Badge>}
                 {bundle.keyboardVariant && (
                   <Badge variant="outline">
@@ -812,7 +935,7 @@ export function FirmwarePage() {
               </div>
             </div>
             <CardDescription>
-              已通过 ESP32-S3 镜像头签名校验；包内包含设备：
+              已通过 ESP 镜像头 Chip ID 与应用签名校验；包内包含设备：
               {bundle.boards.map((b) => b.boardLabel).join("、")}。
             </CardDescription>
           </CardHeader>
@@ -1010,6 +1133,11 @@ export function FirmwarePage() {
                   setProbedChip(null);
                 }}
               />
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                备注：<code>CH342</code> 双串口中，<code>USB-Enhanced-SERIAL-A</code> 一般用于烧录<strong>键盘</strong>，
+                <code>USB-Enhanced-SERIAL-B</code> 一般用于烧录<strong>旋钮</strong>。魔改版 V1 硬件需<strong>按住左自定义键</strong>开启板载双串口；烧录旋钮时需<strong>同时按住左 + 右自定义键</strong>切换至{" "}
+                <code>SERIAL-B</code>（未按住右自定义键时连接旋钮会报超时失败）。
+              </p>
             </div>
 
             {developerMode && (
@@ -1043,6 +1171,39 @@ export function FirmwarePage() {
               </>
             )}
           </div>
+
+          {recommendedCh342MismatchPort && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                <span>
+                  当前目标为<strong>{BOARD_SHORT_NAMES[targetBoard]}</strong>，但所选串口{" "}
+                  <code>{selectedPort}</code> 为{" "}
+                  <code>
+                    SERIAL-{detectCh342Channel(selectedPortInfo!)}
+                  </code>
+                  （一般对应{targetBoard === "knob" ? "键盘" : "旋钮"}）；通常应使用{" "}
+                  <code>{recommendedCh342MismatchPort.port}</code>（
+                  <code>
+                    SERIAL-{detectCh342Channel(recommendedCh342MismatchPort)}
+                  </code>
+                  ）。
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={flashing || probingChip}
+                onClick={() => {
+                  setSelectedPort(recommendedCh342MismatchPort.port);
+                  setProbedChip(null);
+                }}
+              >
+                切换至 {recommendedCh342MismatchPort.port}
+              </Button>
+            </div>
+          )}
 
           {probedChip && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
@@ -1094,47 +1255,133 @@ export function FirmwarePage() {
             </Button>
           </div>
 
-          {/* 烧录实时总进度条（开发者选项开启时附加 espflash 终端日志） */}
-          {(flashProgress || (developerMode && flashLogs.length > 0)) && (
-            <div className="space-y-3 rounded-xl border border-border/80 bg-muted/25 p-4">
-              {flashProgress && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-foreground">{flashProgress.message}</span>
-                    <span className="font-mono text-muted-foreground">
-                      {flashProgress.overallPercent}%
-                    </span>
-                  </div>
-                  <ProgressBar
-                    value={flashProgress.overallPercent}
-                    max={100}
-                    variant={
+          {/* 常驻 IDF / esptool 风格实时烧录终端与高对比进度指示 */}
+          <div
+            ref={terminalPanelRef}
+            className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950 text-slate-100 shadow-inner"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/90 px-3.5 py-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Terminal className="h-3.5 w-3.5 text-sky-400" />
+                <span className="font-semibold text-slate-200">
+                  ESP-IDF / espflash 烧录终端
+                </span>
+                {flashProgress && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
                       flashProgress.phase === "error"
-                        ? "destructive"
+                        ? "bg-rose-500/20 text-rose-300"
                         : flashProgress.phase === "done"
-                          ? "success"
-                          : "primary"
-                    }
-                    ariaLabel="ESP32-S3 烧录进度"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-sky-500/20 text-sky-300"
+                    }`}
+                  >
+                    {flashProgress.phase} · {flashProgress.overallPercent}%
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {flashLogs.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(flashLogs.join("\n"));
+                        toast({
+                          title: "已复制终端日志",
+                          description: `共 ${flashLogs.length} 行烧录输出`,
+                          variant: "success",
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+                    >
+                      <Copy className="h-3 w-3" />
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      disabled={flashing || probingChip}
+                      onClick={() => {
+                        setFlashLogs([]);
+                        setFlashProgress(null);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      清空
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {flashProgress && (
+              <div className="border-b border-slate-800/80 bg-slate-900/50 px-3.5 py-2">
+                <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="truncate text-slate-300">{flashProgress.message}</span>
+                  <span className="shrink-0 font-semibold text-sky-300">
+                    {flashProgress.overallPercent}%
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={flashProgress.overallPercent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="h-2 w-full overflow-hidden rounded-full bg-slate-800"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      flashProgress.phase === "error"
+                        ? "bg-rose-500"
+                        : flashProgress.phase === "done"
+                          ? "bg-emerald-400"
+                          : "bg-sky-400"
+                    }`}
+                    style={{ width: `${Math.max(2, Math.min(100, flashProgress.overallPercent))}%` }}
                   />
                 </div>
-              )}
+              </div>
+            )}
 
-              {developerMode && flashLogs.length > 0 && (
-                <div className="space-y-1.5 rounded-xl bg-slate-950 p-3 text-slate-100">
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <Terminal className="h-3.5 w-3.5" />
-                    <span>开发者选项 · espflash 实时校验日志</span>
-                  </div>
-                  <div className="max-h-44 overflow-y-auto rounded-lg bg-black/50 p-2.5 font-mono text-[11px] leading-5 text-slate-300">
-                    {flashLogs.map((line, i) => (
-                      <div key={`${i}-${line}`}>{line}</div>
-                    ))}
-                  </div>
+            <div
+              ref={terminalScrollRef}
+              className="max-h-64 min-h-[112px] overflow-y-auto bg-black/70 p-3 font-mono text-[11.5px] leading-5"
+            >
+              {flashLogs.length === 0 ? (
+                <div className="text-slate-500">
+                  $ idf.py flash — 就绪。点击上方「检测芯片」或「开始烧录」后，此处将实时滚动输出芯片握手、分区地址擦写进度 (Writing at 0x...) 与 MD5 校验终端日志。
                 </div>
+              ) : (
+                flashLogs.map((line, i) => {
+                  const colorCls =
+                    line.startsWith("A fatal error") || line.startsWith("[ERROR]")
+                      ? "text-rose-400 font-semibold"
+                      : line.startsWith(">") || line.startsWith("Executing:")
+                        ? "text-sky-300"
+                        : line.startsWith("Done!") ||
+                            line.startsWith("Hash of data verified") ||
+                            line.startsWith("Wrote ") ||
+                            line.startsWith("Probe completed")
+                          ? "text-emerald-400"
+                          : line.startsWith("Erasing") ||
+                              line.startsWith("Skipped") ||
+                              line.startsWith("Flashing [")
+                            ? "text-amber-300"
+                            : "text-slate-200";
+                  return (
+                    <div key={`${i}-${line}`} className={`whitespace-pre-wrap break-all ${colorCls}`}>
+                      {line}
+                    </div>
+                  );
+                })
+              )}
+              {(flashing || probingChip) && (
+                <div className="mt-0.5 animate-pulse text-sky-400">▌</div>
               )}
             </div>
-          )}
+          </div>
         </CardContent>
       </Card>
 

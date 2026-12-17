@@ -9,6 +9,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { NyaThemeProvider, ToastProvider } from "@nayaccr/ui";
 import { DeviceConnectionProvider } from "@/components/providers/device-provider";
+import { KeypadHubProvider } from "@/components/providers/keypad-provider";
 import { AppPreferencesProvider } from "@/components/providers/preferences-provider";
 import { createAppQueryClient } from "@/lib/queries";
 import { createAppRouter } from "./router";
@@ -28,7 +29,9 @@ createRoot(rootElement).render(
         <QueryClientProvider client={queryClient}>
           <AppPreferencesProvider>
             <DeviceConnectionProvider>
-              <RouterProvider router={router} />
+              <KeypadHubProvider>
+                <RouterProvider router={router} />
+              </KeypadHubProvider>
             </DeviceConnectionProvider>
           </AppPreferencesProvider>
         </QueryClientProvider>

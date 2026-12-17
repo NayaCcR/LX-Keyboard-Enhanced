@@ -87,7 +87,7 @@ void radio_host_stats(const uint8_t values[3])
 
 static void sent_callback(const esp_now_send_info_t *info,esp_now_send_status_t status)
 {
-    (void)info;
+    if(info && info->des_addr && s_peer && memcmp(info->des_addr,s_peer,6)!=0) return;
     portENTER_CRITICAL(&s_lock);
     s_tx_ok=status==ESP_NOW_SEND_SUCCESS;s_tx_pending=false;s_tx_done_us=esp_timer_get_time();
     if(s_tx_done_us-s_tx_start_us>s_tx_max_us) s_tx_max_us=s_tx_done_us-s_tx_start_us;

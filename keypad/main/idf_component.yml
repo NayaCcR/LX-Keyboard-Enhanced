@@ -1,0 +1,10 @@
+dependencies:
+  idf: ">=5.3"
+  espressif/esp_tinyusb: "^2.2.0"
+  espressif/esp_codec_dev: "*"
+  espressif/led_strip: "*"
+  espressif/esp-dsp: "*"
+  espressif/usb_host_msc: "*"
+  espressif/mdns: "*"
+  espressif/esp_hosted: "~2.12.0"
+  espressif/esp_wifi_remote: "~1.3.0"

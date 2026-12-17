@@ -130,6 +130,22 @@ static volatile bool s_pending_menu_detents = false;
 static volatile int32_t s_pending_menu_position = 0;
 static volatile int32_t s_pending_menu_item_count = 0;
 
+/* 上位机经键盘 UART / ESP-NOW 0x86 下发的远程虚拟表盘步进同步状态（仅同步 UI 档位与轻触觉咔哒，不强推转子） */
+static volatile bool s_remote_req_pending = false;
+static volatile uint8_t s_remote_req_mode = 0; /* 1=steps, 2=delta_deg, 3=follow_decideg */
+static volatile int16_t s_remote_req_val = 0;
+static volatile bool s_remote_req_emit = false;
+static volatile bool s_remote_req_release = false;
+static volatile float s_ui_virtual_offset_rad = 0.0f;
+static float s_remote_ui_accum_rad = 0.0f;
+
+static float wrap_2pi(float rad)
+{
+    const float two_pi = 2.0f * (float)PI;
+    float r = fmodf(rad, two_pi);
+    return (r < 0.0f) ? (r + two_pi) : r;
+}
+
 static constexpr float kMenuPositionWidthDeg = 15.0f;
 static constexpr float kMenuDetentStrength = 1.5f;
 static constexpr float kMenuEndstopStrength = 1.0f;
@@ -137,19 +153,19 @@ static constexpr float kMenuSnapPoint = 0.8f;
 
 
 
-static constexpr float kDeadZoneDetentPercent = 0.2f;
+static constexpr float kDeadZoneDetentPercent = 0.34f;
 
-static constexpr float kDeadZoneRad = 1.0f * PI / 180.0f;
+static constexpr float kDeadZoneRad = 2.8f * PI / 180.0f;
 
-static constexpr float kIdleVelocityEwmaAlpha = 0.001f;
+static constexpr float kIdleVelocityEwmaAlpha = 0.005f;
 
-static constexpr float kIdleVelocityRadPerSec = 0.05f;
+static constexpr float kIdleVelocityRadPerSec = 0.18f;
 
-static constexpr uint32_t kIdleCorrectionDelayMs = 500;
+static constexpr uint32_t kIdleCorrectionDelayMs = 160;
 
-static constexpr float kIdleCorrectionMaxAngleRad = 5.0f * PI / 180.0f;
+static constexpr float kIdleCorrectionMaxAngleRad = 5.5f * PI / 180.0f;
 
-static constexpr float kIdleCorrectionRateAlpha = 0.0005f;
+static constexpr float kIdleCorrectionRateAlpha = 0.006f;
 
 static constexpr float kSpinVelocityEwmaAlpha = 0.12f;
 
@@ -205,6 +221,10 @@ static int haptics_run_full_foc_align(void)
         ESP_LOGI(TAG, "FOC cal saved zero=%.4f dir=%d",
                  (double)s_motor.zero_electric_angle, (int)s_motor.sensor_direction);
     }
+    s_sensor.update();
+    s_motor.shaft_angle = s_motor.shaftAngle();
+    s_current_detent_center = s_motor.shaft_angle;
+    s_motor.PID_velocity.reset();
     s_foc_physically_calibrated = true;
     return 1;
 }
@@ -243,7 +263,14 @@ static uint32_t millis_now(void)
 
 static void haptics_cache_encoder_angle(void)
 {
-    s_encoder_angle_rad = s_sensor.getSensorAngle();
+    float mech = s_sensor.getMechanicalAngle();
+    if (s_foc_physically_calibrated && s_motor.sensor_direction == Direction::CCW) {
+        mech = (2.0f * (float)PI) - mech;
+        if (mech >= (2.0f * (float)PI)) {
+            mech -= (2.0f * (float)PI);
+        }
+    }
+    s_encoder_angle_rad = mech;
 }
 
 
@@ -839,7 +866,7 @@ static void haptics_task(void *arg)
 
     s_motor.PID_velocity.I = 0;
 
-    s_motor.PID_velocity.D = 0.148f;
+    s_motor.PID_velocity.D = 0.032f;
 
     s_motor.PID_velocity.output_ramp = 5000;
 
@@ -851,7 +878,7 @@ static void haptics_task(void *arg)
 
     s_motor.LPF_velocity.Tf = 0.025f;
 
-    s_motor.LPF_angle.Tf = 0.01f;
+    s_motor.LPF_angle.Tf = 0.001f;
 
     s_motor.init();
 
@@ -895,6 +922,94 @@ static void haptics_task(void *arg)
 
         haptics_apply_pending();
 
+        if (s_remote_req_pending) {
+            uint8_t rmode = s_remote_req_mode;
+            int16_t val = s_remote_req_val;
+            bool emit = s_remote_req_emit;
+            bool rel = s_remote_req_release;
+            s_remote_req_pending = false;
+
+            const float two_pi = 2.0f * (float)PI;
+            float step_rad = (s_config.position_width_radians > 0.03f)
+                                 ? s_config.position_width_radians
+                                 : (15.0f * (float)PI / 180.0f);
+
+            if (rmode == 3) {
+                /* 上位机拖拽表盘：仅同步虚拟角偏移、圆屏档位与轻触觉咔哒，不强推电机转子 */
+                float enc_rad = s_encoder_angle_rad;
+                float cur_ui_rad = wrap_2pi(-(enc_rad + s_ui_virtual_offset_rad));
+                uint16_t ddeg = (uint16_t)((val < 0 ? 0 : val) % 3600);
+                float tgt_ui_rad = (float)ddeg * ((float)PI / 1800.0f);
+                float cw_delta = remainderf(tgt_ui_rad - cur_ui_rad, two_pi);
+                s_ui_virtual_offset_rad = wrap_2pi(-tgt_ui_rad - enc_rad);
+
+                s_remote_ui_accum_rad += cw_delta;
+                int32_t crossed_steps = 0;
+                while (s_remote_ui_accum_rad >= step_rad) {
+                    s_remote_ui_accum_rad -= step_rad;
+                    if (s_config.max_position < s_config.min_position ||
+                        s_config.position < s_config.max_position) {
+                        s_config.position++;
+                        crossed_steps++;
+                    }
+                }
+                while (s_remote_ui_accum_rad <= -step_rad) {
+                    s_remote_ui_accum_rad += step_rad;
+                    if (s_config.max_position < s_config.min_position ||
+                        s_config.position > s_config.min_position) {
+                        s_config.position--;
+                        crossed_steps--;
+                    }
+                }
+                s_position = s_config.position;
+                if (crossed_steps != 0) {
+                    if (s_brake_enabled && s_foc_physically_calibrated && s_haptic_pulse == 0) {
+                        s_haptic_pulse = 2;
+                    }
+                    if (emit) {
+                        knob_event_t evt = {};
+                        evt.type = KNOB_EVT_ROTATION;
+                        evt.data.rotation.delta_steps = crossed_steps;
+                        event_bus_publish(&evt, 0);
+                    }
+                }
+                if (rel) {
+                    s_remote_ui_accum_rad = 0.0f;
+                }
+            } else {
+                int32_t actual_steps = 0;
+                if (rmode == 2) {
+                    float rad_delta = (float)val * ((float)PI / 180.0f);
+                    s_ui_virtual_offset_rad = wrap_2pi(s_ui_virtual_offset_rad - rad_delta);
+                    actual_steps = (int32_t)lrintf(rad_delta / step_rad);
+                } else {
+                    actual_steps = (int32_t)val;
+                    s_ui_virtual_offset_rad =
+                        wrap_2pi(s_ui_virtual_offset_rad - (float)actual_steps * step_rad);
+                }
+                if (s_config.max_position >= s_config.min_position) {
+                    int32_t target_pos = s_config.position + actual_steps;
+                    if (target_pos < s_config.min_position) {
+                        target_pos = s_config.min_position;
+                    } else if (target_pos > s_config.max_position) {
+                        target_pos = s_config.max_position;
+                    }
+                    actual_steps = target_pos - s_config.position;
+                }
+                s_config.position += actual_steps;
+                s_position = s_config.position;
+                if (s_brake_enabled && s_foc_physically_calibrated && s_haptic_pulse == 0) {
+                    s_haptic_pulse = 2;
+                }
+                if (emit && actual_steps != 0) {
+                    knob_event_t evt = {};
+                    evt.type = KNOB_EVT_ROTATION;
+                    evt.data.rotation.delta_steps = actual_steps;
+                    event_bus_publish(&evt, 0);
+                }
+            }
+        }
+
         if (s_foc_cal_requested) {
             s_foc_cal_requested = false;
             s_foc_cal_poll = 1;
@@ -906,9 +1021,8 @@ static void haptics_task(void *arg)
         }
 
         if (!s_brake_enabled || !s_foc_physically_calibrated) {
-            s_sensor.update();
-            haptics_cache_encoder_angle();
             s_motor.loopFOC();
+            haptics_cache_encoder_angle();
             s_motor.controller = MotionControlType::torque;
             s_motor.PID_velocity.P = 1;
             s_motor.PID_velocity.I = 0;
@@ -945,10 +1059,8 @@ static void haptics_task(void *arg)
 
         if (s_instrument_active) {
 
-            s_sensor.update();
-            haptics_cache_encoder_angle();
-
             instrument_step(&last_angle, &current_angle_init, &instrument_initialized);
+            haptics_cache_encoder_angle();
 
         } else {
 
@@ -956,10 +1068,8 @@ static void haptics_task(void *arg)
 
             s_motor.voltage_limit = kDefaultVoltageLimit;
 
-            s_sensor.update();
-            haptics_cache_encoder_angle();
-
             s_motor.loopFOC();
+            haptics_cache_encoder_angle();
 
             s_motor.controller = MotionControlType::torque;
 
@@ -967,7 +1077,7 @@ static void haptics_task(void *arg)
 
             s_motor.PID_velocity.I = 0;
 
-            s_motor.PID_velocity.D = 0.148f;
+            s_motor.PID_velocity.D = 0.032f;
 
             smart_knob_step();
 
@@ -1001,7 +1111,7 @@ esp_err_t haptics_start(void)
 
 {
 
-    BaseType_t ok = xTaskCreatePinnedToCore(haptics_task, "haptics", 10240, NULL, 1, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(haptics_task, "haptics", 10240, NULL, 6, NULL, 0);
 
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 
@@ -1252,7 +1362,55 @@ float haptics_get_encoder_angle_rad(void)
 
 }
 
+float haptics_get_ui_telemetry_angle_rad(void)
+{
+    return wrap_2pi(s_encoder_angle_rad + s_ui_virtual_offset_rad);
+}
 
+void haptics_remote_rotate_steps(int16_t delta_steps, bool emit_event)
+{
+    if (delta_steps == 0) {
+        return;
+    }
+    s_remote_req_mode = 1;
+    s_remote_req_val = delta_steps;
+    s_remote_req_emit = emit_event;
+    s_remote_req_release = true;
+    s_remote_req_pending = true;
+}
+
+void haptics_remote_rotate_degrees(int16_t delta_deg)
+{
+    if (delta_deg == 0) {
+        return;
+    }
+    s_remote_req_mode = 2;
+    s_remote_req_val = delta_deg;
+    s_remote_req_emit = false;
+    s_remote_req_release = true;
+    s_remote_req_pending = true;
+}
+
+void haptics_remote_follow_decideg(uint16_t target_decideg, bool emit_detents, bool release)
+{
+    s_remote_req_mode = 3;
+    s_remote_req_val = (int16_t)(target_decideg % 3600U);
+    s_remote_req_emit = emit_detents;
+    s_remote_req_release = release;
+    s_remote_req_pending = true;
+}
+
+void haptics_remote_pulse(uint8_t kind)
+{
+    if (!s_motor_ready || !s_brake_enabled) {
+        return;
+    }
+    if (kind >= 1 && kind <= 3) {
+        s_haptic_pulse = kind;
+    } else {
+        s_haptic_pulse = 1;
+    }
+}
 
 } /* extern "C" */
 

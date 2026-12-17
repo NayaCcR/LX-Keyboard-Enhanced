@@ -5,7 +5,7 @@
 #include "esp_err.h"
 #include "hid_mouse.h"
 
-#define BOARD_SCAN_BYTES 11
+#define BOARD_SCAN_BYTES 14
 typedef enum {
     BOARD_HW_V0_INA219 = 0,   /* 原版硬件：INA219 电量计 */
     BOARD_HW_V1_SW6224 = 1,   /* 魔改硬件：SW6224 电源管理芯片 */

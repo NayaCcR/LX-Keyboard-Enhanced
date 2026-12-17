@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | LX v1 | 键盘 ↔ 旋钮 UART，115200 8N1 | [旋钮协议文档](../knob/docs/host_link/proto.md) |
 | LX v2 | 产品 CDC、键盘/接收器无线、配置和控制 | [头文件](../keyboard/components/protocol/include/lx_protocol.h)、[C/Python 实现](../keyboard/components/protocol/) |
+| LX v3 | 产品 CDC 与 BLE v3 GATT 轻量控制与电机旋钮管理 | [LX v3 协议规格](../keyboard/components/protocol/LX_V3.md) |
+| 本地 HTTP API | 上位机本机回环 `127.0.0.1:3233`（需开启开发者选项） | [本地 HTTP 控制 API 文档](HTTP_API.md) |
 
 LX v2 最大帧 250 字节，字段为 `4C 58` 帧头、版本 2、类型、uint16 载荷长度、uint32 序列号、uint32 启动会话、载荷、CRC16。多字节整数小端；载荷最大 234 字节，CRC16-CCITT 初值 `FFFF`、多项式 `1021`，覆盖 CRC 前全部字节。
 

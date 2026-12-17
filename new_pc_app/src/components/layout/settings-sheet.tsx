@@ -31,6 +31,7 @@ export function SettingsSheet() {
   const {
     developerMode,
     setDeveloperMode,
+    devApiStatus,
     firmwareChannel,
     setFirmwareChannel,
     channelRepos,
@@ -133,6 +134,14 @@ export function SettingsSheet() {
               <li>• 总览与电量：显示固件底层 `CAP_*` 协议能力位十六进制矩阵</li>
               <li>• 灯光工作台：显示单键 WS2812 `#灯珠号` 硬件标定浮层开关</li>
               <li>• 固件烧录：显示波特率、手动 BOOT 模式、整片擦除、分区偏移表与 `espflash` 终端日志</li>
+              <li>
+                • 本地 HTTP 控制 API：开启后激活{" "}
+                <span className="font-mono text-foreground">
+                  {devApiStatus?.baseUrl ?? "http://127.0.0.1:3233"}
+                </span>{" "}
+                自动化与调试接口（关闭时一律返回 <span className="font-mono">403 Forbidden</span>，详见{" "}
+                <span className="font-mono">docs/HTTP_API.md</span>）
+              </li>
             </ul>
           </section>
         </SheetBody>

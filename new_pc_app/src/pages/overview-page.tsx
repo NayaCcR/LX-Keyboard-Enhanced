@@ -357,7 +357,7 @@ export function OverviewPage() {
               label="硬件与固件风味"
               icon={<Cpu className="h-4 w-4" />}
               value={info.hwLabel}
-              detail={`${info.flavorLabel} · v${info.fwVersion}`}
+              detail={`${info.flavorLabel} · ${info.fwVersion.startsWith("v") ? info.fwVersion : `v${info.fwVersion}`}`}
             />
           </div>
 

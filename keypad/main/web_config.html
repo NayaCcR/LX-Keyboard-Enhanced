@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hub Keyboard 配置</title>
+<style>
+:root{--bg:#0b0f14;--card:#151b23;--line:#25303c;--text:#e8eef5;--dim:#8a9bab;--accent:#00d6ff;--green:#36d399;--red:#ff5d73}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+header{padding:18px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header h1{font-size:18px;margin:0;font-weight:600}
+.badge{font-size:12px;padding:3px 9px;border-radius:20px;background:#0d2b33;color:var(--accent);border:1px solid #15414d}
+main{max-width:860px;margin:0 auto;padding:18px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.tab{padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--dim);cursor:pointer}
+.tab.active{color:#001018;background:var(--accent);border-color:var(--accent);font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--dim);font-weight:600;letter-spacing:.5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+label{display:block;font-size:12px;color:var(--dim);margin-bottom:4px}
+input,select,textarea{width:100%;background:#0d1218;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 11px;font:inherit;outline:none}
+input:focus,textarea:focus{border-color:var(--accent)}
+textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:13px}
+button{border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;background:var(--accent);color:#001018}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+button.danger{background:var(--red);color:#fff}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.status{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.stat{background:#0d1218;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat b{display:block;font-size:18px;margin-top:2px}
+.small{font-size:12px;color:var(--dim)}
+.msg{font-size:13px;color:var(--green);min-height:18px}
+.file{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid var(--line);gap:10px}
+.file:last-child{border-bottom:0}
+.file a{color:var(--text);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file .size{color:var(--dim);font-size:12px;white-space:nowrap}
+.hidden{display:none}
+@media(max-width:520px){main{padding:12px}.card{padding:13px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Hub Keyboard 控制台</h1>
+  <span class="badge" id="fw">--</span>
+  <span class="badge" id="netbadge">连接中</span>
+</header>
+<main>
+  <div class="tabs">
+    <div class="tab active" data-tab="net">网络</div>
+    <div class="tab" data-tab="ai">AI 服务</div>
+    <div class="tab" data-tab="dev">设备</div>
+    <div class="tab" data-tab="files">U 盘文件</div>
+    <div class="tab" data-tab="macro">宏</div>
+  </div>
+
+  <section id="tab-net">
+    <div class="card">
+      <h2>设备状态</h2>
+      <div class="status" id="statusBox"></div>
+    </div>
+    <div class="card">
+      <h2>WiFi 设置</h2>
+      <div class="grid">
+        <div><label>WiFi 名称 (SSID)</label><input id="wifi_ssid" placeholder="家庭/办公室 WiFi"></div>
+        <div><label>WiFi 密码</label><input id="wifi_pass" type="password" placeholder="留空表示不加密"></div>
+      </div>
+      <div class="row"><button onclick="saveWifi()">保存并连接</button><span class="msg" id="wifiMsg"></span></div>
+      <p class="small">设备热点：<span id="apName">-</span>，密码 hub12345。连接热点后访问 192.168.4.1 也可以进入本页面。</p>
+    </div>
+  </section>
+
+  <section id="tab-ai" class="hidden">
+    <div class="card">
+      <h2>语音识别 STT（OpenAI 兼容）</h2>
+      <div class="grid">
+        <div><label>Base URL</label><input id="stt_base" placeholder="https://api.openai.com/v1"></div>
+        <div><label>API Key</label><input id="stt_key" type="password"></div>
+        <div><label>模型</label><input id="stt_model" placeholder="whisper-1"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>大模型 LLM（DeepSeek / OpenAI 兼容）</h2>
+      <div class="grid">
+        <div><label>Base URL</label><input id="llm_base" placeholder="https://api.deepseek.com/v1"></div>
+        <div><label>API Key</label><input id="llm_key" type="password"></div>
+        <div><label>模型</label><input id="llm_model" placeholder="deepseek-chat"></div>
+      </div>
+      <label style="margin-top:12px">系统提示词</label>
+      <textarea id="system_prompt"></textarea>
+    </div>
+    <div class="card">
+      <h2>语音合成 TTS（OpenAI 兼容）</h2>
+      <div class="grid">
+        <div><label>Base URL</label><input id="tts_base" placeholder="https://api.openai.com/v1"></div>
+        <div><label>API Key</label><input id="tts_key" type="password"></div>
+        <div><label>模型</label><input id="tts_model" placeholder="tts-1"></div>
+        <div><label>音色</label><input id="tts_voice" placeholder="alloy"></div>
+      </div>
+      <div class="row"><button onclick="saveAI()">保存 AI 配置</button><span class="msg" id="aiMsg"></span></div>
+    </div>
+    <div class="card">
+      <h2>文字对话测试</h2>
+      <div class="row"><input id="chatText" placeholder="输入一句话，例如：今天适合穿什么？" style="flex:1"><button onclick="sendChat()">发送</button></div>
+      <div class="row"><button class="ghost" onclick="voiceStart()">开始录音</button><button class="ghost" onclick="voiceStop()">结束录音</button><span class="msg" id="chatMsg"></span></div>
+    </div>
+  </section>
+
+  <section id="tab-dev" class="hidden">
+    <div class="card">
+      <h2>音频与屏幕</h2>
+      <div class="grid">
+        <div><label>音量 0-100</label><input id="volume" type="number" min="0" max="100"></div>
+        <div><label>麦克风增益 dB</label><input id="mic_gain_db" type="number" min="0" max="40"></div>
+        <div><label>屏幕背光 0-100</label><input id="brightness" type="number" min="0" max="100"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>天气位置</h2>
+      <div class="grid">
+        <div><label>城市名称</label><input id="weather_city" placeholder="深圳"></div>
+        <div><label>纬度</label><input id="latitude" type="number" step="0.0001" placeholder="22.5431"></div>
+        <div><label>经度</label><input id="longitude" type="number" step="0.0001" placeholder="114.0579"></div>
+        <div><label>时区（分钟，东八区=480）</label><input id="utc_offset_min" type="number" placeholder="480"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>键盘灯光</h2>
+      <div class="grid">
+        <div><label>灯珠数量</label><input id="led_count" type="number" min="1" max="300"></div>
+        <div><label>模式</label><select id="led_mode"><option value="0">关闭</option><option value="1">常亮</option><option value="2">呼吸</option><option value="3">彩虹</option><option value="4">频谱</option><option value="5">波浪</option></select></div>
+        <div><label>亮度 0-100</label><input id="led_brightness" type="number" min="0" max="100"></div>
+        <div><label>色相 0-255</label><input id="led_hue" type="number" min="0" max="255"></div>
+        <div><label>拾音灵敏度 0-100</label><input id="led_sensitivity" type="number" min="0" max="100"></div>
+      </div>
+      <div class="row"><button onclick="saveDev()">保存设备设置</button><span class="msg" id="devMsg"></span></div>
+    </div>
+    <div class="card">
+      <h2>屏幕背景</h2>
+      <p class="small">上传 480x854 的 BMP 图片（24/32 位）或原始 RGB565 .raw 文件。</p>
+      <input id="bgFile" type="file" accept=".bmp,.raw,image/bmp">
+      <div class="row"><button onclick="uploadBg()">上传背景</button><button class="ghost" onclick="clearBg()">恢复默认</button><span class="msg" id="bgMsg"></span></div>
+    </div>
+    <div class="card">
+      <h2>设备操作</h2>
+      <div class="row">
+        <button class="ghost" onclick="post('/api/reboot')">重启设备</button>
+        <button class="danger" onclick="if(confirm('确认关机？')) post('/api/poweroff')">关机</button>
+        <button class="danger" onclick="post('/api/factory')">恢复出厂设置</button>
+        <button class="ghost" onclick="post('/api/usb_mode/toggle')">切换有线/无线</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-files" class="hidden">
+    <div class="card">
+      <h2>U 盘文件（/usb）</h2>
+      <div class="row">
+        <button class="ghost" onclick="loadDir('/usb')">根目录</button>
+        <button class="ghost" onclick="loadDir(parentPath)">上一级</button>
+        <span class="small" id="curPath">/usb</span>
+      </div>
+      <div id="fileList" style="margin-top:12px"></div>
+      <div class="row">
+        <input id="upFile" type="file">
+        <button onclick="uploadFile()">上传到当前目录</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-macro" class="hidden">
+    <div class="card">
+      <h2>宏定义 JSON</h2>
+      <p class="small">格式：[{"name":"复制","steps":[{"mod":1,"key":6,"delay":30}]}]，key 为 HID 键码。</p>
+      <textarea id="macroJson" style="min-height:260px"></textarea>
+      <div class="row"><button onclick="saveMacro()">保存宏</button><button class="ghost" onclick="loadMacro()">刷新</button><span class="msg" id="macroMsg"></span></div>
+      <div id="macroButtons" class="row"></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let cfg = {}, parentPath = '/usb', curDir = '/usb';
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  t.classList.add('active');
+  ['net','ai','dev','files','macro'].forEach(k => $('tab-'+k).classList.toggle('hidden', k !== t.dataset.tab));
+  if (t.dataset.tab === 'files') loadDir(curDir);
+  if (t.dataset.tab === 'macro') loadMacro();
+});
+async function jget(url){ const r = await fetch(url); return await r.json(); }
+async function post(url, body){ const r = await fetch(url, {method:'POST', body: body||''}); return await r.text(); }
+function fill(){
+  ['wifi_ssid','wifi_pass','stt_base','stt_key','stt_model','llm_base','llm_key','llm_model','tts_base','tts_key','tts_model','tts_voice','system_prompt','weather_city','latitude','longitude','utc_offset_min','volume','mic_gain_db','brightness','led_count','led_brightness','led_hue','led_sensitivity'].forEach(k=>{ if($(k)!=null && cfg[k]!=null) $(k).value = cfg[k]; });
+  $('led_mode').value = cfg.led_mode ?? 4;
+  $('apName').textContent = cfg.ap_ssid || '-';
+}
+function collect(){
+  ['wifi_ssid','wifi_pass','stt_base','stt_key','stt_model','llm_base','llm_key','llm_model','tts_base','tts_key','tts_model','tts_voice','system_prompt','weather_city'].forEach(k=>{ if($(k)!=null) cfg[k]=$(k).value; });
+  ['volume','mic_gain_db','brightness','led_count','led_brightness','led_hue','led_sensitivity','utc_offset_min'].forEach(k=>{ if($(k)!=null) cfg[k]=parseInt($(k).value||'0'); });
+  ['latitude','longitude'].forEach(k=>{ if($(k)!=null) cfg[k]=parseFloat($(k).value||'0'); });
+  cfg.led_mode = parseInt($('led_mode').value||'4');
+  return cfg;
+}
+async function refreshStatus(){
+  const s = await jget('/api/status');
+  if (s.fw) $('fw').textContent = s.fw;
+  $('netbadge').textContent = s.wifi ? ('WiFi ' + s.ip) : '热点模式';
+  $('statusBox').innerHTML = [
+    ['WiFi', s.wifi ? '已连接' : '未连接'],
+    ['IP 地址', s.ip],
+    ['设备热点', s.ap],
+    ['USB 设备', s.usb_count + ' 个'],
+    ['U 盘', s.msc ? (s.msc_name + ' ' + s.msc_gb + 'GB') : '未挂载'],
+    ['语音状态', s.voice],
+    ['运行时间', Math.floor(s.uptime/60) + ' 分钟'],
+    ['空闲内存', s.heap_kb + ' KB']
+  ].map(([k,v])=>`<div class="stat"><span class="small">${k}</span><b>${v}</b></div>`).join('');
+}
+async function load(){
+  cfg = await jget('/api/config');
+  fill();
+  refreshStatus();
+}
+async function saveWifi(){
+  await post('/api/wifi', JSON.stringify({ssid:$('wifi_ssid').value, pass:$('wifi_pass').value}));
+  $('wifiMsg').textContent = '已保存，正在连接...';
+}
+async function saveAI(){
+  collect();
+  await fetch('/api/config',{method:'POST',body:JSON.stringify(cfg)});
+  $('aiMsg').textContent = 'AI 配置已保存';
+}
+async function saveDev(){
+  collect();
+  await fetch('/api/config',{method:'POST',body:JSON.stringify(cfg)});
+  $('devMsg').textContent = '设备设置已保存';
+}
+async function sendChat(){
+  await post('/api/voice', JSON.stringify({text:$('chatText').value}));
+  $('chatMsg').textContent = '已发送';
+}
+async function voiceStart(){ await post('/api/voice/start'); $('chatMsg').textContent='录音中...'; }
+async function voiceStop(){ await post('/api/voice/stop'); $('chatMsg').textContent='处理中...'; }
+async function uploadBg(){
+  const f = $('bgFile').files[0]; if(!f){ return; }
+  const r = await fetch('/api/bg/upload',{method:'POST',body:f});
+  $('bgMsg').textContent = (await r.text());
+}
+async function clearBg(){ await post('/api/bg/clear'); $('bgMsg').textContent='已恢复默认'; }
+async function loadDir(p){
+  const r = await jget('/api/fs/list?path='+encodeURIComponent(p));
+  curDir = p; parentPath = p.substring(0, p.lastIndexOf('/')) || '/usb';
+  $('curPath').textContent = p;
+  if(!r.entries){ $('fileList').innerHTML = '<div class="small">无法读取目录（U 盘未挂载？）</div>'; return; }
+  $('fileList').innerHTML = r.entries.map(e=>{
+    const full = (p.endsWith('/')?p:p+'/')+e.name;
+    if(e.dir) return `<div class="file"><a href="#" onclick="loadDir('${full.replace(/'/g,"\\'")}');return false;">📁 ${e.name}</a><span class="size">目录</span></div>`;
+    return `<div class="file"><a href="/api/fs/download?path=${encodeURIComponent(full)}">📄 ${e.name}</a><span class="size">${fmt(e.size)}</span></div>`;
+  }).join('') || '<div class="small">空目录</div>';
+}
+function fmt(n){ if(n>1048576) return (n/1048576).toFixed(1)+' MB'; if(n>1024) return (n/1024).toFixed(1)+' KB'; return n+' B'; }
+async function uploadFile(){
+  const f = $('upFile').files[0]; if(!f){ return; }
+  const full = (curDir.endsWith('/')?curDir:curDir+'/')+f.name;
+  const r = await fetch('/api/fs/upload?path='+encodeURIComponent(full),{method:'POST',body:f});
+  alert(await r.text()); loadDir(curDir);
+}
+async function loadMacro(){
+  const r = await fetch('/api/macro'); const txt = await r.text();
+  $('macroJson').value = txt;
+  try {
+    const arr = JSON.parse(txt);
+    $('macroButtons').innerHTML = arr.map(m=>`<button class="ghost" onclick="playMacro('${m.name.replace(/'/g,"\\'")}')">${m.name}</button>`).join('');
+  } catch(e) {}
+}
+async function saveMacro(){
+  const r = await fetch('/api/macro',{method:'POST',body:$('macroJson').value});
+  $('macroMsg').textContent = (await r.text());
+}
+async function playMacro(name){ await post('/api/macro/play', JSON.stringify({name})); }
+load();
+setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>

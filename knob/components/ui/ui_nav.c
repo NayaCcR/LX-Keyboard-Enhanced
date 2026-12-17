@@ -124,7 +124,7 @@ static void ui_indev_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
         return;
     }
 
-    if (ui_screens_is_surface_dial()) {
+    if (ui_screens_is_surface_dial() || ui_screens_is_custom_mode()) {
         s_last_position = pos;
         data->key = 0;
         data->state = LV_INDEV_STATE_RELEASED;
@@ -169,6 +169,22 @@ static void ui_indev_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 
     if (ui_screens_current() == UI_SCR_STANDBY && delta != 0) {
         ui_screen_sub_standby_on_encoder(delta);
+        s_last_position = pos;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (ui_screens_current() == UI_SCR_POWER && delta != 0) {
+        ui_screen_sub_power_on_encoder(delta);
+        s_last_position = pos;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (ui_screens_current() == UI_SCR_VERSION && delta != 0) {
+        ui_screen_sub_version_on_encoder(delta);
         s_last_position = pos;
         data->key = 0;
         data->state = LV_INDEV_STATE_RELEASED;

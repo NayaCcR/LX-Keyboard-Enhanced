@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include "esp_app_desc.h"
 #include "board.h"
 #include "battery_led.h"
 #include "status_led.h"
@@ -31,6 +32,8 @@
 #include "mouse_queue.h"
 #include "consumer_queue.h"
 #include "knob_link.h"
+#include "knob_custom.h"
+#include "touch_bar.h"
 #include "keypad_link.h"
 #include "user_controls.h"
 #include "network_link.h"
@@ -191,6 +194,8 @@ static esp_err_t request_shutdown(void) { return request_mode(254); }
 static esp_err_t knob_command(uint8_t type,const uint8_t *p,size_t n)
 {
     if(type==0x10 && n==3 && p[0]<=4) return request_mode(p[0]);
+    if(type==0x12) return knob_custom_on_uart_input(p,n);
+    if(type==0x13) return knob_custom_on_uart_telemetry(p,n);
     return user_controls_command(type,p,n);
 }
 static volatile bool s_load_stop;
@@ -269,6 +274,8 @@ static void keyboard_submit(const lx_key_report_t *report,uint32_t sequence,int6
 }
 static lx_key_report_t s_keypad_report;
 static bool s_keypad_edge;
+static lx_key_report_t s_knob_report;
+static bool s_knob_edge;
 static void keypad_submit(const lx_key_report_t *report)
 {
     if (!report || s_switching) return;
@@ -276,6 +283,18 @@ static void keypad_submit(const lx_key_report_t *report)
     if (memcmp(&s_keypad_report, report, sizeof(s_keypad_report)) != 0) {
         s_keypad_report = *report;
         s_keypad_edge = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    power_policy_activity();
+    keyboard_timer_wake_scan();
+}
+static void knob_key_submit(const lx_key_report_t *report)
+{
+    if (!report || s_switching) return;
+    portENTER_CRITICAL(&s_lock);
+    if (memcmp(&s_knob_report, report, sizeof(s_knob_report)) != 0) {
+        s_knob_report = *report;
+        s_knob_edge = true;
     }
     portEXIT_CRITICAL(&s_lock);
     power_policy_activity();
@@ -371,14 +390,20 @@ static void scan_task(void *arg)
         /* Inspect raw edges before lx_input_scan updates the debounce candidate.
          * Failed scans must never inspect stale or partially written raw data. */
         bool raw_active=result==ESP_OK && !s_switching && scan_raw_activity(&input,raw);
-        bool keypad_edge=false,keypad_active=false;
-        lx_key_report_t keypad_snapshot={0};
+        bool touch_edge=result==ESP_OK && !s_switching &&
+                        touch_bar_scan(raw,begin,board_hw_version()==BOARD_HW_V1_SW6224);
+        bool keypad_edge=false,keypad_active=false,knob_edge=false,knob_active=false;
+        lx_key_report_t keypad_snapshot={0},knob_snapshot={0};
         portENTER_CRITICAL(&s_lock);
         keypad_edge=s_keypad_edge;
         s_keypad_edge=false;
         keypad_snapshot=s_keypad_report;
+        knob_edge=s_knob_edge;
+        s_knob_edge=false;
+        knob_snapshot=s_knob_report;
         portEXIT_CRITICAL(&s_lock);
-        if(keypad_edge) raw_active=true;
+        if(keypad_edge || knob_edge || touch_edge) raw_active=true;
+        if(touch_edge) { power_policy_activity();user_controls_wake(); }
         if(raw_active && (power_policy_standby() || power_policy_dark())) power_policy_activity();
         if(s_mode==0 || raw_active) {
             last_activity_us=begin;
@@ -432,6 +457,7 @@ static void scan_task(void *arg)
             }
             lx_key_report_t report=input.report;
             keypad_active=merge_keypad_report(&report,&keypad_snapshot);
+            knob_active=merge_keypad_report(&report,&knob_snapshot);
 #if ROCKER_ENABLED
             if (board_hw_version() == BOARD_HW_V1_SW6224) {
                 uint8_t rocker_key = rocker_usage(bsp_rocker_read());
@@ -540,7 +566,7 @@ static void scan_task(void *arg)
         portEXIT_CRITICAL(&s_lock);
         /* Raw input wakes the scanner, not the debounced HID report. Keep
          * stable keys active until release has also completed debounce. */
-        bool active = s_mode==0 || raw_active || keypad_active || input.report.modifiers || input.report.keys[0] || rocker_active;
+        bool active = s_mode==0 || raw_active || keypad_active || knob_active || input.report.modifiers || input.report.keys[0] || rocker_active;
         if (active) {
             last_activity_us = begin;
             if (scan_state != SCAN_STATE_ACTIVE && app_timer_set_period_us(SCAN_PERIOD_ACTIVE_US)==ESP_OK)
@@ -603,8 +629,8 @@ static void host_packet(const lx_packet_t *packet,void *arg)
 static void info(void)
 {
     uint32_t flash=0; esp_flash_get_size(NULL,&flash);
-    printf("LX_M1 role=keyboard idf=%s flash=%lu psram=%u usb_role=%s usb_policy=%u gpio4=%d usb_mounted=%u mode=%u voice=%u\n",
-        esp_get_idf_version(),(unsigned long)flash,(unsigned)esp_psram_get_size(),
+    printf("LX_M1 role=keyboard ver=%s idf=%s flash=%lu psram=%u usb_role=%s usb_policy=%u gpio4=%d usb_mounted=%u mode=%u voice=%u\n",
+        esp_app_get_description()->version,esp_get_idf_version(),(unsigned long)flash,(unsigned)esp_psram_get_size(),
         s_host?"host":"device",s_usb_policy,gpio_get_level(PIN_USB_MODE),s_host?0:bringup_usb_mounted(),s_mode,
 #ifdef CONFIG_LX_VOICE_ENABLED
         1u
@@ -944,6 +970,12 @@ void app_main(void)
     ESP_ERROR_CHECK(user_controls_start());
     knob_set_handler(knob_command);
     ESP_ERROR_CHECK(knob_link_start());
+    const lx_knob_callbacks_t knob_cbs = {
+        .submit_key_report = knob_key_submit,
+        .submit_consumer = consumer_input,
+        .submit_mouse = mouse_input,
+    };
+    ESP_ERROR_CHECK(knob_custom_init(&knob_cbs));
     link_control_set_stats_handler(knob_host_stats);
     radio_set_stats_handler(knob_host_stats);
     wifi_set_stats_handler(knob_host_stats);
@@ -988,6 +1020,7 @@ void app_main(void)
         }
         line[strcspn(line,"\r\n")]=0;
         if(!strcmp(line,"scan")) print_scan();
+        else if(!strcmp(line,"touch")) touch_bar_print();
         else if(!strcmp(line,"power")) power_policy_stats();
         else if(!strcmp(line,"customkeys")) { custom_keys_print();printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled()); }
         else if(!strcmp(line,"power test")) printf("LX_POWER_TEST failures=%u hardware_cut=0\n",power_policy_selftest());

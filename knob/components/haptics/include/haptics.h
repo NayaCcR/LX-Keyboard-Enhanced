@@ -47,8 +47,19 @@ void haptics_request_foc_calibration(void);
 /** @brief FOC 校准轮询：0=空闲 1=进行中 2=成功 3=失败 */
 int haptics_foc_calibration_poll(void);
 
-/** @brief 磁编码器轴角（rad），仅 haptics 任务更新缓存 */
+/** @brief 磁编码器物理轴角（rad），仅 haptics 任务更新缓存（供应变片校准/旋转抑制检测） */
 float haptics_get_encoder_angle_rad(void);
+/** @brief 叠加上位机虚拟表盘偏移后的 UI 遥测角（rad），不强推转子时仍保持虚实角度无缝衔接 */
+float haptics_get_ui_telemetry_angle_rad(void);
+
+/** @brief 上位机远程同步步进 N 格并触发轻触觉咔哒（不强推电机转子） */
+void haptics_remote_rotate_steps(int16_t delta_steps, bool emit_event);
+/** @brief 上位机远程按角度换算步进同步并触发轻触觉咔哒（不强推电机转子） */
+void haptics_remote_rotate_degrees(int16_t delta_deg);
+/** @brief 上位机鼠标拖拽表盘同步步进与轻触觉咔哒（0..3599 = 0.0°..359.9°，顺时针递增，不强推转子） */
+void haptics_remote_follow_decideg(uint16_t target_decideg, bool emit_detents, bool release);
+/** @brief 上位机远程触发一次触觉震动脉冲（1=短促咔哒, 2=轻柔确认, 3=重击脉冲） */
+void haptics_remote_pulse(uint8_t kind);
 
 #ifdef __cplusplus
 }

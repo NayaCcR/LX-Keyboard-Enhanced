@@ -36,6 +36,15 @@ enum {
     LX_V3_MSG_BLE_STATUS_REPLY = 0x49,
     LX_V3_MSG_BLE_ACTION       = 0x4A,
     LX_V3_MSG_BLE_ACTION_REPLY = 0x4B,
+    LX_V3_MSG_KNOB_GET         = 0x4C,
+    LX_V3_MSG_KNOB_REPLY       = 0x4D,
+    LX_V3_MSG_KNOB_SET         = 0x4E,
+    LX_V3_MSG_KNOB_ACTION      = 0x50,
+    LX_V3_MSG_KNOB_ACTION_REPLY= 0x51,
+    LX_V3_MSG_KNOB_TELEM_GET   = 0x52,
+    LX_V3_MSG_KNOB_TELEM_REPLY = 0x53,
+    LX_V3_MSG_SCAN_DIAG_GET    = 0x54,
+    LX_V3_MSG_SCAN_DIAG_REPLY  = 0x55,
     LX_V3_MSG_ERROR_REPLY      = 0x7F,
 };
 
@@ -74,6 +83,7 @@ enum {
     LX_V3_CAP_LIGHTING      = 1u << 7,
     LX_V3_CAP_POWER_POLICY  = 1u << 8,
     LX_V3_CAP_CUSTOM_KEYS   = 1u << 9,
+    LX_V3_CAP_KNOB_CTRL     = 1u << 10,
 };
 
 /* Input transport modes. */

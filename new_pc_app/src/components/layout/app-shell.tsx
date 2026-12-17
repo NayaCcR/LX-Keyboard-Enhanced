@@ -15,14 +15,18 @@ import {
   Activity,
   Bluetooth,
   Cable,
+  Disc3,
   HardDriveDownload,
+  Magnet,
   RefreshCw,
   Settings2,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
+import { MagneticSnapOverlay } from "@/components/keypad/magnetic-snap-overlay";
 import { SettingsSheet } from "@/components/layout/settings-sheet";
 import { useDeviceConnection } from "@/components/providers/device-provider";
+import { useKeypadHub } from "@/components/providers/keypad-provider";
 import { useAppPreferences } from "@/components/providers/preferences-provider";
 
 const ALLOWED_LAYOUTS: ReadonlyArray<AppShellLayoutMode> = ["dock"];
@@ -57,6 +61,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
     rescanTargets,
   } = useDeviceConnection();
   const { developerMode, openSettings } = useAppPreferences();
+  const { hardwareAttached, effectiveModule } = useKeypadHub();
 
   const navGroups = useMemo<AppShellNavGroup[]>(
     () => [
@@ -81,8 +86,29 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
           {
             href: "/lighting",
             label: "灯光工作台",
-            description: "键盘实例图实时预览灯效、HSV 调色与写入键盘持久化",
+            description: "键盘实例图实时预览灯效、双侧磁吸联动与写入键盘持久化",
             icon: <Sparkles className="h-4 w-4" />,
+            dock: true,
+          },
+          {
+            href: "/knob",
+            label: "智能旋钮",
+            description:
+              "远程驱动无刷 FOC 电机物理旋转与力反馈阻尼，配置 4 组旋钮自定义键盘快捷键、媒体与滚轮预设",
+            icon: <Disc3 className="h-4 w-4" />,
+            dock: true,
+          },
+          {
+            href: "/keypad",
+            label: "磁吸副屏",
+            description:
+              "管理 ESP32-P4 + C6 模块化磁吸小键盘：5 寸触控副屏 / 机械轴座热更换、RGB565 壁纸、可视化宏与无线 USB HUB",
+            icon: <Magnet className="h-4 w-4" />,
+            badge: hardwareAttached ? (
+              <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-500">
+                {effectiveModule === "matrix" ? "轴座" : "副屏"}
+              </span>
+            ) : undefined,
             dock: true,
           },
           {
@@ -101,14 +127,15 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
           {
             href: "/firmware",
             label: "固件烧录",
-            description: "在线拉取 Releases 或自选本地镜像，一键 UART 烧录键盘、旋钮与接收器",
+            description:
+              "在线拉取 Releases 或自选本地镜像，一键烧录键盘、旋钮、接收器及磁吸小键盘 P4/C6",
             icon: <HardDriveDownload className="h-4 w-4" />,
             dock: true,
           },
         ],
       },
     ],
-    []
+    [effectiveModule, hardwareAttached]
   );
 
   const targetOptions = useMemo<SelectMenuOption<string>[]>(() => {
@@ -245,7 +272,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       }
       footer={
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 px-6 text-xs text-muted-foreground">
-          <span>LX Keyboard Desktop v1.0.4 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
+          <span>LX Keyboard Desktop v1.0.5_patch1 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
           <span>
             {overview?.info
               ? `${overview.info.hwLabel} · ${overview.info.flavorLabel} · FW ${overview.info.fwVersion}`
@@ -269,6 +296,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
+      <MagneticSnapOverlay />
       <SettingsSheet />
     </AppShell>
   );

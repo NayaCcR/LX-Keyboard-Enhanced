@@ -309,13 +309,22 @@ esp_err_t ble_dial_hid_init(void)
         return ESP_OK;
     }
 
-    ESP_ERROR_CHECK(nimble_port_init());
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
     ble_hs_cfg.sync_cb = ble_dial_hid_on_sync;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_mitm = 1;
     ble_hs_cfg.sm_sc = 1;
-    ESP_ERROR_CHECK(ble_dial_hid_gatt_init());
+    err = ble_dial_hid_gatt_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ble_dial_hid_gatt_init failed: %s", esp_err_to_name(err));
+        (void)nimble_port_deinit();
+        return err;
+    }
     nimble_port_freertos_init(ble_dial_hid_host_task);
     started = true;
     ESP_LOGI(TAG, "NimBLE dial HID ready");

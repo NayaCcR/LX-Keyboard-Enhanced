@@ -22,6 +22,7 @@ typedef enum {
     UI_SCR_ASTRONAUT,
     UI_SCR_POWER,       /**< Standby→Power 或键盘 0x83 预览；显示键盘电压/电流 */
     UI_SCR_STRAIN_CAL,
+    UI_SCR_VERSION,     /**< 旋钮与键盘双端固件版本号可滚动详情页（按下退出） */
 } ui_screen_t;
 
 void ui_screens_hide_all(void);
@@ -39,6 +40,13 @@ void ui_screen_sub_on_host_stats(uint8_t cpu, uint8_t gpu, uint8_t ram);
 void ui_screen_sub_on_keyboard_power(uint16_t bus_mv, int16_t current_ma);
 /** @brief 0x84：更新 s_audio_muted 与 switch；进入 Audio 屏时 ui_screen_sub_audio_enter 再刷一次 */
 void ui_screen_sub_on_keyboard_audio(bool sound_on);
+/** @brief 0x87：缓存键盘硬件版本与固件版本号字符串 */
+void ui_screen_sub_on_keyboard_fw(uint8_t hw_version, const char *version);
+/** @brief Version 屏旋转上下滚动 */
+void ui_screen_sub_version_on_encoder(int32_t delta);
+/** @brief Version 屏按下旋钮退出返回主菜单 */
+void ui_screen_sub_version_on_press(void);
+void ui_screen_sub_power_on_encoder(int32_t delta);
 void ui_screen_sub_power_on_press(void);
 void ui_screen_sub_instrument_smooth_start(void);
 void ui_screen_sub_instrument_smooth_stop(void);
@@ -56,6 +64,7 @@ bool ui_screen_sub_hsv_on_release(void);
 void ui_screen_sub_hsv_exit_to_menu(void);
 void ui_screen_sub_hsv_poll(void);
 bool ui_screens_is_surface_dial(void);
+bool ui_screens_is_custom_mode(void);
 bool ui_screens_menu_nav_active(void);
 void ui_screens_menu_on_encoder(int32_t delta);
 void ui_screens_connection_on_encoder(int32_t delta);

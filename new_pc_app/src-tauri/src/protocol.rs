@@ -38,6 +38,13 @@ pub const V3_BLE_STATUS_GET: u8 = 0x48;
 pub const V3_BLE_STATUS_REPLY: u8 = 0x49;
 pub const V3_BLE_ACTION: u8 = 0x4A;
 pub const V3_BLE_ACTION_REPLY: u8 = 0x4B;
+pub const V3_KNOB_GET: u8 = 0x4C;
+pub const V3_KNOB_REPLY: u8 = 0x4D;
+pub const V3_KNOB_SET: u8 = 0x4E;
+pub const V3_KNOB_ACTION: u8 = 0x50;
+pub const V3_KNOB_ACTION_REPLY: u8 = 0x51;
+pub const V3_KNOB_TELEM_GET: u8 = 0x52;
+pub const V3_KNOB_TELEM_REPLY: u8 = 0x53;
 pub const V3_ERROR_REPLY: u8 = 0x7F;
 
 /* Unified LX v3 status codes (reply payload byte 0) */

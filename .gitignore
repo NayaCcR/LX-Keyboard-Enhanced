@@ -18,6 +18,7 @@ new_pc_app/src-tauri/gen/
 **/managed_components/
 **/sdkconfig
 **/sdkconfig.old
+/keypad/c6_slave/dependencies.lock
 **/__pycache__/
 *.pyc
 .env

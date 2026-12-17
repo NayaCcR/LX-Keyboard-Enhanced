@@ -60,7 +60,8 @@ static void ui_task(void *arg)
         uint32_t delay_ms = lv_timer_handler();
         display_unlock();
         delay_ms = MAX(delay_ms, 5);
-        if (ui_screens_current() == UI_SCR_LED_HSV) {
+        if (ui_screens_current() == UI_SCR_LED_HSV ||
+            ui_screens_current() == UI_SCR_VERSION) {
             delay_ms = MIN(delay_ms, 5);
         } else {
             delay_ms = MIN(delay_ms, 8);
@@ -116,6 +117,8 @@ void ui_on_event(const knob_event_t *event)
             ui_screen_sub_hsv_on_press();
         } else if (ui_screens_current() == UI_SCR_AUDIO) {
             ui_screen_sub_audio_on_press();
+        } else if (ui_screens_current() == UI_SCR_VERSION) {
+            ui_screen_sub_version_on_press();
         } else if (ui_screens_current() == UI_SCR_POWER) {
             if (!ui_screens_power_preview_active()) {
                 ui_screen_sub_power_on_press();

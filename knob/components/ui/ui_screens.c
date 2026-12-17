@@ -38,13 +38,21 @@ static lv_obj_t *s_menu;
 static lv_obj_t *s_menu_caption;
 static lv_obj_t *s_connection;
 static lv_obj_t *s_dial;
+static lv_obj_t *s_custom_panel;
+static lv_obj_t *s_custom_arc;
+static lv_obj_t *s_custom_badge_lbl;
+static lv_obj_t *s_custom_name_lbl;
+static lv_obj_t *s_custom_val_lbl;
+static lv_obj_t *s_custom_hint_lbl;
 static lv_obj_t *s_title;
 static lv_obj_t *s_conn_btns[4];
 static ui_screen_t s_screen = UI_SCR_MENU;
 static bool s_surface_dial;
+static bool s_custom_mode;
 static bool s_kb_power_preview;
 static ui_screen_t s_kb_power_preview_saved_screen;
 static bool s_kb_power_preview_saved_dial;
+static bool s_kb_power_preview_saved_custom;
 static uint8_t s_menu_focus_idx;
 static uint8_t s_menu_return_idx;
 static bool s_menu_bind_active;
@@ -59,8 +67,10 @@ static uint8_t s_menu_cal_phase;
 static bool s_menu_cal_countdown_active;
 static char s_menu_caption_custom[48];
 
-static const uint8_t kMenuIdxCal = 5;
-static const uint8_t kMenuIdxDial = 4;
+static const uint8_t kMenuIdxCustom = 4;
+static const uint8_t kMenuIdxDial = 5;
+static const uint8_t kMenuIdxVersion = 6;
+static const uint8_t kMenuIdxCal = 7;
 static const uint32_t kMenuCalCountdownTickMs = 1000;
 static const uint32_t kMenuCalCaptionDwellMs = 2000;
 static const uint8_t kMenuCalCountdownSecs = 5;
@@ -97,7 +107,9 @@ static const char *const kMenuCaptions[] = {
     "灯光",
     "音频",
     "待机",
+    "Custom",
     "拨盘",
+    "Version",
     "校准",
 };
 
@@ -627,7 +639,7 @@ static void ui_menu_focus_cb(lv_event_t *e)
     if (lv_event_get_code(e) != LV_EVENT_FOCUSED || s_menu_bind_active) {
         return;
     }
-    if (s_surface_dial || lv_obj_has_flag(s_menu, LV_OBJ_FLAG_HIDDEN)) {
+    if (s_surface_dial || s_custom_mode || lv_obj_has_flag(s_menu, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
 
@@ -846,6 +858,13 @@ static void ui_menu_btn_cb(lv_event_t *e)
         ui_screens_show(UI_SCR_AUDIO);
     } else if (id == 5) {
         ui_screens_show(UI_SCR_STANDBY);
+    } else if (id == 8) {
+        s_menu_focus_idx = kMenuIdxCustom;
+        s_menu_return_idx = kMenuIdxCustom;
+        knob_event_t evt = {};
+        evt.type = KNOB_EVT_MODE_ENTER;
+        evt.data.mode_change.mode = APP_MODE_CUSTOM;
+        event_bus_publish(&evt, 0);
     } else if (id == 6) {
         s_menu_focus_idx = kMenuIdxDial;
         s_menu_return_idx = kMenuIdxDial;
@@ -853,6 +872,10 @@ static void ui_menu_btn_cb(lv_event_t *e)
         evt.type = KNOB_EVT_MODE_ENTER;
         evt.data.mode_change.mode = APP_MODE_SURFACE_DIAL;
         event_bus_publish(&evt, 0);
+    } else if (id == 9) {
+        s_menu_focus_idx = kMenuIdxVersion;
+        s_menu_return_idx = kMenuIdxVersion;
+        ui_screens_show(UI_SCR_VERSION);
     } else if (id == 7) {
         ui_screens_menu_cal_enter();
     }
@@ -930,6 +953,11 @@ bool ui_screens_is_surface_dial(void)
     return s_surface_dial;
 }
 
+bool ui_screens_is_custom_mode(void)
+{
+    return s_custom_mode;
+}
+
 uint8_t ui_screens_get_menu_return_idx(void)
 {
     return s_menu_return_idx;
@@ -947,9 +975,15 @@ void ui_screens_on_dial_mode_exit(void)
     s_menu_return_idx = kMenuIdxDial;
 }
 
+void ui_screens_on_custom_mode_exit(void)
+{
+    s_menu_focus_idx = kMenuIdxCustom;
+    s_menu_return_idx = kMenuIdxCustom;
+}
+
 bool ui_screens_menu_nav_active(void)
 {
-    return s_screen == UI_SCR_MENU && !s_surface_dial;
+    return s_screen == UI_SCR_MENU && !s_surface_dial && !s_custom_mode;
 }
 
 lv_obj_t *ui_screens_get_title(void)
@@ -966,6 +1000,9 @@ void ui_screens_hide_all(void)
     }
     lv_obj_add_flag(s_connection, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_dial, LV_OBJ_FLAG_HIDDEN);
+    if (s_custom_panel != NULL) {
+        lv_obj_add_flag(s_custom_panel, LV_OBJ_FLAG_HIDDEN);
+    }
     ui_screen_sub_hide_all();
 }
 
@@ -1017,6 +1054,50 @@ static void ui_screens_hide_surface_dial_locked(void)
     lv_obj_add_flag(s_dial, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_style_bg_img_opa(s_dial, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_move_background(s_dial);
+    if (s_custom_panel != NULL) {
+        lv_obj_add_flag(s_custom_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_background(s_custom_panel);
+    }
+}
+
+static void ui_screens_show_custom_mode_locked(void)
+{
+    ui_screens_hide_all();
+    lv_obj_add_flag(s_title, LV_OBJ_FLAG_HIDDEN);
+    if (s_custom_panel != NULL) {
+        lv_obj_clear_flag(s_custom_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_custom_panel);
+    }
+    s_screen = UI_SCR_MENU;
+}
+
+void ui_screens_update_custom_overlay(uint8_t preset_idx, const char *label, int32_t step_accum, bool held)
+{
+    if (s_custom_panel == NULL) {
+        return;
+    }
+    display_lock();
+    if (s_custom_badge_lbl != NULL) {
+        lv_label_set_text_fmt(s_custom_badge_lbl, held ? "HOLD LAYER #%u" : "CUSTOM #%u",
+                              (unsigned)(preset_idx + 1));
+        lv_obj_set_style_text_color(s_custom_badge_lbl,
+                                    lv_color_hex(held ? 0xFBBF24 : 0x38BDF8),
+                                    LV_PART_MAIN);
+    }
+    if (s_custom_name_lbl != NULL) {
+        lv_label_set_text(s_custom_name_lbl, (label && label[0]) ? label : "KEY / MACRO");
+    }
+    if (s_custom_val_lbl != NULL) {
+        lv_label_set_text_fmt(s_custom_val_lbl, "%+ld", (long)step_accum);
+    }
+    if (s_custom_arc != NULL) {
+        int32_t ring_v = step_accum % 36;
+        if (ring_v < 0) {
+            ring_v += 36;
+        }
+        lv_arc_set_value(s_custom_arc, ring_v * 10);
+    }
+    display_unlock();
 }
 
 /* Dial exit: hide overlay only — do not re-bind menu (avoids SPI/LVGL heap spike). */
@@ -1080,6 +1161,7 @@ void ui_screens_show(ui_screen_t screen)
     case UI_SCR_CONNECTION:
         s_screen = screen;
         s_surface_dial = false;
+        s_custom_mode = false;
         ui_screens_hide_surface_dial_locked();
         ui_screens_hide_all();
         lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
@@ -1090,6 +1172,7 @@ void ui_screens_show(ui_screen_t screen)
     default:
         s_screen = screen;
         s_surface_dial = false;
+        s_custom_mode = false;
         ui_screens_hide_surface_dial_locked();
         ui_screens_hide_all();
         switch (screen) {
@@ -1116,6 +1199,10 @@ void ui_screens_show(ui_screen_t screen)
             break;
         case UI_SCR_STRAIN_CAL:
             lv_obj_add_flag(s_title, LV_OBJ_FLAG_HIDDEN);
+            break;
+        case UI_SCR_VERSION:
+            lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_title, "FW Version");
             break;
         default:
             lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
@@ -1171,7 +1258,9 @@ void ui_screens_init(void)
     ui_add_menu_btn(s_menu, &alpha_menu_led_pic, 2);
     ui_add_menu_btn(s_menu, &alpha_menu_aucfg_pic, 4);
     ui_add_menu_btn(s_menu, &alpha_menu_standby_pic, 5);
+    ui_add_menu_btn(s_menu, &alpha_stdby_instrument_pic, 8);
     ui_add_menu_btn(s_menu, &alpha_menu_dial_pic_02, 6);
+    ui_add_menu_btn(s_menu, &alpha_menu_ver_pic, 9);
     ui_add_menu_btn(s_menu, &alpha_menu_cal_pic, 7);
 
     s_menu_caption = lv_label_create(scr);
@@ -1203,6 +1292,45 @@ void ui_screens_init(void)
     lv_obj_set_style_border_width(s_dial, 0, LV_PART_MAIN);
     lv_obj_center(s_dial);
     lv_obj_add_flag(s_dial, LV_OBJ_FLAG_HIDDEN);
+
+    s_custom_panel = ui_create_full_panel();
+    s_custom_arc = lv_arc_create(s_custom_panel);
+    lv_obj_set_size(s_custom_arc, 224, 224);
+    lv_arc_set_rotation(s_custom_arc, 270);
+    lv_arc_set_bg_angles(s_custom_arc, 0, 360);
+    lv_arc_set_range(s_custom_arc, 0, 360);
+    lv_arc_set_value(s_custom_arc, 0);
+    lv_obj_remove_style(s_custom_arc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(s_custom_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(s_custom_arc, 8, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_custom_arc, lv_color_hex(0x162235), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_custom_arc, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_custom_arc, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
+    lv_obj_center(s_custom_arc);
+
+    s_custom_badge_lbl = lv_label_create(s_custom_panel);
+    lv_label_set_text(s_custom_badge_lbl, "CUSTOM #1");
+    lv_obj_set_style_text_font(s_custom_badge_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_custom_badge_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+    lv_obj_align(s_custom_badge_lbl, LV_ALIGN_CENTER, 0, -52);
+
+    s_custom_name_lbl = lv_label_create(s_custom_panel);
+    lv_label_set_text(s_custom_name_lbl, "MEDIA");
+    lv_obj_set_style_text_font(s_custom_name_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_custom_name_lbl, lv_color_white(), LV_PART_MAIN);
+    lv_obj_align(s_custom_name_lbl, LV_ALIGN_CENTER, 0, -22);
+
+    s_custom_val_lbl = lv_label_create(s_custom_panel);
+    lv_label_set_text(s_custom_val_lbl, "+0");
+    lv_obj_set_style_text_font(s_custom_val_lbl, &lv_font_montserrat_34, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_custom_val_lbl, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+    lv_obj_align(s_custom_val_lbl, LV_ALIGN_CENTER, 0, 18);
+
+    s_custom_hint_lbl = lv_label_create(s_custom_panel);
+    lv_label_set_text(s_custom_hint_lbl, "HOLD 1.4s -> MENU");
+    lv_obj_set_style_text_font(s_custom_hint_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_custom_hint_lbl, lv_color_hex(0x64748B), LV_PART_MAIN);
+    lv_obj_align(s_custom_hint_lbl, LV_ALIGN_CENTER, 0, 62);
 
     s_low_power_panel = lv_obj_create(scr);
     lv_obj_set_size(s_low_power_panel, 240, 240);
@@ -1294,6 +1422,7 @@ void ui_screens_back(void)
     case UI_SCR_LED:
     case UI_SCR_AUDIO:
     case UI_SCR_STANDBY:
+    case UI_SCR_VERSION:
         ui_screens_show(UI_SCR_MENU);
         break;
     case UI_SCR_LED_HSV:
@@ -1334,6 +1463,11 @@ void ui_screens_on_keyboard_audio(bool sound_on)
     ui_screen_sub_on_keyboard_audio(sound_on);
 }
 
+void ui_screens_on_keyboard_fw(uint8_t hw_version, const char *version)
+{
+    ui_screen_sub_on_keyboard_fw(hw_version, version);
+}
+
 bool ui_screens_power_preview_active(void)
 {
     return s_kb_power_preview;
@@ -1347,6 +1481,7 @@ void ui_screens_power_preview(bool pressed)
         }
         s_kb_power_preview_saved_screen = s_screen;
         s_kb_power_preview_saved_dial = s_surface_dial;
+        s_kb_power_preview_saved_custom = s_custom_mode;
         s_kb_power_preview = true;
         ui_screens_show(UI_SCR_POWER);
         return;
@@ -1357,7 +1492,10 @@ void ui_screens_power_preview(bool pressed)
     }
     s_kb_power_preview = false;
     if (s_kb_power_preview_saved_dial) {
+        haptics_set_profile(4);
         ui_screens_on_mode(APP_MODE_SURFACE_DIAL);
+    } else if (s_kb_power_preview_saved_custom) {
+        ui_screens_on_mode(APP_MODE_CUSTOM);
     } else {
         ui_screens_show(s_kb_power_preview_saved_screen);
     }
@@ -1369,8 +1507,15 @@ void ui_screens_on_mode(app_mode_t mode)
     if (mode == APP_MODE_SURFACE_DIAL) {
         s_menu_focus_idx = kMenuIdxDial;
         s_menu_return_idx = kMenuIdxDial;
+        s_custom_mode = false;
         s_surface_dial = true;
         ui_screens_show_surface_dial_locked();
+    } else if (mode == APP_MODE_CUSTOM) {
+        s_menu_focus_idx = kMenuIdxCustom;
+        s_menu_return_idx = kMenuIdxCustom;
+        s_surface_dial = false;
+        s_custom_mode = true;
+        ui_screens_show_custom_mode_locked();
     } else if (mode == APP_MODE_MENU) {
         if (s_surface_dial) {
             ui_screens_exit_dial_overlay_locked();
@@ -1378,6 +1523,13 @@ void ui_screens_on_mode(app_mode_t mode)
             ui_screens_arm_menu_input_guard(400);
             ui_nav_force_position((int32_t)kMenuIdxDial);
             ui_nav_reset_input();
+        } else if (s_custom_mode) {
+            s_custom_mode = false;
+            ui_screens_hide_surface_dial_locked();
+            s_menu_focus_idx = kMenuIdxCustom;
+            s_menu_return_idx = kMenuIdxCustom;
+            ui_screens_show_menu_locked();
+            ui_screens_arm_menu_input_guard(400);
         } else {
             ui_screens_show_menu_locked();
         }

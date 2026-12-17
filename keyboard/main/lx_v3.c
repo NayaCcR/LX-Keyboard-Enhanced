@@ -8,8 +8,12 @@
 #include "network_link.h"
 #include "radio_keys.h"
 #include "sle_keys.h"
+#include "knob_custom.h"
+#include "keypad_link.h"
+#include "touch_bar.h"
 #include "power_policy.h"
 #include "voice_capture.h"
+#include "esp_app_desc.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -20,10 +24,8 @@
 #include "sdkconfig.h"
 
 #ifdef CONFIG_LX_VOICE_ENABLED
-#define LX_V3_FW_VERSION_STR "1.0.4-modded"
 #define LX_V3_VOICE_COMPILED 1
 #else
-#define LX_V3_FW_VERSION_STR "1.0.4-modded-novoice"
 #define LX_V3_VOICE_COMPILED 0
 #endif
 
@@ -143,7 +145,8 @@ static void handle_info_get(const v3_request_t *req)
                     LX_V3_CAP_BLE_BAS |
                     LX_V3_CAP_LIGHTING |
                     LX_V3_CAP_POWER_POLICY |
-                    LX_V3_CAP_CUSTOM_KEYS;
+                    LX_V3_CAP_CUSTOM_KEYS |
+                    LX_V3_CAP_KNOB_CTRL;
     if (hw == BOARD_HW_V1_SW6224) {
         caps |= LX_V3_CAP_BATTERY_EXACT | LX_V3_CAP_SLE;
     }
@@ -154,7 +157,7 @@ static void handle_info_get(const v3_request_t *req)
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
 
-    const char *ver = LX_V3_FW_VERSION_STR;
+    const char *ver = esp_app_get_description()->version;
     size_t ver_len = strlen(ver);
     if (ver_len > 32) ver_len = 32;
 
@@ -203,6 +206,7 @@ static void handle_status_get(const v3_request_t *req)
     if (st.active_input == LX_INPUT_ESPNOW && radio_keys_connected()) link_flags |= 1u << 4;
     if (st.active_input == LX_INPUT_SLE && sle_keys_active()) link_flags |= 1u << 5;
     if (st.switching) link_flags |= 1u << 6;
+    if (keypad_link_attached()) link_flags |= 1u << 7;
 
     uint8_t voice_flags = 0;
 #if LX_V3_VOICE_COMPILED
@@ -336,6 +340,60 @@ static void handle_ble_action(const v3_request_t *req)
     }
 }
 
+static void handle_knob_get(const v3_request_t *req)
+{
+    uint8_t reply[1 + LX_KNOB_WIRE_BYTES];
+    if (req->length != 0) {
+        reply[0] = LX_V3_ERR_INVALID_ARG;
+        send_reply(req->route, LX_V3_MSG_KNOB_REPLY, req->sequence, req->session, reply, 1);
+        return;
+    }
+    reply[0] = LX_V3_OK;
+    size_t n = knob_custom_encode_wire(reply + 1);
+    send_reply(req->route, LX_V3_MSG_KNOB_REPLY, req->sequence, req->session, reply, (uint16_t)(1 + n));
+}
+
+static void handle_knob_set(const v3_request_t *req)
+{
+    uint8_t reply[1 + LX_KNOB_WIRE_BYTES];
+    lx_v3_status_t rc = knob_custom_save_wire(req->payload, req->length);
+    reply[0] = (uint8_t)rc;
+    size_t n = knob_custom_encode_wire(reply + 1);
+    send_reply(req->route, LX_V3_MSG_KNOB_REPLY, req->sequence, req->session, reply, (uint16_t)(1 + n));
+}
+
+static void handle_knob_action(const v3_request_t *req)
+{
+    uint8_t reply[6] = {LX_V3_ERR_INVALID_ARG, 0, 0, 0, 0, 0};
+    (void)knob_custom_v3_action(req->payload, req->length, reply);
+    send_reply(req->route, LX_V3_MSG_KNOB_ACTION_REPLY, req->sequence, req->session, reply, sizeof(reply));
+}
+
+static void handle_knob_telem_get(const v3_request_t *req)
+{
+    uint8_t reply[LX_KNOB_TELEM_BYTES];
+    if (req->length != 0) {
+        reply[0] = LX_V3_ERR_INVALID_ARG;
+        send_reply(req->route, LX_V3_MSG_KNOB_TELEM_REPLY, req->sequence, req->session, reply, 1);
+        return;
+    }
+    size_t n = knob_custom_encode_telemetry(reply);
+    send_reply(req->route, LX_V3_MSG_KNOB_TELEM_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_scan_diag_get(const v3_request_t *req)
+{
+    uint8_t reply[64];
+    if (req->length > 1 || (req->length == 1 && req->payload[0] > 1)) {
+        reply[0] = LX_V3_ERR_INVALID_ARG;
+        send_reply(req->route, LX_V3_MSG_SCAN_DIAG_REPLY, req->sequence, req->session, reply, 1);
+        return;
+    }
+    bool reset = (req->length == 1 && req->payload[0] == 1);
+    size_t n = touch_bar_encode_diag(reset, reply, sizeof(reply));
+    send_reply(req->route, LX_V3_MSG_SCAN_DIAG_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
 static void v3_task(void *arg)
 {
     (void)arg;
@@ -348,6 +406,11 @@ static void v3_task(void *arg)
             case LX_V3_MSG_MODE_SET:       handle_mode_set(&req); break;
             case LX_V3_MSG_BLE_STATUS_GET: handle_ble_status_get(&req); break;
             case LX_V3_MSG_BLE_ACTION:     handle_ble_action(&req); break;
+            case LX_V3_MSG_KNOB_GET:       handle_knob_get(&req); break;
+            case LX_V3_MSG_KNOB_SET:       handle_knob_set(&req); break;
+            case LX_V3_MSG_KNOB_ACTION:    handle_knob_action(&req); break;
+            case LX_V3_MSG_KNOB_TELEM_GET: handle_knob_telem_get(&req); break;
+            case LX_V3_MSG_SCAN_DIAG_GET:  handle_scan_diag_get(&req); break;
             default: {
                 uint8_t err_payload[2] = {LX_V3_ERR_UNSUPPORTED, req.type};
                 send_reply(req.route, LX_V3_MSG_ERROR_REPLY, req.sequence, req.session,

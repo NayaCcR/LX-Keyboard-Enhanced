@@ -51,6 +51,7 @@ pub struct CapabilityFlags {
     pub lighting: bool,
     pub power_policy: bool,
     pub custom_keys: bool,
+    pub knob_ctrl: bool,
 }
 
 impl CapabilityFlags {
@@ -67,6 +68,7 @@ impl CapabilityFlags {
             lighting: (bits & (1 << 7)) != 0,
             power_policy: (bits & (1 << 8)) != 0,
             custom_keys: (bits & (1 << 9)) != 0,
+            knob_ctrl: (bits & (1 << 10)) != 0,
         }
     }
 }
@@ -111,11 +113,14 @@ pub struct V3RuntimeStatus {
     pub espnow_receiver_online: bool,
     pub sle_active: bool,
     pub switching: bool,
+    pub keypad_attached: bool,
     pub ble_active_slot: u8,
     pub ble_bond_count: u8,
     pub uptime_ms: u32,
     pub voice_compiled_in: bool,
     pub voice_active: bool,
+    pub lights_off_dark: bool,
+    pub pseudo_off_standby: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,6 +314,7 @@ pub fn parse_status_reply(p: &[u8]) -> Result<V3RuntimeStatus, String> {
     let usb_flags = p[6];
     let link_flags = p[7];
     let voice_flags = p[14];
+    let power_flags = p[15];
     let uptime_ms = u32::from_le_bytes([p[10], p[11], p[12], p[13]]);
 
     Ok(V3RuntimeStatus {
@@ -332,11 +338,14 @@ pub fn parse_status_reply(p: &[u8]) -> Result<V3RuntimeStatus, String> {
         espnow_receiver_online: (link_flags & (1 << 4)) != 0,
         sle_active: (link_flags & (1 << 5)) != 0,
         switching: (link_flags & (1 << 6)) != 0,
+        keypad_attached: (link_flags & (1 << 7)) != 0,
         ble_active_slot: p[8],
         ble_bond_count: p[9],
         uptime_ms,
         voice_compiled_in: (voice_flags & (1 << 0)) != 0,
         voice_active: (voice_flags & (1 << 1)) != 0,
+        lights_off_dark: (power_flags & (1 << 0)) != 0,
+        pseudo_off_standby: (power_flags & (1 << 1)) != 0,
     })
 }
 
@@ -457,13 +466,13 @@ pub fn parse_ble_status_reply(p: &[u8]) -> Result<V3BleStatus, String> {
     })
 }
 
-enum ResolvedSession {
+pub(crate) enum ResolvedSession {
     Usb(UsbDevice),
     Ble(BleV3Session, BleDeviceInfo),
 }
 
 impl ResolvedSession {
-    fn open(target: Option<&ConnectionTarget>) -> Result<Self, String> {
+    pub(crate) fn open(target: Option<&ConnectionTarget>) -> Result<Self, String> {
         match target.map(|t| (t.transport.as_str(), t.id.as_str())) {
             Some(("usb", id)) => {
                 let info = resolve_keyboard_usb(Some(id))?;
@@ -487,7 +496,7 @@ impl ResolvedSession {
         }
     }
 
-    fn exchange_v3(
+    pub(crate) fn exchange_v3(
         &mut self,
         kind: u8,
         payload: &[u8],
@@ -748,13 +757,15 @@ mod tests {
         assert_eq!(info.mac, "11:22:33:44:55:66");
         assert_eq!(info.fw_version, "1.0.2-modded");
 
-        let status_buf = [0, 1, 1, 3, 3, 0, 0b0101, 0b0011, 2, 1, 100, 0, 0, 0, 1, 0];
+        let status_buf = [0, 1, 1, 3, 3, 0, 0b0101, 0b1000_0011, 2, 1, 100, 0, 0, 0, 1, 0b0010];
         let st = parse_status_reply(&status_buf).expect("parse status");
         assert_eq!(st.active_input, 1);
         assert_eq!(st.active_usb_policy, 3);
         assert!(st.active_usb_policy_label.contains("自动检测"));
         assert!(st.usb_mounted && !st.usb_hid_enabled && st.usb_cdc_active);
         assert!(st.ble_connected && st.ble_encrypted);
+        assert!(st.keypad_attached);
+        assert!(st.pseudo_off_standby && !st.lights_off_dark);
         assert_eq!(st.ble_active_slot, 2);
 
         /* Invalid battery sample must produce None instead of 0%. */

@@ -1,6 +1,6 @@
 {
   "name": "lx-keyboard-desktop",
-  "version": "1.0.4",
+  "version": "1.0.5-patch1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.13.1",

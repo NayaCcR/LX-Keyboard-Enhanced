@@ -11,6 +11,8 @@ import { Button, Card, EmptyState } from "@nayaccr/ui";
 import { DesktopShell } from "@/components/layout/app-shell";
 import { ConnectivityPage } from "@/pages/connectivity-page";
 import { FirmwarePage } from "@/pages/firmware-page";
+import { KeypadPage } from "@/pages/keypad-page";
+import { KnobPage } from "@/pages/knob-page";
 import { LightingPage } from "@/pages/lighting-page";
 import { OverviewPage } from "@/pages/overview-page";
 import { SettingsPage } from "@/pages/settings-page";
@@ -67,6 +69,18 @@ const settingsRoute = createRoute({
   component: SettingsPage,
 });
 
+const keypadRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/keypad",
+  component: KeypadPage,
+});
+
+const knobRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/knob",
+  component: KnobPage,
+});
+
 const firmwareRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/firmware",
@@ -77,6 +91,8 @@ const routeTree = rootRoute.addChildren([
   overviewRoute,
   connectivityRoute,
   lightingRoute,
+  knobRoute,
+  keypadRoute,
   settingsRoute,
   firmwareRoute,
 ]);

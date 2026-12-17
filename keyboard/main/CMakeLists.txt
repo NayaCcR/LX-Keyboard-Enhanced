@@ -6,6 +6,7 @@ set(LX_MAIN_SRCS
     "usb_host_base.c"
     "ble_keys.c"
     "knob_link.c"
+    "knob_custom.c"
     "user_controls.c"
     "power_policy.c"
     "battery_policy.c"
@@ -16,6 +17,7 @@ set(LX_MAIN_SRCS
     "app_timer.c"
     "sle_keys.c"
     "keypad_link.c"
+    "touch_bar.c"
     "lx_v3.c"
 )
 
@@ -33,6 +35,7 @@ set(LX_MAIN_REQUIRES
     esp_driver_ledc
     esp_driver_gptimer
     esp_adc
+    esp_app_format
     esp_pm
     esp_timer
     esp_psram

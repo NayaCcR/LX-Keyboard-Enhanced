@@ -1,6 +1,8 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import type { PlateKnobRingGeometry } from "@/lib/keyboard-layout";
 import type { LightingPreviewDraft, RgbTuple } from "@/lib/lighting-simulator";
+import { isTauriRuntime, type KnobRealtimeEvent } from "@/lib/tauri";
 
 export type KnobDialMode = "telemetry" | "hue" | "brightness";
 
@@ -85,6 +87,19 @@ export function KnobRingModule({
   const [dialMode, setDialMode] = useState<KnobDialMode>("telemetry");
   const [visualAngle, setVisualAngle] = useState<number>(0);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<KnobRealtimeEvent>("lx://knob-event", (ev) => {
+      setVisualAngle(ev.payload.virtualAngleDeg % 360);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const groupRef = useRef<SVGGElement | null>(null);
   const lastPointerAngleRef = useRef<number | null>(null);

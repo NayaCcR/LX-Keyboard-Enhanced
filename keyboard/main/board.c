@@ -5,6 +5,7 @@
 #include "board.h"
 #include "battery_led.h"
 #include "status_led.h"
+#include "touch_bar.h"
 #include "activation_ui.h"
 #include "power_policy.h"
 #include "bsp_sw6224.h"
@@ -410,6 +411,7 @@ static esp_err_t led_pixels(uint8_t (*pixels)[3],uint8_t battery_v)
     if(!idle)activation_ui_overlay(pixels,BOARD_LED_COUNT);
     battery_led_overlay(pixels,battery_v,&frame);
     status_led_overlay(pixels);
+    if(!idle) touch_bar_led_overlay(pixels);
     if(battery_led_low_cutoff()) memset(pixels,0,BOARD_LED_COUNT*3);
     frame.idle=idle;
     if(!s_led_powered) {

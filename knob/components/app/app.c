@@ -6,12 +6,14 @@
  * BLE Surface Dial、host_link、板级 RF 等。模式切换的副作用集中在此处理。
  */
 
+#include <math.h>
 #include "app.h"
 
 #include "battery_monitor.h"
 #include "ble_dial.h"
 #include "board.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "event_bus.h"
 #include "haptics.h"
 #include "host_link.h"
@@ -27,6 +29,90 @@ static const char *TAG = "app";
 
 /** 当前 UI/触觉模式，与 KNOB_EVT_MODE_ENTER 同步 */
 static app_mode_t s_current_mode = APP_MODE_MENU;
+
+/** 自定义快捷键模式运行时缓存（与键盘 UART 0x85 同步；默认 0 = 纯无极 3.6° 100步/圈） */
+static uint8_t s_custom_haptic_profile = 0;
+static uint8_t s_custom_preset_idx = 0;
+static char s_custom_label[16] = "MEDIA";
+static int32_t s_custom_step_accum = 0;
+static bool s_custom_held = false;
+static bool s_custom_rotated_while_held = false;
+static bool s_live_pressed = false;
+static int64_t s_last_telem_us = 0;
+static int16_t s_last_telem_decideg = -9999;
+static int16_t s_last_telem_pos = -9999;
+static uint8_t s_last_telem_mode = 0xFF;
+static uint8_t s_last_telem_pressed = 0xFF;
+static uint8_t s_last_telem_press_pct = 0xFF;
+static uint8_t s_last_telem_db_ms = 0xFF;
+static uint8_t s_last_telem_load_pct = 0xFF;
+static uint16_t s_last_telem_span_div16 = 0xFFFF;
+static volatile bool s_force_telem_push = false;
+
+static void app_poll_encoder_telemetry(void)
+{
+    if (input_strain_cal_active()) {
+        return;
+    }
+    int64_t now_us = esp_timer_get_time();
+    bool direct_rx = host_link_is_direct_rx_alive();
+    bool remote_active = host_link_is_remote_motor_active();
+    int64_t min_interval_us = (!direct_rx && remote_active) ? 24000LL : 40000LL;
+    if (!s_force_telem_push && (now_us - s_last_telem_us < min_interval_us)) {
+        return;
+    }
+    /* AS5047 shaft angle decreases on CW rotation; negate so CW increases 0..359.9° */
+    float rad = haptics_get_ui_telemetry_angle_rad();
+    float ddeg_f = fmodf(-rad * (1800.0f / 3.14159265f), 3600.0f);
+    if (ddeg_f < 0.0f) {
+        ddeg_f += 3600.0f;
+    }
+    int16_t decideg = (int16_t)lrintf(ddeg_f);
+    if (decideg >= 3600) {
+        decideg = 0;
+    }
+    int32_t raw_pos = (s_current_mode == APP_MODE_CUSTOM) ? s_custom_step_accum : haptics_get_position();
+    int16_t pos16 = (int16_t)(raw_pos > 32000 ? 32000 : (raw_pos < -32000 ? -32000 : raw_pos));
+    uint8_t mode_u8 = (uint8_t)s_current_mode;
+    uint8_t pressed_u8 = s_live_pressed ? 1 : 0;
+
+    uint8_t press_pct = 65;
+    uint8_t db_ms = 90;
+    uint8_t load_pct = 0;
+    uint16_t span_div16 = 0;
+    input_strain_get_tuning(&press_pct, &db_ms, &load_pct, &span_div16);
+
+    int16_t ang_diff = decideg - s_last_telem_decideg;
+    if (ang_diff < 0) ang_diff = -ang_diff;
+    if (ang_diff > 1800) ang_diff = (int16_t)(3600 - ang_diff);
+
+    int load_diff = (int)load_pct - (int)s_last_telem_load_pct;
+    if (load_diff < 0) load_diff = -load_diff;
+    bool load_changed = (load_diff >= 2) ||
+                        (load_pct == 0 && s_last_telem_load_pct != 0 && s_last_telem_load_pct != 0xFF);
+
+    bool changed = s_force_telem_push ||
+                   (ang_diff >= 3) || (pos16 != s_last_telem_pos) ||
+                   (mode_u8 != s_last_telem_mode) || (pressed_u8 != s_last_telem_pressed) ||
+                   (press_pct != s_last_telem_press_pct) || (db_ms != s_last_telem_db_ms) ||
+                   (span_div16 != s_last_telem_span_div16) || load_changed;
+    int64_t hb_interval_us = direct_rx ? 600000LL : (remote_active ? 26000LL : 80000LL);
+    bool heartbeat = (now_us - s_last_telem_us >= hb_interval_us);
+    if (changed || heartbeat) {
+        s_force_telem_push = false;
+        s_last_telem_us = now_us;
+        s_last_telem_decideg = decideg;
+        s_last_telem_pos = pos16;
+        s_last_telem_mode = mode_u8;
+        s_last_telem_pressed = pressed_u8;
+        s_last_telem_press_pct = press_pct;
+        s_last_telem_db_ms = db_ms;
+        s_last_telem_load_pct = load_pct;
+        s_last_telem_span_div16 = span_div16;
+        (void)host_link_send_knob_telemetry(mode_u8, pressed_u8, decideg, pos16,
+                                            press_pct, db_ms, load_pct, span_div16);
+    }
+}
 
 /** 事件分发任务句柄 */
 static TaskHandle_t s_dispatch_task;
@@ -73,7 +159,9 @@ static void app_handle_event(const knob_event_t *event)
     case KNOB_EVT_MODE_ENTER:
         s_current_mode = event->data.mode_change.mode;
         ESP_LOGI(TAG, "Enter mode %d", (int)s_current_mode);
-        board_set_rf_enable(s_current_mode == APP_MODE_SURFACE_DIAL);
+        board_power_note_activity();
+        board_power_set_dial_active(s_current_mode == APP_MODE_SURFACE_DIAL);
+        host_link_set_ble_coex_mode(s_current_mode == APP_MODE_SURFACE_DIAL);
         led_ring_set_dial_active(s_current_mode == APP_MODE_SURFACE_DIAL);
         ble_dial_set_active(s_current_mode == APP_MODE_SURFACE_DIAL);
         haptics_set_instrument_active(s_current_mode == APP_MODE_INSTRUMENT);
@@ -81,26 +169,47 @@ static void app_handle_event(const knob_event_t *event)
             haptics_set_profile(4);
             input_strain_set_long_press_ms(3000);
             input_strain_reset_long_press_progress();
+        } else if (s_current_mode == APP_MODE_CUSTOM) {
+            haptics_set_profile(s_custom_haptic_profile);
+            input_strain_set_long_press_ms(1400);
+            input_strain_reset_long_press_progress();
+            s_custom_held = false;
+            s_custom_rotated_while_held = false;
+            (void)host_link_send_knob_input(3, 1, s_custom_preset_idx);
         }
         ui_on_event(event);
+        if (s_current_mode == APP_MODE_CUSTOM) {
+            ui_screens_update_custom_overlay(s_custom_preset_idx, s_custom_label,
+                                             s_custom_step_accum, false);
+        }
         break;
     case KNOB_EVT_MODE_EXIT:
         {
             bool from_dial = (s_current_mode == APP_MODE_SURFACE_DIAL);
+            bool from_custom = (s_current_mode == APP_MODE_CUSTOM);
             s_current_mode = APP_MODE_MENU;
-            board_set_rf_enable(false);
+            board_power_note_activity();
+            board_power_set_dial_active(false);
             led_ring_set_dial_active(false);
             haptics_set_instrument_active(false);
             if (from_dial) {
                 ui_screens_on_dial_mode_exit();
                 input_strain_set_long_press_ms(1400);
                 input_strain_reset_long_press_progress();
+            } else if (from_custom) {
+                s_custom_held = false;
+                s_custom_rotated_while_held = false;
+                ui_screens_on_custom_mode_exit();
+                input_strain_set_long_press_ms(1400);
+                input_strain_reset_long_press_progress();
+                (void)host_link_send_knob_input(3, 0, s_custom_preset_idx);
             }
             /* 先同步恢复菜单档位，避免异步 set_position 导致首帧旋转跳到图标 0 */
             ui_screens_apply_menu_haptics();
             /* 先恢复菜单 UI 再关 BLE，降低峰值堆占用 */
             ui_request_on_mode(APP_MODE_MENU);
             ble_dial_set_active(false);
+            host_link_set_ble_coex_mode(false);
             ESP_LOGI(TAG, "Back to menu");
         }
         break;
@@ -128,10 +237,29 @@ static void app_handle_event(const knob_event_t *event)
     case KNOB_EVT_KEYBOARD_AUDIO:
         ui_screens_on_keyboard_audio(event->data.keyboard_audio.sound_on);
         break;
+    case KNOB_EVT_KEYBOARD_FW:
+        ui_screens_on_keyboard_fw(event->data.keyboard_fw.hw_version,
+                                  event->data.keyboard_fw.version);
+        break;
     case KNOB_EVT_POWER_PREVIEW:
         ui_screens_power_preview(event->data.power_preview.pressed);
         break;
     case KNOB_EVT_ROTATION:
+        board_power_note_activity();
+        if (s_current_mode == APP_MODE_CUSTOM) {
+            int32_t d = event->data.rotation.delta_steps;
+            if (d != 0) {
+                int8_t clamped = (int8_t)(d > 32 ? 32 : (d < -32 ? -32 : d));
+                s_custom_step_accum += d;
+                if (s_custom_held) {
+                    s_custom_rotated_while_held = true;
+                }
+                (void)host_link_send_knob_input(1, clamped, s_custom_held ? 1 : 0);
+                ui_screens_update_custom_overlay(s_custom_preset_idx, s_custom_label,
+                                                 s_custom_step_accum, s_custom_held);
+            }
+            break;
+        }
         if (s_current_mode != APP_MODE_SURFACE_DIAL) {
             ui_on_event(event);
         }
@@ -139,6 +267,15 @@ static void app_handle_event(const knob_event_t *event)
         break;
     case KNOB_EVT_PRESS:
         if (app_battery_blocks_press(event->type) || app_boot_splash_blocks_press(event->type)) {
+            break;
+        }
+        board_power_note_activity();
+        s_live_pressed = true;
+        if (s_current_mode == APP_MODE_CUSTOM) {
+            s_custom_held = true;
+            s_custom_rotated_while_held = false;
+            ui_screens_update_custom_overlay(s_custom_preset_idx, s_custom_label,
+                                             s_custom_step_accum, true);
             break;
         }
         if (s_current_mode != APP_MODE_SURFACE_DIAL) {
@@ -150,6 +287,19 @@ static void app_handle_event(const knob_event_t *event)
         if (app_battery_blocks_press(event->type) || app_boot_splash_blocks_press(event->type)) {
             break;
         }
+        board_power_note_activity();
+        s_live_pressed = false;
+        if (s_current_mode == APP_MODE_CUSTOM) {
+            bool fire_click = s_custom_held && !s_custom_rotated_while_held;
+            s_custom_held = false;
+            s_custom_rotated_while_held = false;
+            if (fire_click) {
+                (void)host_link_send_knob_input(2, 0, 0);
+            }
+            ui_screens_update_custom_overlay(s_custom_preset_idx, s_custom_label,
+                                             s_custom_step_accum, false);
+            break;
+        }
         if (s_current_mode != APP_MODE_SURFACE_DIAL) {
             ui_on_event(event);
         }
@@ -159,9 +309,10 @@ static void app_handle_event(const knob_event_t *event)
         if (app_battery_blocks_press(event->type) || app_boot_splash_blocks_press(event->type)) {
             break;
         }
+        board_power_note_activity();
         haptics_on_long_press();
-        if (s_current_mode == APP_MODE_SURFACE_DIAL) {
-            ESP_LOGI(TAG, "Dial long press -> exit");
+        if (s_current_mode == APP_MODE_SURFACE_DIAL || s_current_mode == APP_MODE_CUSTOM) {
+            ESP_LOGI(TAG, "Submode long press -> exit");
             knob_event_t exit_evt = { .type = KNOB_EVT_MODE_EXIT };
             app_handle_event(&exit_evt);
         } else {
@@ -169,11 +320,117 @@ static void app_handle_event(const knob_event_t *event)
         }
         ble_dial_on_event(event);
         break;
+    case KNOB_EVT_CUSTOM_CFG: {
+        s_custom_preset_idx = event->data.custom_cfg.preset_idx & 0x03;
+        if (event->data.custom_cfg.haptic_profile <= 10) {
+            s_custom_haptic_profile = event->data.custom_cfg.haptic_profile;
+        }
+        if (event->data.custom_cfg.label[0] != '\0') {
+            size_t j = 0;
+            for (size_t i = 0; i < sizeof(event->data.custom_cfg.label) &&
+                               event->data.custom_cfg.label[i] != '\0' &&
+                               j + 1 < sizeof(s_custom_label);
+                 i++) {
+                unsigned char ch = (unsigned char)event->data.custom_cfg.label[i];
+                if (ch >= 0x20 && ch <= 0x7E) {
+                    s_custom_label[j++] = (char)ch;
+                }
+            }
+            if (j > 0) {
+                s_custom_label[j] = '\0';
+            }
+        }
+        if (event->data.custom_cfg.active) {
+            if (s_current_mode != APP_MODE_CUSTOM) {
+                knob_event_t enter_evt = {};
+                enter_evt.type = KNOB_EVT_MODE_ENTER;
+                enter_evt.data.mode_change.mode = APP_MODE_CUSTOM;
+                app_handle_event(&enter_evt);
+            } else {
+                haptics_set_profile(s_custom_haptic_profile);
+                ui_screens_update_custom_overlay(s_custom_preset_idx, s_custom_label,
+                                                 s_custom_step_accum, s_custom_held);
+            }
+        } else if (s_current_mode == APP_MODE_CUSTOM) {
+            knob_event_t exit_evt = { .type = KNOB_EVT_MODE_EXIT };
+            app_handle_event(&exit_evt);
+        }
+        break;
+    }
+    case KNOB_EVT_REMOTE_MOTOR: {
+        uint8_t op = event->data.remote_motor.op;
+        uint8_t a0 = event->data.remote_motor.a0;
+        uint8_t a1 = event->data.remote_motor.a1;
+        uint8_t a2 = event->data.remote_motor.a2;
+        if (op == 1) {
+            haptics_remote_rotate_steps((int16_t)(int8_t)a0, (a1 & 1) != 0);
+        } else if (op == 2) {
+            int16_t deg = (int16_t)((uint16_t)a0 | ((uint16_t)a1 << 8));
+            haptics_remote_rotate_degrees(deg);
+        } else if (op == 3) {
+            haptics_remote_pulse(a0);
+        } else if (op == 4) {
+            if (a0 == 1) {
+                haptics_remote_pulse(1);
+                knob_event_t pe = { .type = KNOB_EVT_PRESS };
+                knob_event_t re = { .type = KNOB_EVT_RELEASE };
+                app_handle_event(&pe);
+                app_handle_event(&re);
+            } else if (a0 == 2) {
+                knob_event_t le = { .type = KNOB_EVT_LONG_PRESS };
+                app_handle_event(&le);
+            } else if (a0 == 3) {
+                if (s_current_mode != APP_MODE_CUSTOM) {
+                    knob_event_t ce = {};
+                    ce.type = KNOB_EVT_MODE_ENTER;
+                    ce.data.mode_change.mode = APP_MODE_CUSTOM;
+                    app_handle_event(&ce);
+                }
+            } else if (a0 == 4) {
+                knob_event_t xe = { .type = KNOB_EVT_MODE_EXIT };
+                app_handle_event(&xe);
+            } else if (a0 == 5 && a1 <= 10) {
+                s_custom_haptic_profile = a1;
+                haptics_set_profile(a1);
+            }
+        } else if (op == 7) {
+            bool save_nvs = (a2 & 0x01) != 0;
+            bool tare_zero = (a2 & 0x02) != 0;
+            if (tare_zero) {
+                (void)input_strain_tare_zero(save_nvs);
+            }
+            bool has_tuning = (a0 >= 15 && a0 <= 160) || (a1 >= 40 && a1 <= 240);
+            if (has_tuning || (save_nvs && !tare_zero)) {
+                uint8_t cur_p = 65;
+                uint8_t cur_d = 90;
+                input_strain_get_tuning(&cur_p, &cur_d, NULL, NULL);
+                uint8_t new_p = (a0 >= 15 && a0 <= 160) ? a0 : cur_p;
+                uint8_t new_d = (a1 >= 40 && a1 <= 240) ? a1 : cur_d;
+                (void)input_strain_set_tuning(new_p, new_d, save_nvs);
+            }
+            if (save_nvs || tare_zero) {
+                haptics_remote_pulse(2);
+            }
+            s_force_telem_push = true;
+        } else if (op == 8) {
+            uint16_t ddeg = (uint16_t)(((uint16_t)a0 | ((uint16_t)a1 << 8)) % 3600U);
+            bool emit_detents = (a2 & 0x01) != 0;
+            bool release = (a2 & 0x02) != 0;
+            haptics_remote_follow_decideg(ddeg, emit_detents, release);
+        } else if (op == 9) {
+            if (a0 < (uint8_t)BOARD_PWR_HOLD_MODE_COUNT) {
+                board_power_set_hold_mode((board_power_hold_mode_t)a0, (a2 & 0x01) != 0);
+            }
+        }
+        break;
+    }
     case KNOB_EVT_BATTERY_LOW:
+        board_power_set_battery_low(true);
         haptics_set_brake_enabled(false);
         ui_screens_set_low_power(true);
         break;
     case KNOB_EVT_BATTERY_OK:
+        board_power_set_battery_low(false);
         haptics_set_brake_enabled(true);
         ui_screens_set_low_power(false);
         break;
@@ -189,9 +446,14 @@ static void app_dispatch_task(void *arg)
     (void)arg;
 
     while (true) {
-        if (event_bus_subscribe(&event, portMAX_DELAY)) {
+        TickType_t wait_ticks = (!host_link_is_direct_rx_alive() && host_link_is_remote_motor_active())
+                                    ? pdMS_TO_TICKS(18)
+                                    : pdMS_TO_TICKS(35);
+        if (event_bus_subscribe(&event, wait_ticks)) {
             app_handle_event(&event);
         }
+        board_power_refresh_latch();
+        app_poll_encoder_telemetry();
     }
 }
 

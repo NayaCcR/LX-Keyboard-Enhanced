@@ -35,6 +35,9 @@ typedef enum {
     KNOB_EVT_REMOTE_CMD,        /**< UI 远程控制命令转发给 host_link */
     KNOB_EVT_BATTERY_LOW,       /**< 低电量：关制动、显示低电 UI */
     KNOB_EVT_BATTERY_OK,
+    KNOB_EVT_CUSTOM_CFG,        /**< host→device 0x85：自定义按键模式配置同步 */
+    KNOB_EVT_REMOTE_MOTOR,      /**< host→device 0x86：上位机驱动 FOC 电机旋转/脉冲/按键 */
+    KNOB_EVT_KEYBOARD_FW,       /**< host→device 0x87：键盘硬件类型与固件版本号同步 */
 } knob_event_type_t;
 
 /** 应用 UI/触觉 模式（与菜单项、子屏对应） */
@@ -48,6 +51,7 @@ typedef enum {
     APP_MODE_INSTRUMENT,
     APP_MODE_ASTRONAUT,
     APP_MODE_SURFACE_DIAL,
+    APP_MODE_CUSTOM,            /**< 经键盘转发的自定义快捷键/滚轮/宏旋钮模式 */
 } app_mode_t;
 
 /** 经 UART 发给键盘的远程命令（映射为 HOST_MSG_*，见 proto.md） */
@@ -95,6 +99,22 @@ typedef struct {
             uint8_t arg1;
             uint8_t arg2;
         } remote;
+        struct {
+            bool active;
+            uint8_t haptic_profile;
+            uint8_t preset_idx;
+            char label[16];
+        } custom_cfg;
+        struct {
+            uint8_t op;
+            uint8_t a0;
+            uint8_t a1;
+            uint8_t a2;
+        } remote_motor;
+        struct {
+            uint8_t hw_version;
+            char version[32];
+        } keyboard_fw;
     } data;
 } knob_event_t;
 

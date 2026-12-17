@@ -2,7 +2,7 @@
 
 基于 **Tauri v2 (Rust + WebView2)** + **Vite + React + TanStack Router + TanStack Query + Tailwind CSS + NyaStack** 构建的新版 Windows 桌面端上位机（固定 **Dock 底部工作坞** 布局，窄窗口自动切换为 2×3 上下双行布局）。
 
-## 核心能力（v1.0.4）
+## 核心能力（v1.0.5-patch1）
 
 - **LX v3 / v2 双协议与双通道控制**：
   - **产品 USB CDC**（`VID 0x303A` / `PID 0x4001`，打开时强制关闭 `DTR/RTS` 防止误复位）：同时支持 LX v3 控制面（`0x40..0x4B`）与 LX v2 持久化配置（灯光 `20/21`、自定义键 `18/19`、电源策略 `22/23`），连接旧版 v2 固件时自动识别并平滑降级。
@@ -39,4 +39,4 @@ pnpm tauri:build
 
 打包产物位于：
 - 独立可执行文件：`src-tauri/target/release/lx-keyboard-desktop.exe`
-- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/LXKeyboardSetup_1.0.4_x64-setup.exe`
+- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/LXKeyboardSetup_1.0.5-patch1_x64-setup.exe`

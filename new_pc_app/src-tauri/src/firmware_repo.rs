@@ -20,7 +20,9 @@ pub const DEFAULT_GITEE_REPO: &str = "";
 pub const DEFAULT_CNB_REPO: &str = "";
 
 const ESP_IMAGE_MAGIC: u8 = 0xE9;
-const ESP32S3_CHIP_ID: u16 = 0x0009;
+pub const ESP32S3_CHIP_ID: u16 = 0x0009;
+pub const ESP32C6_CHIP_ID: u16 = 0x000D;
+pub const ESP32P4_CHIP_ID: u16 = 0x0012;
 const ESP_APP_DESC_MAGIC: u32 = 0xABCD_5432;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,11 +52,13 @@ impl ReleaseChannel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum TargetBoard {
     Keyboard,
     Knob,
     Receiver,
+    Keypad,
+    KeypadC6,
 }
 
 impl TargetBoard {
@@ -63,27 +67,48 @@ impl TargetBoard {
             Self::Keyboard => "keyboard",
             Self::Knob => "knob",
             Self::Receiver => "receiver",
+            Self::Keypad => "keypad",
+            Self::KeypadC6 => "keypad_c6",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Keyboard => "蓝星键盘 (16MB)",
-            Self::Knob => "多媒体旋钮 (16MB)",
-            Self::Receiver => "无线接收器 (8MB)",
+            Self::Keyboard => "蓝星键盘 (S3 · 16MB)",
+            Self::Knob => "多媒体旋钮 (S3 · 16MB)",
+            Self::Receiver => "无线接收器 (S3 · 8MB)",
+            Self::Keypad => "磁吸小键盘主控 (P4 · 16MB)",
+            Self::KeypadC6 => "小键盘无线协处理 (C6 · 4MB)",
+        }
+    }
+
+    pub fn expected_chip_id(self) -> u16 {
+        match self {
+            Self::Keyboard | Self::Knob | Self::Receiver => ESP32S3_CHIP_ID,
+            Self::Keypad => ESP32P4_CHIP_ID,
+            Self::KeypadC6 => ESP32C6_CHIP_ID,
+        }
+    }
+
+    pub fn chip_label(self) -> &'static str {
+        match self {
+            Self::Keyboard | Self::Knob | Self::Receiver => "ESP32-S3",
+            Self::Keypad => "ESP32-P4",
+            Self::KeypadC6 => "ESP32-C6",
         }
     }
 
     pub fn min_flash_bytes(self) -> u32 {
         match self {
-            Self::Keyboard | Self::Knob => 16 * 1024 * 1024,
+            Self::Keyboard | Self::Knob | Self::Keypad => 16 * 1024 * 1024,
             Self::Receiver => 8 * 1024 * 1024,
+            Self::KeypadC6 => 4 * 1024 * 1024,
         }
     }
 
     pub fn default_app_offset(self) -> u32 {
         match self {
-            Self::Keyboard | Self::Receiver => 0x10000,
+            Self::Keyboard | Self::Receiver | Self::Keypad | Self::KeypadC6 => 0x10000,
             Self::Knob => 0x20000,
         }
     }
@@ -93,6 +118,8 @@ impl TargetBoard {
             "lx_keyboard" | "cursor_keyboard" => Some(Self::Keyboard),
             "lx_knob_idf" => Some(Self::Knob),
             "lx_receiver" => Some(Self::Receiver),
+            "lx_keypad" | "hub_keyboard" => Some(Self::Keypad),
+            "network_adapter" | "lx_keypad_c6" => Some(Self::KeypadC6),
             _ => None,
         }
     }
@@ -242,7 +269,7 @@ pub fn parse_repo_slug(channel: ReleaseChannel, raw: Option<&str>) -> Result<Opt
 
 fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
-        .user_agent("LX-Keyboard-Desktop/1.0.4")
+        .user_agent("LX-Keyboard-Desktop/1.0.5-patch1")
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(12))
         .build()
@@ -615,6 +642,7 @@ pub fn pick_local_firmware_files() -> Result<Option<ResolvedFirmwareBundle>, Str
 
 #[derive(Debug, Clone)]
 pub struct ParsedEspAppMeta {
+    pub chip_id: u16,
     pub project_name: String,
     pub version: String,
     pub idf_version: String,
@@ -624,6 +652,15 @@ pub struct ParsedEspAppMeta {
 fn read_cstr(slice: &[u8]) -> String {
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+pub fn supported_chip_label(chip_id: u16) -> Option<&'static str> {
+    match chip_id {
+        ESP32S3_CHIP_ID => Some("ESP32-S3"),
+        ESP32P4_CHIP_ID => Some("ESP32-P4"),
+        ESP32C6_CHIP_ID => Some("ESP32-C6"),
+        _ => None,
+    }
 }
 
 /// Inspect an ESP-IDF image buffer at `base_offset` (0 for standalone app `.bin`, `0x10000` inside merged factory `.bin`).
@@ -640,17 +677,22 @@ pub fn parse_esp32s3_app_at(bytes: &[u8], base_offset: usize) -> Result<Option<P
     if app_magic != ESP_APP_DESC_MAGIC {
         return Ok(None);
     }
-    if chip_id != ESP32S3_CHIP_ID {
+    if supported_chip_label(chip_id).is_none() {
         return Err(format!(
-            "固件目标芯片不匹配（Chip ID 0x{chip_id:04x}，蓝星设备必须为 ESP32-S3 0x0009）。"
+            "固件目标芯片不支持（Chip ID 0x{chip_id:04x}，仅支持 ESP32-S3 0x0009 / ESP32-P4 0x0012 / ESP32-C6 0x000D）。"
         ));
     }
     let version = read_cstr(&slice[0x30..0x50]);
     let project_name = read_cstr(&slice[0x50..0x70]);
     let idf_version = read_cstr(&slice[0x90..0xB0]);
-    let board = TargetBoard::from_project_name(&project_name);
+    let board = TargetBoard::from_project_name(&project_name).or(match chip_id {
+        ESP32P4_CHIP_ID => Some(TargetBoard::Keypad),
+        ESP32C6_CHIP_ID => Some(TargetBoard::KeypadC6),
+        _ => None,
+    });
 
     Ok(Some(ParsedEspAppMeta {
+        chip_id,
         project_name,
         version,
         idf_version,
@@ -658,7 +700,7 @@ pub fn parse_esp32s3_app_at(bytes: &[u8], base_offset: usize) -> Result<Option<P
     }))
 }
 
-/// Probe candidate factory app offsets (`0x10000` for keyboard/receiver, `0x20000` for knob) inside a `0x0` merged image.
+/// Probe candidate factory app offsets (`0x10000` for keyboard/receiver/keypad, `0x20000` for knob) inside a `0x0` merged image.
 pub fn parse_merged_esp32s3_app(bytes: &[u8]) -> Result<Option<(u32, ParsedEspAppMeta)>, String> {
     for &offset in &[0x10000usize, 0x20000usize] {
         if let Some(meta) = parse_esp32s3_app_at(bytes, offset)? {
@@ -668,17 +710,27 @@ pub fn parse_merged_esp32s3_app(bytes: &[u8]) -> Result<Option<(u32, ParsedEspAp
     Ok(None)
 }
 
+fn detect_bootloader_chip_id(bytes: &[u8]) -> Result<Option<u16>, String> {
+    // ESP32-S3 / ESP32-C6 bootloaders start at 0x0; ESP32-P4 merged factory images pad 0x0..0x2000 with 0xFF and place bootloader at 0x2000
+    for &off in &[0usize, 0x2000usize] {
+        if bytes.len() < off + 24 {
+            continue;
+        }
+        if bytes[off] == ESP_IMAGE_MAGIC {
+            let chip_id = u16::from_le_bytes([bytes[off + 12], bytes[off + 13]]);
+            if supported_chip_label(chip_id).is_none() {
+                return Err(format!(
+                    "引导程序芯片类型不支持（Chip ID 0x{chip_id:04x}，仅支持 ESP32-S3 / ESP32-P4 / ESP32-C6）。"
+                ));
+            }
+            return Ok(Some(chip_id));
+        }
+    }
+    Ok(None)
+}
+
 fn verify_esp32s3_bootloader_header(bytes: &[u8]) -> Result<bool, String> {
-    if bytes.len() < 24 || bytes[0] != ESP_IMAGE_MAGIC {
-        return Ok(false);
-    }
-    let chip_id = u16::from_le_bytes([bytes[12], bytes[13]]);
-    if chip_id != ESP32S3_CHIP_ID {
-        return Err(format!(
-            "引导程序芯片类型不匹配（Chip ID 0x{chip_id:04x}，要求 ESP32-S3 0x0009）。"
-        ));
-    }
-    Ok(true)
+    Ok(detect_bootloader_chip_id(bytes)?.is_some())
 }
 
 #[derive(Debug, Deserialize)]
@@ -822,6 +874,8 @@ fn build_bundle_from_manifest(
         TargetBoard::Keyboard,
         TargetBoard::Knob,
         TargetBoard::Receiver,
+        TargetBoard::Keypad,
+        TargetBoard::KeypadC6,
     ];
     let mut boards_out = Vec::new();
     let mut warnings = Vec::new();
@@ -930,7 +984,12 @@ fn known_split_filename_offset(lower_name: &str) -> Option<u32> {
         "bootloader.bin" => Some(0x0),
         "partition-table.bin" | "partitions.bin" => Some(0x8000),
         "ota_data_initial.bin" => Some(0xD000),
-        "cursor_keyboard.bin" | "lx_keyboard.bin" | "lx_receiver.bin" => Some(0x10000),
+        "cursor_keyboard.bin"
+        | "lx_keyboard.bin"
+        | "lx_receiver.bin"
+        | "lx_keypad.bin"
+        | "hub_keyboard.bin"
+        | "network_adapter.bin" => Some(0x10000),
         "lx_knob_idf.bin" => Some(0x20000),
         "storage.bin" => Some(0x700000),
         "srmodels.bin" => Some(0x900000),
@@ -939,7 +998,11 @@ fn known_split_filename_offset(lower_name: &str) -> Option<u32> {
 }
 
 fn infer_board_from_filename(lower_name: &str) -> Option<TargetBoard> {
-    if lower_name.contains("keyboard") {
+    if lower_name.contains("keypad_c6") || lower_name.contains("c6_slave") || lower_name.contains("network_adapter") {
+        Some(TargetBoard::KeypadC6)
+    } else if lower_name.contains("keypad") || lower_name.contains("hub_keyboard") {
+        Some(TargetBoard::Keypad)
+    } else if lower_name.contains("keyboard") {
         Some(TargetBoard::Keyboard)
     } else if lower_name.contains("knob") {
         Some(TargetBoard::Knob)
@@ -1120,9 +1183,14 @@ fn inspect_bin_files(
             app_off
         } else if let Some(known_off) = known_split_filename_offset(&lower_name) {
             if known_off == 0x0 {
-                verify_esp32s3_bootloader_header(&bytes)?;
+                match detect_bootloader_chip_id(&bytes)? {
+                    Some(ESP32P4_CHIP_ID) => 0x2000,
+                    Some(_) => 0x0,
+                    None => return Err(format!("{file_name} 不是有效的 ESP 引导程序镜像。")),
+                }
+            } else {
+                known_off
             }
-            known_off
         } else {
             warnings.push(format!("已跳过未识别偏移量的文件：{file_name}"));
             continue;
@@ -1171,7 +1239,9 @@ fn inspect_bin_files(
         .as_ref()
         .and_then(|m| m.board)
         .unwrap_or(TargetBoard::Keyboard);
-    let has_bootloader_and_part = split_segments.iter().any(|s| s.offset == 0x0)
+    let has_bootloader_and_part = split_segments
+        .iter()
+        .any(|s| s.offset == 0x0 || s.offset == 0x2000)
         && split_segments.iter().any(|s| s.offset == 0x8000)
         && !upgrade_segments.is_empty();
 
@@ -1297,6 +1367,27 @@ mod tests {
         // Wrong chip ID (e.g. ESP32 = 0x0000) must fail
         fake[12..14].copy_from_slice(&0x0000u16.to_le_bytes());
         assert!(parse_esp32s3_app_at(&fake, 0).is_err());
+
+        // ESP32-P4 keypad image (`0x0012`) must resolve to TargetBoard::Keypad
+        fake[12..14].copy_from_slice(&0x0012u16.to_le_bytes());
+        fake[0x50..0x5C].fill(0);
+        fake[0x50..0x5A].copy_from_slice(b"lx_keypad\0");
+        let p4 = parse_esp32s3_app_at(&fake, 0).unwrap().unwrap();
+        assert_eq!(p4.board, Some(TargetBoard::Keypad));
+        assert_eq!(p4.chip_id, ESP32P4_CHIP_ID);
+
+        // ESP32-C6 slave image (`0x000D`) must resolve to TargetBoard::KeypadC6
+        fake[12..14].copy_from_slice(&0x000Du16.to_le_bytes());
+        fake[0x50..0x60].copy_from_slice(b"network_adapter\0");
+        let c6 = parse_esp32s3_app_at(&fake, 0).unwrap().unwrap();
+        assert_eq!(c6.board, Some(TargetBoard::KeypadC6));
+        assert_eq!(c6.chip_id, ESP32C6_CHIP_ID);
+
+        // ESP32-P4 bootloader header detection at 0x0 (split) and 0x2000 (merged)
+        let mut p4_boot = vec![0u8; 64];
+        p4_boot[0] = 0xE9;
+        p4_boot[12..14].copy_from_slice(&ESP32P4_CHIP_ID.to_le_bytes());
+        assert_eq!(detect_bootloader_chip_id(&p4_boot).unwrap(), Some(ESP32P4_CHIP_ID));
     }
 
     #[test]

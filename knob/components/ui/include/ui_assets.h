@@ -14,6 +14,7 @@ LV_IMG_DECLARE(alpha_menu_aucfg_pic);
 LV_IMG_DECLARE(alpha_menu_standby_pic);
 LV_IMG_DECLARE(alpha_menu_dial_pic_02);
 LV_IMG_DECLARE(alpha_menu_dial_pic_normal);
+LV_IMG_DECLARE(alpha_menu_ver_pic);
 LV_IMG_DECLARE(alpha_menu_cal_pic);
 /* Connection 子屏 */
 LV_IMG_DECLARE(alpha_con_usb_pic);

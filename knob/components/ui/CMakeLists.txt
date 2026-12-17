@@ -6,6 +6,7 @@ idf_component_register(
          "assets/alpha_menu_standby_pic.c"
          "assets/alpha_menu_dial_pic_02.c"
          "assets/alpha_menu_dial_pic_normal.c"
+         "assets/alpha_menu_ver_pic.c"
          "assets/alpha_menu_cal_pic.c"
          "assets/alpha_con_usb_pic.c"
          "assets/alpha_con_ble_pic.c"
@@ -35,5 +36,5 @@ idf_component_register(
          "assets/fonts/lx_font_zh_20.c"
          "assets/fonts/lx_font_zh_34.c"
     INCLUDE_DIRS "include"
-    REQUIRES display event board battery_monitor haptics host_link input_strain lvgl freertos heap nvs_flash project_build_id
+    REQUIRES display esp_app_format event board battery_monitor haptics host_link input_strain lvgl freertos heap nvs_flash project_build_id
 )

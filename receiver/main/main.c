@@ -3,6 +3,7 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#include "esp_app_desc.h"
 #include "esp_flash.h"
 #include "esp_idf_version.h"
 #include "esp_psram.h"
@@ -52,8 +53,9 @@ static void info(void)
 {
     uint32_t flash = 0;
     esp_flash_get_size(NULL, &flash);
-    printf("LX_M1 role=receiver idf=%s flash=%lu psram=%u usb=%u\n",
-           esp_get_idf_version(), (unsigned long)flash, (unsigned)esp_psram_get_size(),
+    printf("LX_M1 role=receiver ver=%s idf=%s flash=%lu psram=%u usb=%u\n",
+           esp_app_get_description()->version, esp_get_idf_version(),
+           (unsigned long)flash, (unsigned)esp_psram_get_size(),
            bringup_usb_mounted());
     fflush(stdout);
 }

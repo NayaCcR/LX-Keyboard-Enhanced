@@ -1,4 +1,5 @@
 #include "esp_idf_version.h"
+#include "esp_app_desc.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,15 +78,17 @@ static esp_err_t post(bool activate,bool espressif,const char *uuid,const char *
         .timeout_ms=12000,.event_handler=event,.user_data=&r,
         .crt_bundle_attach=esp_crt_bundle_attach,.disable_auto_redirect=true};
     esp_http_client_handle_t http=esp_http_client_init(&config);if(!http) return ESP_ERR_NO_MEM;
-    char body[768];esp_chip_info_t chip;esp_chip_info(&chip);
+    char body[768],ua[64];esp_chip_info_t chip;esp_chip_info(&chip);
+    const char *app_ver=esp_app_get_description()->version;
+    snprintf(ua,sizeof(ua),"lx-keyboard/%s",app_ver);
     if(activate) strcpy(body,"{}");
     else snprintf(body,sizeof(body),
         "{\"version\":2,\"language\":\"zh-CN\",\"mac_address\":\"%s\",\"uuid\":\"%s\","
         "\"chip_model_name\":\"esp32s3\",\"flash_size\":16777216,"
         "\"chip_info\":{\"model\":%d,\"cores\":%d,\"revision\":%d,\"features\":%lu},"
-        "\"application\":{\"name\":\"lx_keyboard\",\"version\":\"1.0.0\",\"idf_version\":\"" IDF_VER "\"},"
+        "\"application\":{\"name\":\"lx_keyboard\",\"version\":\"%s\",\"idf_version\":\"" IDF_VER "\"},"
         "\"board\":{\"type\":\"lx-keyboard\",\"name\":\"lx-keyboard\"}}",
-        mac,uuid,chip.model,chip.cores,chip.revision,(unsigned long)chip.features);
+        mac,uuid,chip.model,chip.cores,chip.revision,(unsigned long)chip.features,app_ver);
     esp_http_client_set_method(http,HTTP_METHOD_POST);
     esp_http_client_set_header(http,"Content-Type","application/json");
     /* Espressif esp_xiaozhi omits Activation-Version on bootstrap and uses
@@ -93,7 +96,7 @@ static esp_err_t post(bool activate,bool espressif,const char *uuid,const char *
     if(!espressif || activate) esp_http_client_set_header(http,"Activation-Version","1");
     esp_http_client_set_header(http,"Device-Id",mac);
     esp_http_client_set_header(http,"Client-Id",uuid);
-    esp_http_client_set_header(http,"User-Agent",espressif?"esp32s3":"lx-keyboard/1.0.0");
+    esp_http_client_set_header(http,"User-Agent",espressif?"esp32s3":ua);
     esp_http_client_set_header(http,"Accept-Language","zh-CN");
     esp_http_client_set_post_field(http,body,strlen(body));
     esp_err_t rc=esp_http_client_perform(http);*status=esp_http_client_get_status_code(http);

@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
 #include "board.h"
+#include "power_policy.h"
 #include "keypad_link.h"
 
 #define TAG "keypad_link"
@@ -56,6 +57,7 @@ static const uint8_t s_effect_map[15] = {
 
 static bool s_ready;
 static bool s_attached;
+static uint32_t s_attach_epoch;
 static bool s_standby;
 static bool s_have_lighting;
 static bool s_lighting_pending;
@@ -67,6 +69,14 @@ bool keypad_link_attached(void)
     bool attached = s_attached;
     portEXIT_CRITICAL(&s_lock);
     return attached;
+}
+
+uint32_t keypad_link_attach_epoch(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    uint32_t epoch = s_attach_epoch;
+    portEXIT_CRITICAL(&s_lock);
+    return epoch;
 }
 
 esp_err_t keypad_link_sync_lighting(uint8_t mode, uint8_t h, uint8_t s, uint8_t v, uint8_t speed)
@@ -179,12 +189,14 @@ static void poll_task(void *arg)
             if (probe_keypad(10)) {
                 portENTER_CRITICAL(&s_lock);
                 s_attached = true;
+                s_attach_epoch++;
                 if (s_have_lighting) {
                     s_lighting_pending = true;
                 }
                 portEXIT_CRITICAL(&s_lock);
                 idle_polls = 0;
                 printf("LX_KEYPAD attached=1 addr=0x%02X\n", KEYPAD_I2C_ADDR);
+                power_policy_activity();
                 flush_pending_lighting();
             } else {
                 vTaskDelay(pdMS_TO_TICKS(detect_ms));

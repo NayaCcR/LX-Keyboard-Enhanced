@@ -37,13 +37,19 @@ static const char *TAG = "input_strain";
 #define NVS_KEY_P_AVG "p_avg"
 #define NVS_KEY_R_AVG "r_avg"
 #define NVS_KEY_BUILD_ID "b_id"
+#define NVS_KEY_PRESS_PCT "p_pct"
+#define NVS_KEY_DEBOUNCE_MS "p_db_ms"
 #define STRAIN_NVS_MAGIC 0x53545241u
 
 #define HX711_POLL_MS 20
 /* Wall-clock timing kept equivalent to former 50 ms poll */
 #define LONG_PRESS_TICKS_DEFAULT 70
-#define PRESS_DEBOUNCE_MS 200
-#define PRESS_STREAK_TICKS ((PRESS_DEBOUNCE_MS + HX711_POLL_MS - 1) / HX711_POLL_MS)
+#define STRAIN_PRESS_PCT_DEFAULT 65U
+#define STRAIN_PRESS_PCT_MIN 15U
+#define STRAIN_PRESS_PCT_MAX 160U
+#define STRAIN_DEBOUNCE_MS_DEFAULT 90U
+#define STRAIN_DEBOUNCE_MS_MIN 40U
+#define STRAIN_DEBOUNCE_MS_MAX 240U
 #define RELEASE_STREAK_TICKS 10
 #define RELEASE_STREAK_LONG_TICKS 20
 #define PRESS_COOLDOWN_MS 50
@@ -102,6 +108,8 @@ static int32_t s_released_avg;
 static bool s_strain_thresholds_valid;
 static int32_t s_reading_filtered;
 static bool s_reading_filter_init;
+static volatile uint8_t s_strain_press_pct = STRAIN_PRESS_PCT_DEFAULT;
+static volatile uint8_t s_strain_debounce_ms = STRAIN_DEBOUNCE_MS_DEFAULT;
 
 /* --- 校准流程与旋转启动检测 --- */
 static volatile bool s_cal_active = false;
@@ -136,33 +144,62 @@ static bool strain_is_inverted(void)
 
 static int32_t strain_span_abs(void)
 {
-    int32_t d = s_pressed_avg - s_released_avg;
-    return d < 0 ? -d : d;
+    int64_t d = (int64_t)s_pressed_avg - (int64_t)s_released_avg;
+    if (d < 0) {
+        d = -d;
+    }
+    return d > INT32_MAX ? INT32_MAX : (int32_t)d;
+}
+
+static int strain_press_streak_ticks(void)
+{
+    uint32_t db = s_strain_debounce_ms;
+    int ticks = (int)((db + HX711_POLL_MS - 1U) / HX711_POLL_MS);
+    return ticks < 2 ? 2 : ticks;
+}
+
+static int32_t strain_press_delta_abs(void)
+{
+    int64_t span = (int64_t)strain_span_abs();
+    int64_t delta = (span * (int64_t)s_strain_press_pct) / 100LL;
+    if (delta < 250) {
+        delta = 250;
+    }
+    if (delta > INT32_MAX) {
+        delta = INT32_MAX;
+    }
+    return (int32_t)delta;
 }
 
 static int32_t strain_press_threshold(void)
 {
-    /* 在按下平均值基础上再向按压方向偏移 span 的 1/4，需要更明确的按压才触发，
-     * 降低旋转/轻触导致的误触灵敏度。 */
-    int32_t margin = strain_span_abs() / 4;
+    /* 按压触发阈值 = 松开基准 + span * press_pct%（125%=原版 pressed+span/4；默认 65% 轻快省力） */
+    int32_t delta = strain_press_delta_abs();
     if (strain_is_inverted()) {
-        return s_pressed_avg - margin;
+        return s_released_avg - delta;
     }
-    return s_pressed_avg + margin;
+    return s_released_avg + delta;
 }
 
 static int32_t strain_release_threshold(void)
 {
-    int32_t half = strain_span_abs() / 2;
-    if (strain_is_inverted()) {
-        return s_released_avg - half;
+    /* 释放阈值恒为按压触发行程的 52%，在 15%~160% 全量程保持充足施密特回差且绝不倒挂 */
+    int32_t rel = (int32_t)(((int64_t)strain_press_delta_abs() * 52LL) / 100LL);
+    if (rel < 120) {
+        rel = 120;
     }
-    return s_released_avg + half;
+    if (strain_is_inverted()) {
+        return s_released_avg - rel;
+    }
+    return s_released_avg + rel;
 }
 
 static int32_t strain_release_haptic_threshold(void)
 {
-    int32_t delta = strain_span_abs() * STRAIN_RELEASE_HAPTIC_RATIO / 10;
+    int32_t delta = (int32_t)(((int64_t)strain_press_delta_abs() * 56LL) / 100LL);
+    if (delta < 130) {
+        delta = 130;
+    }
     if (strain_is_inverted()) {
         return s_released_avg - delta;
     }
@@ -431,6 +468,17 @@ static esp_err_t strain_nvs_load(void)
               nvs_get_u32(h, NVS_KEY_BUILD_ID, &stored_build_id) == ESP_OK &&
               stored_build_id == g_build_id;
 
+    uint8_t saved_pct = STRAIN_PRESS_PCT_DEFAULT;
+    if (nvs_get_u8(h, NVS_KEY_PRESS_PCT, &saved_pct) == ESP_OK &&
+        saved_pct >= STRAIN_PRESS_PCT_MIN && saved_pct <= STRAIN_PRESS_PCT_MAX) {
+        s_strain_press_pct = saved_pct;
+    }
+    uint8_t saved_db = STRAIN_DEBOUNCE_MS_DEFAULT;
+    if (nvs_get_u8(h, NVS_KEY_DEBOUNCE_MS, &saved_db) == ESP_OK &&
+        saved_db >= STRAIN_DEBOUNCE_MS_MIN && saved_db <= STRAIN_DEBOUNCE_MS_MAX) {
+        s_strain_debounce_ms = saved_db;
+    }
+
     nvs_close(h);
 
     if (!ok) {
@@ -443,8 +491,9 @@ static esp_err_t strain_nvs_load(void)
     s_released_avg = r_avg;
     s_strain_thresholds_valid = true;
     strain_filter_reset();
-    ESP_LOGI(TAG, "strain thresholds press=%ld release=%ld inverted=%d build_id=0x%08lx",
-             (long)p_avg, (long)r_avg, (int)strain_is_inverted(), (unsigned long)g_build_id);
+    ESP_LOGI(TAG, "strain thresholds press=%ld release=%ld inverted=%d pct=%u%% db=%ums build_id=0x%08lx",
+             (long)p_avg, (long)r_avg, (int)strain_is_inverted(),
+             (unsigned)s_strain_press_pct, (unsigned)s_strain_debounce_ms, (unsigned long)g_build_id);
     return ESP_OK;
 }
 
@@ -619,6 +668,7 @@ static void input_strain_task(void *arg)
             int32_t press_th = strain_press_threshold();
             int32_t release_th = strain_release_threshold();
             int32_t release_haptic_th = strain_release_haptic_threshold();
+            int need_press_ticks = strain_press_streak_ticks();
 
             bool press_cooldown = cal_now_ms() < s_strain_press_cooldown_until_ms;
             uint32_t now_ms = cal_now_ms();
@@ -629,7 +679,7 @@ static void input_strain_task(void *arg)
                     (s_strain_haptic_phase == HAPTIC_PHASE_IDLE && !press_cooldown);
                 if (allow_haptic_press) {
                     s_strain_haptic_press_streak++;
-                    if (s_strain_haptic_press_streak >= PRESS_STREAK_TICKS) {
+                    if (s_strain_haptic_press_streak >= need_press_ticks) {
                         s_strain_haptic_press_streak = 0;
                         s_strain_haptic_phase = HAPTIC_PHASE_HELD;
                         s_strain_press_edge_ms = now_ms;
@@ -666,7 +716,7 @@ static void input_strain_task(void *arg)
                         s_strain_press_streak = 0;
                     } else {
                         s_strain_press_streak++;
-                        if (s_strain_press_streak >= PRESS_STREAK_TICKS) {
+                        if (s_strain_press_streak >= need_press_ticks) {
                             s_strain_press_flag = 1;
                             s_strain_press_streak = 0;
                             s_strain_hold_count = 0;
@@ -817,4 +867,103 @@ void input_strain_reset_long_press_progress(void)
 {
     s_strain_hold_count = 0;
     s_strain_long_press_sent = false;
+}
+
+void input_strain_get_tuning(uint8_t *press_pct,
+                             uint8_t *debounce_ms,
+                             uint8_t *live_load_pct,
+                             uint16_t *span_div16)
+{
+    if (press_pct != NULL) {
+        *press_pct = s_strain_press_pct;
+    }
+    if (debounce_ms != NULL) {
+        *debounce_ms = s_strain_debounce_ms;
+    }
+    int32_t span = s_strain_thresholds_valid ? strain_span_abs() : 0;
+    if (span_div16 != NULL) {
+        int32_t s16 = span / 16;
+        *span_div16 = (uint16_t)(s16 <= 0 ? 0 : (s16 > 65535 ? 65535 : s16));
+    }
+    if (live_load_pct != NULL) {
+        if (!s_strain_thresholds_valid || !s_reading_filter_init || span <= 0) {
+            *live_load_pct = 0;
+        } else {
+            int64_t cur = (int64_t)s_reading_filtered;
+            int64_t rel = (int64_t)s_released_avg;
+            int64_t exc = strain_is_inverted() ? (rel - cur) : (cur - rel);
+            if (exc <= 0) {
+                *live_load_pct = 0;
+            } else {
+                int64_t pct = (exc * 100LL) / (int64_t)span;
+                *live_load_pct = (uint8_t)(pct > 250LL ? 250U : (uint8_t)pct);
+            }
+        }
+    }
+}
+
+esp_err_t input_strain_set_tuning(uint8_t press_pct, uint8_t debounce_ms, bool save_nvs)
+{
+    if (press_pct < STRAIN_PRESS_PCT_MIN) {
+        press_pct = STRAIN_PRESS_PCT_MIN;
+    } else if (press_pct > STRAIN_PRESS_PCT_MAX) {
+        press_pct = STRAIN_PRESS_PCT_MAX;
+    }
+    if (debounce_ms < STRAIN_DEBOUNCE_MS_MIN) {
+        debounce_ms = STRAIN_DEBOUNCE_MS_MIN;
+    } else if (debounce_ms > STRAIN_DEBOUNCE_MS_MAX) {
+        debounce_ms = STRAIN_DEBOUNCE_MS_MAX;
+    }
+
+    s_strain_press_pct = press_pct;
+    s_strain_debounce_ms = debounce_ms;
+
+    if (!save_nvs) {
+        return ESP_OK;
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(h, NVS_KEY_PRESS_PCT, press_pct);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_DEBOUNCE_MS, debounce_ms);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    ESP_LOGI(TAG, "saved strain tuning press_pct=%u%% debounce=%ums (err=%s)",
+             (unsigned)press_pct, (unsigned)debounce_ms, esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t input_strain_tare_zero(bool save_nvs)
+{
+    if (!s_strain_thresholds_valid || !s_reading_filter_init || s_cal_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int32_t span = strain_span_abs();
+    if (span < 300) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool inv = strain_is_inverted();
+    int32_t new_r = s_reading_filtered;
+    int32_t new_p = inv ? (new_r - span) : (new_r + span);
+
+    s_released_avg = new_r;
+    s_pressed_avg = new_p;
+    s_strain_press_flag = 0;
+    s_strain_press_streak = 0;
+    s_strain_release_streak = 0;
+    s_strain_haptic_phase = HAPTIC_PHASE_IDLE;
+    ESP_LOGI(TAG, "strain zero tared: release=%ld press=%ld span=%ld",
+             (long)new_r, (long)new_p, (long)span);
+
+    if (save_nvs) {
+        return strain_nvs_save(new_p, new_r);
+    }
+    return ESP_OK;
 }

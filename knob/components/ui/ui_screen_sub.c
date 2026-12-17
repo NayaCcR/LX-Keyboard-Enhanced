@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "display.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "event_bus.h"
 #include "haptics.h"
@@ -27,6 +28,7 @@
 #include "ui.h"
 #include "ui_nav.h"
 #include "battery_monitor.h"
+#include "board.h"
 #include "ui_assets.h"
 
 static const char *TAG = "ui_sub";
@@ -44,9 +46,10 @@ static const int kHsvWheelSizeS = 150;
 static const int kHsvWheelSizeV = 100;
 static const int kHsvArcWidth = 10;
 
-/* Main menu carousel index (Connection=0, LED=1, Audio=2, Standby=3, ...). */
+/* Main menu carousel index (Connection=0, LED=1, Audio=2, Standby=3, Custom=4, Dial=5, Version=6, Cal=7). */
 static const uint8_t kMenuIdxLed = 1;
 static const uint8_t kMenuIdxStandby = 3;
+static const uint8_t kMenuIdxVersion = 6;
 
 static lv_obj_t *s_audio;
 static lv_obj_t *s_audio_switch;
@@ -69,6 +72,8 @@ static lv_obj_t *s_power;
 static lv_obj_t *s_power_kb_v_lbl;
 static lv_obj_t *s_power_kb_i_lbl;
 static lv_obj_t *s_power_knob_v_lbl;
+static lv_obj_t *s_power_hold_lbl;
+static lv_obj_t *s_power_hint_lbl;
 static lv_timer_t *s_power_timer;
 static uint16_t s_power_kb_bus_mv;
 static int16_t s_power_kb_current_ma;
@@ -91,6 +96,19 @@ static lv_obj_t *s_strain_cal;
 static lv_obj_t *s_strain_cal_prompt_lbl;
 static lv_obj_t *s_strain_cal_countdown_arc;
 static lv_timer_t *s_strain_cal_done_timer;
+static lv_obj_t *s_version;
+static lv_obj_t *s_version_scroll;
+static lv_obj_t *s_version_knob_lbl;
+static lv_obj_t *s_version_kb_lbl;
+static lv_obj_t *s_version_link_lbl;
+static lv_obj_t *s_version_sdk_lbl;
+static lv_timer_t *s_version_timer;
+static lv_coord_t s_version_scroll_y;
+static uint32_t s_version_enter_tick;
+static char s_kb_fw_ver[32];
+static uint8_t s_kb_hw_ver;
+static bool s_kb_hdx_mode;
+static volatile bool s_kb_fw_valid;
 static bool s_sub_inited;
 
 #define STRAIN_CAL_PROMPT_Y 0
@@ -1464,6 +1482,29 @@ static void ui_sub_power_format_current(lv_obj_t *lbl, int16_t current_ma)
     }
 }
 
+static void ui_sub_power_refresh_hold_label(void)
+{
+    if (s_power_hold_lbl == NULL) {
+        return;
+    }
+    board_power_hold_mode_t mode = board_power_get_hold_mode();
+    switch (mode) {
+    case BOARD_PWR_HOLD_DIAL_ONLY:
+        lv_label_set_text(s_power_hold_lbl, "保持：仅拨盘 (Dial)");
+        lv_obj_set_style_text_color(s_power_hold_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+        break;
+    case BOARD_PWR_HOLD_IDLE_10M:
+        lv_label_set_text(s_power_hold_lbl, "保持：常开 (10m停)");
+        lv_obj_set_style_text_color(s_power_hold_lbl, lv_color_hex(0x34D399), LV_PART_MAIN);
+        break;
+    case BOARD_PWR_HOLD_FOLLOW_KB:
+    default:
+        lv_label_set_text(s_power_hold_lbl, "保持：与键盘同停");
+        lv_obj_set_style_text_color(s_power_hold_lbl, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+        break;
+    }
+}
+
 static void ui_sub_power_refresh_labels(void)
 {
     if (s_power_kb_v_lbl == NULL || s_power_kb_i_lbl == NULL || s_power_knob_v_lbl == NULL) {
@@ -1486,6 +1527,8 @@ static void ui_sub_power_refresh_labels(void)
     } else {
         lv_label_set_text(s_power_knob_v_lbl, "-- V");
     }
+
+    ui_sub_power_refresh_hold_label();
 }
 
 static void ui_sub_power_timer_cb(lv_timer_t *timer)
@@ -1504,10 +1547,26 @@ static void ui_sub_power_leave(void)
 
 static void ui_sub_power_enter(void)
 {
+    haptics_apply_menu_detents(0, (int32_t)BOARD_PWR_HOLD_MODE_COUNT);
+    ui_nav_force_position(0);
     ui_sub_power_refresh_labels();
     if (s_power_timer == NULL) {
         s_power_timer = lv_timer_create(ui_sub_power_timer_cb, 500, NULL);
     }
+}
+
+void ui_screen_sub_power_on_encoder(int32_t delta)
+{
+    if (delta == 0 || ui_screens_current() != UI_SCR_POWER) {
+        return;
+    }
+    int32_t cnt = (int32_t)BOARD_PWR_HOLD_MODE_COUNT;
+    int32_t next = ((int32_t)board_power_get_hold_mode() + delta) % cnt;
+    if (next < 0) {
+        next += cnt;
+    }
+    board_power_set_hold_mode((board_power_hold_mode_t)next, true);
+    ui_sub_power_refresh_hold_label();
 }
 
 void ui_screen_sub_power_on_press(void)
@@ -1530,6 +1589,146 @@ static lv_obj_t *ui_sub_power_add_line(lv_obj_t *parent, const char *text, int y
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, y_ofs);
     return lbl;
+}
+
+/* ========== Version 屏：旋钮固件 + 键盘固件（UART 0x87）上下滚动查看，按下退出 ========== */
+
+static lv_obj_t *ui_sub_version_add_card(lv_obj_t *parent, const char *title, uint32_t accent_hex,
+                                         const lv_font_t *val_font, const char *init_val)
+{
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_set_width(card, 166);
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x0E1726), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x1E293B), LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(card, 4, LV_PART_MAIN);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hdr = lv_label_create(card);
+    lv_obj_set_width(hdr, 148);
+    lv_label_set_long_mode(hdr, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(hdr, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hdr, lv_color_hex(accent_hex), LV_PART_MAIN);
+    lv_label_set_text(hdr, title);
+
+    lv_obj_t *val = lv_label_create(card);
+    lv_obj_set_width(val, 148);
+    lv_label_set_long_mode(val, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(val, val_font, LV_PART_MAIN);
+    lv_obj_set_style_text_color(val, lv_color_white(), LV_PART_MAIN);
+    lv_label_set_text(val, init_val);
+    return val;
+}
+
+static void ui_sub_version_refresh_labels(void)
+{
+    if (s_version_knob_lbl == NULL || s_version_kb_lbl == NULL ||
+        s_version_link_lbl == NULL || s_version_sdk_lbl == NULL) {
+        return;
+    }
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+    lv_label_set_text(s_version_knob_lbl,
+                      (desc && desc->version[0]) ? desc->version : "--");
+
+    if (s_kb_fw_valid && s_kb_fw_ver[0] != '\0') {
+        lv_label_set_text(s_version_kb_lbl, s_kb_fw_ver);
+        lv_obj_set_style_text_color(s_version_kb_lbl, lv_color_white(), LV_PART_MAIN);
+
+        const char *hw_str = (s_kb_hw_ver == 1) ? "Modded V1" : "Original";
+        const char *link_str = s_kb_hdx_mode ? "串口: 连接 (RF)" : "串口: 连接";
+        lv_label_set_text_fmt(s_version_link_lbl, "%s\nHW: %s\nMCU: ESP32-S3", link_str, hw_str);
+    } else {
+        lv_label_set_text(s_version_kb_lbl, "Waiting UART...");
+        lv_obj_set_style_text_color(s_version_kb_lbl, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+        lv_label_set_text(s_version_link_lbl, "串口: 未连接\nHW: --\nMCU: ESP32-S3");
+    }
+
+    if (desc != NULL) {
+        lv_label_set_text_fmt(s_version_sdk_lbl, "IDF %s\n%s %s",
+                              desc->idf_ver, desc->date, desc->time);
+    }
+}
+
+static void ui_sub_version_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    ui_sub_version_refresh_labels();
+}
+
+static void ui_sub_version_leave(void)
+{
+    if (s_version_timer != NULL) {
+        lv_timer_del(s_version_timer);
+        s_version_timer = NULL;
+    }
+}
+
+static void ui_sub_version_enter(void)
+{
+    s_version_enter_tick = lv_tick_get();
+    s_version_scroll_y = 0;
+    /* 使用原版 10° 无限多档棘轮手感滚动版本页（每格滚动 18px） */
+    haptics_set_profile(0);
+    ui_sub_version_refresh_labels();
+    if (s_version_scroll != NULL) {
+        lv_obj_update_layout(s_version_scroll);
+        lv_obj_scroll_to_y(s_version_scroll, 0, LV_ANIM_OFF);
+    }
+    if (s_version_timer == NULL) {
+        s_version_timer = lv_timer_create(ui_sub_version_timer_cb, 500, NULL);
+    }
+}
+
+void ui_screen_sub_on_keyboard_fw(uint8_t hw_version, const char *version)
+{
+    ui_screen_sub_ensure_init();
+    s_kb_hdx_mode = (hw_version & 0x80u) != 0;
+    s_kb_hw_ver = (uint8_t)(hw_version & 0x7Fu);
+    if (version != NULL && version[0] != '\0') {
+        strncpy(s_kb_fw_ver, version, sizeof(s_kb_fw_ver) - 1);
+        s_kb_fw_ver[sizeof(s_kb_fw_ver) - 1] = '\0';
+        s_kb_fw_valid = true;
+    }
+}
+
+void ui_screen_sub_version_on_encoder(int32_t delta)
+{
+    if (delta == 0 || ui_screens_current() != UI_SCR_VERSION || s_version_scroll == NULL) {
+        return;
+    }
+
+    lv_obj_update_layout(s_version_scroll);
+    lv_coord_t cur_y = lv_obj_get_scroll_y(s_version_scroll);
+    lv_coord_t rem_bottom = lv_obj_get_scroll_bottom(s_version_scroll);
+    int32_t max_y = (int32_t)cur_y + (int32_t)rem_bottom;
+    if (max_y < 0) {
+        max_y = 0;
+    }
+
+    int32_t next_y = (int32_t)s_version_scroll_y + delta * 16;
+    if (next_y < 0) {
+        next_y = 0;
+    } else if (next_y > max_y) {
+        next_y = max_y;
+    }
+    s_version_scroll_y = (lv_coord_t)next_y;
+    lv_obj_scroll_to_y(s_version_scroll, s_version_scroll_y, LV_ANIM_OFF);
+}
+
+void ui_screen_sub_version_on_press(void)
+{
+    if (lv_tick_elaps(s_version_enter_tick) < 120) {
+        return;
+    }
+    ui_screens_set_menu_return_idx(kMenuIdxVersion);
+    ui_screens_show_menu();
+    ui_screens_arm_menu_input_guard(400);
 }
 
 static void ui_screen_sub_build(void)
@@ -1677,11 +1876,27 @@ static void ui_screen_sub_build(void)
     lv_obj_set_style_pad_all(s_power, 0, LV_PART_MAIN);
     lv_obj_add_flag(s_power, LV_OBJ_FLAG_HIDDEN);
 
-    ui_sub_power_add_line(s_power, "Keyboard", -72);
-    s_power_kb_v_lbl = ui_sub_power_add_line(s_power, "-- V", -44);
-    s_power_kb_i_lbl = ui_sub_power_add_line(s_power, "-- A", -16);
-    ui_sub_power_add_line(s_power, "Knob", 24);
-    s_power_knob_v_lbl = ui_sub_power_add_line(s_power, "-- V", 52);
+    lv_obj_t *kb_hdr = ui_sub_power_add_line(s_power, "Keyboard", -82);
+    lv_obj_set_style_text_font(kb_hdr, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(kb_hdr, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+    s_power_kb_v_lbl = ui_sub_power_add_line(s_power, "-- V", -58);
+    s_power_kb_i_lbl = ui_sub_power_add_line(s_power, "-- A", -32);
+
+    lv_obj_t *knob_hdr = ui_sub_power_add_line(s_power, "Knob", 2);
+    lv_obj_set_style_text_font(knob_hdr, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(knob_hdr, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+    s_power_knob_v_lbl = ui_sub_power_add_line(s_power, "-- V", 26);
+
+    s_power_hold_lbl = lv_label_create(s_power);
+    lv_obj_set_style_text_font(s_power_hold_lbl, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_align(s_power_hold_lbl, LV_ALIGN_CENTER, 0, 62);
+    ui_sub_power_refresh_hold_label();
+
+    s_power_hint_lbl = lv_label_create(s_power);
+    lv_label_set_text(s_power_hint_lbl, "旋转切换");
+    lv_obj_set_style_text_font(s_power_hint_lbl, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_power_hint_lbl, lv_color_hex(0x64748B), LV_PART_MAIN);
+    lv_obj_align(s_power_hint_lbl, LV_ALIGN_CENTER, 0, 84);
 
     s_strain_cal = lv_obj_create(lv_scr_act());
     lv_obj_set_size(s_strain_cal, 240, 240);
@@ -1717,6 +1932,44 @@ static void ui_screen_sub_build(void)
     lv_obj_set_style_arc_color(s_strain_cal_countdown_arc, lv_color_white(), LV_PART_INDICATOR);
     lv_obj_remove_style(s_strain_cal_countdown_arc, NULL, LV_PART_KNOB);
     lv_obj_add_flag(s_strain_cal_countdown_arc, LV_OBJ_FLAG_HIDDEN);
+
+    s_version = ui_sub_create_panel();
+    s_version_scroll = lv_obj_create(s_version);
+    lv_obj_set_size(s_version_scroll, 182, 152);
+    lv_obj_align(s_version_scroll, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_opa(s_version_scroll, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_version_scroll, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(s_version_scroll, 4, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(s_version_scroll, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_left(s_version_scroll, 4, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(s_version_scroll, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_version_scroll, 8, LV_PART_MAIN);
+    lv_obj_set_flex_flow(s_version_scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_version_scroll, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scroll_dir(s_version_scroll, LV_DIR_VER);
+    lv_obj_add_flag(s_version_scroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(s_version_scroll, LV_SCROLLBAR_MODE_ON);
+    lv_obj_set_style_bg_color(s_version_scroll, lv_color_hex(0x38BDF8), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(s_version_scroll, LV_OPA_70, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(s_version_scroll, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(s_version_scroll, 2, LV_PART_SCROLLBAR);
+
+    s_version_knob_lbl = ui_sub_version_add_card(
+        s_version_scroll, "旋钮 Knob FW", 0x38BDF8, &lv_font_montserrat_14, "--");
+    s_version_kb_lbl = ui_sub_version_add_card(
+        s_version_scroll, "键盘 Keyboard FW", 0x34D399, &lv_font_montserrat_14, "Waiting UART...");
+    s_version_link_lbl = ui_sub_version_add_card(
+        s_version_scroll, "串口 UART & HW", 0xFBBF24, UI_FONT_MENU_CAPTION, "串口: 未连接");
+    s_version_sdk_lbl = ui_sub_version_add_card(
+        s_version_scroll, "ESP-IDF & Build", 0xA78BFA, &lv_font_montserrat_14, "--");
+
+    lv_obj_t *ver_hint = lv_label_create(s_version);
+    lv_label_set_text(ver_hint, "按压 → 主菜单");
+    lv_obj_set_style_text_font(ver_hint, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ver_hint, lv_color_hex(0x64748B), LV_PART_MAIN);
+    lv_obj_align(ver_hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+    ui_sub_version_refresh_labels();
 
     ESP_LOGI(TAG, "Sub-screens ready");
 }
@@ -1830,6 +2083,12 @@ void ui_screen_sub_bind_nav(ui_screen_t screen)
         ui_nav_sync_position();
         lv_group_set_wrap(lv_group_get_default(), false);
         break;
+    case UI_SCR_VERSION:
+        ui_nav_clear_group();
+        ui_sub_version_enter();
+        ui_nav_sync_position();
+        lv_group_set_wrap(lv_group_get_default(), false);
+        break;
     default:
         break;
     }
@@ -1858,6 +2117,10 @@ void ui_screen_sub_hide_all(void)
     ui_sub_power_leave();
     lv_obj_add_flag(s_power, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_strain_cal, LV_OBJ_FLAG_HIDDEN);
+    ui_sub_version_leave();
+    if (s_version != NULL) {
+        lv_obj_add_flag(s_version, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 lv_obj_t *ui_screen_sub_get_panel(ui_screen_t screen)
@@ -1880,6 +2143,8 @@ lv_obj_t *ui_screen_sub_get_panel(ui_screen_t screen)
         return s_power;
     case UI_SCR_STRAIN_CAL:
         return s_strain_cal;
+    case UI_SCR_VERSION:
+        return s_version;
     default:
         return NULL;
     }

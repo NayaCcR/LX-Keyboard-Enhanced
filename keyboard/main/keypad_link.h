@@ -11,6 +11,7 @@ typedef void (*keypad_link_submit_t)(const lx_key_report_t *report);
 
 esp_err_t keypad_link_start(keypad_link_submit_t submit);
 bool keypad_link_attached(void);
+uint32_t keypad_link_attach_epoch(void);
 
 /* 大键盘 → 小键盘灯效同步。mode 为主键盘灯效编号(0..14)，h/s/v/speed 直接透传。
  * 未吸附或尚未启动时自动缓存，热插拔吸附后自动补发。 */

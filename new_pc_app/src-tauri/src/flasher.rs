@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use espflash::connection::{Connection, ResetAfterOperation, ResetBeforeOperation};
 use espflash::flasher::Flasher;
@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use crate::device::{LX_KEYBOARD_PID, LX_RECEIVER_PID, LX_USB_VID};
-use crate::firmware_repo::{parse_esp32s3_app_at, parse_merged_esp32s3_app, TargetBoard};
+use crate::firmware_repo::{
+    parse_esp32s3_app_at, parse_merged_esp32s3_app, supported_chip_label, TargetBoard,
+};
+
+const LX_KEYPAD_HID_PID: u16 = 0x8A01;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,23 +93,42 @@ pub struct FlashJobResult {
 }
 
 fn classify_usb_bridge(vid: u16, pid: u16, product: Option<&str>) -> (String, bool, bool) {
-    // 1. Product TinyUSB runtime CDC ports (NOT ROM download ports!)
-    if vid == LX_USB_VID && (pid == LX_KEYBOARD_PID || pid == LX_RECEIVER_PID) {
+    // 1. Product TinyUSB runtime CDC/HID ports (NOT ROM download ports!)
+    if vid == LX_USB_VID
+        && (pid == LX_KEYBOARD_PID || pid == LX_RECEIVER_PID || pid == LX_KEYPAD_HID_PID)
+    {
         let role = if pid == LX_KEYBOARD_PID {
             "键盘产品运行口 (非烧录口)"
-        } else {
+        } else if pid == LX_RECEIVER_PID {
             "接收器产品运行口 (非烧录口)"
+        } else {
+            "小键盘 HID 运行口 (非烧录口)"
         };
         return (role.to_string(), false, true);
     }
 
-    // 2. Espressif Native USB-Serial/JTAG or ROM Download Mode
+    // 2. Espressif Native USB-Serial/JTAG or ROM Download Mode (ESP32-S3 / ESP32-P4 / ESP32-C6)
     if vid == 0x303A && (pid == 0x1001 || pid == 0x0001 || pid == 0x1002) {
-        return ("ESP32-S3 原生 USB 下载口".to_string(), true, false);
+        return ("ESP 原生 USB-JTAG / ROM 下载口".to_string(), true, false);
     }
 
     // 3. WCH CH340 / CH342 / CH343 (standard UART download bridge on LX Keyboard!)
     if vid == 0x1A86 {
+        let upper = product.unwrap_or_default().to_ascii_uppercase();
+        if upper.contains("SERIAL-A") || upper.contains("SERIAL A") {
+            return (
+                "CH342 SERIAL-A（一般用于烧录键盘）".to_string(),
+                true,
+                false,
+            );
+        }
+        if upper.contains("SERIAL-B") || upper.contains("SERIAL B") {
+            return (
+                "CH342 SERIAL-B（一般用于烧录旋钮）".to_string(),
+                true,
+                false,
+            );
+        }
         let label = match pid {
             0x55D2 => "CH342 USB 双串口下载器",
             0x55D3 => "CH343 高速 UART 下载器",
@@ -194,9 +217,13 @@ fn resolve_port_usb_info(requested_port: &str) -> Result<UsbPortInfo, String> {
         .ok_or_else(|| format!("未找到串口 {requested_port}，请确认下载线已连接并重新刷新串口。"))?;
 
     if let SerialPortType::UsbPort(usb) = found.port_type {
-        if usb.vid == LX_USB_VID && (usb.pid == LX_KEYBOARD_PID || usb.pid == LX_RECEIVER_PID) {
+        if usb.vid == LX_USB_VID
+            && (usb.pid == LX_KEYBOARD_PID
+                || usb.pid == LX_RECEIVER_PID
+                || usb.pid == LX_KEYPAD_HID_PID)
+        {
             return Err(format!(
-                "{requested_port} 是蓝星设备的产品 USB 运行配置口（TinyUSB CDC），不是硬件烧录口！请连接键盘独立烧录口（CH342/CH343/UART），或将接收器按住 BOOT 进入下载模式后再选择对应端口。"
+                "{requested_port} 是蓝星设备的产品 USB 运行口（TinyUSB CDC/HID），不是硬件烧录口！请连接独立烧录口（CH342/CH343/UART），或按住 BOOT 进入下载模式后再选择对应端口。"
             ));
         }
         Ok(usb)
@@ -211,11 +238,35 @@ fn resolve_port_usb_info(requested_port: &str) -> Result<UsbPortInfo, String> {
     }
 }
 
-fn open_esp32s3_flasher(
+fn target_espflash_chip(board: TargetBoard) -> Chip {
+    match board {
+        TargetBoard::Keyboard | TargetBoard::Knob | TargetBoard::Receiver => Chip::Esp32s3,
+        TargetBoard::Keypad => Chip::Esp32p4,
+        TargetBoard::KeypadC6 => Chip::Esp32c6,
+    }
+}
+
+fn format_chip_name(chip: Chip) -> &'static str {
+    match chip {
+        Chip::Esp32s3 => "ESP32-S3",
+        Chip::Esp32p4 => "ESP32-P4",
+        Chip::Esp32c6 => "ESP32-C6",
+        Chip::Esp32 => "ESP32",
+        Chip::Esp32c2 => "ESP32-C2",
+        Chip::Esp32c3 => "ESP32-C3",
+        Chip::Esp32c5 => "ESP32-C5",
+        Chip::Esp32h2 => "ESP32-H2",
+        Chip::Esp32s2 => "ESP32-S2",
+        _ => "ESP32",
+    }
+}
+
+fn open_esp_flasher(
     port_name: &str,
     manual_boot_mode: bool,
     verify: bool,
     skip: bool,
+    expected_chip: Option<Chip>,
     target_baud: Option<u32>,
 ) -> Result<Flasher, String> {
     let usb_info = resolve_port_usb_info(port_name)?;
@@ -236,17 +287,20 @@ fn open_esp32s3_flasher(
     };
 
     let connection = Connection::new(serial, usb_info, after, before, 115_200);
+    let chip_hint = expected_chip
+        .map(format_chip_name)
+        .unwrap_or("ESP32-S3 / P4 / C6");
     Flasher::connect(
         connection,
         true,
         verify,
         skip,
-        Some(Chip::Esp32s3),
+        expected_chip,
         target_baud,
     )
     .map_err(|e| {
         format!(
-            "连接 ESP32-S3 引导加载器失败：{e}。请确认：(1) 选对了下载口（CH342/UART 或已进 BOOT 模式的原生口）；(2) 键盘电源已开启；(3) 若无自动下载电路请勾选「手动 BOOT 模式」后按住 BOOT 复位再试。"
+            "连接 {chip_hint} 引导加载器失败：{e}。请确认：(1) 选对了下载口（CH342/UART 或已进 BOOT 模式的原生口）；(2) 设备电源已开启；(3) 若无自动下载电路请勾选「手动 BOOT 模式」后按住 BOOT 复位再试。"
         )
     })
 }
@@ -262,11 +316,12 @@ fn inspect_security_flags(flasher: &mut Flasher) -> (bool, bool) {
 }
 
 pub fn probe_flash_chip(port: String, manual_boot_mode: bool) -> Result<ProbedChipInfo, String> {
-    let mut flasher = open_esp32s3_flasher(&port, manual_boot_mode, false, false, None)?;
+    let mut flasher = open_esp_flasher(&port, manual_boot_mode, false, false, None, None)?;
+    let chip_name = format_chip_name(flasher.chip()).to_string();
     let (secure_boot_enabled, flash_encryption_enabled) = inspect_security_flags(&mut flasher);
     let info = flasher
         .device_info()
-        .map_err(|e| format!("读取 ESP32-S3 芯片信息失败：{e}"))?;
+        .map_err(|e| format!("读取 {chip_name} 芯片信息失败：{e}"))?;
 
     let revision = info
         .revision
@@ -275,7 +330,7 @@ pub fn probe_flash_chip(port: String, manual_boot_mode: bool) -> Result<ProbedCh
 
     Ok(ProbedChipInfo {
         port,
-        chip: "ESP32-S3".to_string(),
+        chip: chip_name,
         revision,
         flash_size_label: info.flash_size.to_string(),
         flash_size_bytes: info.flash_size.size(),
@@ -339,10 +394,20 @@ pub fn validate_segments_before_flash(
         };
 
         if let Some(meta) = app_meta {
+            if meta.chip_id != target_board.expected_chip_id() {
+                return Err(format!(
+                    "安全拦截：固件 {} 的目标芯片为 {} (0x{:04X})，与当前选择的【{}】所需芯片 {} 不匹配！严禁跨芯片互刷。",
+                    seg.file_name,
+                    supported_chip_label(meta.chip_id).unwrap_or("未知"),
+                    meta.chip_id,
+                    target_board.label(),
+                    target_board.chip_label()
+                ));
+            }
             if let Some(detected_board) = meta.board {
                 if detected_board != target_board {
                     return Err(format!(
-                        "安全拦截：固件 {} 属于【{}】（工程 {}），与您当前选择的目标设备【{}】不匹配！三端硬件引脚不同，不可互刷。",
+                        "安全拦截：固件 {} 属于【{}】（工程 {}），与您当前选择的目标设备【{}】不匹配！硬件引脚不同，不可互刷。",
                         seg.file_name,
                         detected_board.label(),
                         meta.project_name,
@@ -370,11 +435,13 @@ pub fn validate_segments_before_flash(
         prev_end = start + (data.len() as u64);
     }
 
-    // Never allow `erase_all_first` when only upgrading app at 0x10000 without bootloader at 0x0!
-    let has_bootloader_at_zero = loaded.iter().any(|(off, _, _)| *off == 0);
-    if erase_all_first && !has_bootloader_at_zero {
+    // Never allow `erase_all_first` when only upgrading app at 0x10000 without bootloader (0x0 on S3/C6, 0x2000 or 0x0 on P4)!
+    let has_bootloader = loaded.iter().any(|(off, _, _)| {
+        *off == 0 || (target_board == TargetBoard::Keypad && *off == 0x2000)
+    });
+    if erase_all_first && !has_bootloader {
         return Err(
-            "安全拦截：当前仅包含主程序升级分区（不包含 0x0 引导程序），禁止执行整片擦除，否则设备将无法启动！"
+            "安全拦截：当前仅包含主程序升级分区（不包含引导程序 bootloader），禁止执行整片擦除，否则设备将无法启动！"
                 .to_string(),
         );
     }
@@ -386,11 +453,14 @@ struct TauriFlashProgress<'a> {
     app: &'a AppHandle,
     segment_index: usize,
     segment_count: usize,
+    segment_names: Vec<String>,
     addr: u32,
     segment_total: usize,
     bytes_before_segment: u64,
     grand_total_bytes: u64,
     last_emitted_pct: u8,
+    last_logged_bucket: usize,
+    seg_started_at: Instant,
 }
 
 impl ProgressCallbacks for TauriFlashProgress<'_> {
@@ -398,6 +468,13 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
         self.addr = addr;
         self.segment_total = total.max(1);
         self.last_emitted_pct = 255;
+        self.last_logged_bucket = 0;
+        self.seg_started_at = Instant::now();
+        let seg_name = self
+            .segment_names
+            .get(self.segment_index)
+            .cloned()
+            .unwrap_or_else(|| format!("segment_{}.bin", self.segment_index + 1));
         let pct = ((self.bytes_before_segment * 100) / self.grand_total_bytes.max(1)).min(99) as u8;
         let _ = self.app.emit(
             "lx://firmware-flash-progress",
@@ -406,17 +483,18 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
                 overall_percent: pct,
                 segment_index: self.segment_index + 1,
                 segment_count: self.segment_count,
-                current_addr_hex: format!("0x{addr:X}"),
+                current_addr_hex: format!("0x{addr:08x}"),
                 message: format!(
-                    "正在写入分区 {}/{} (0x{addr:X}，共 {} KB)…",
+                    "Writing {seg_name} ({}/{}) @ 0x{addr:08x} ({:.1} KB)…",
                     self.segment_index + 1,
                     self.segment_count,
-                    total / 1024
+                    total as f64 / 1024.0
                 ),
                 log_line: Some(format!(
-                    "[WRITE] 开始写入分区 #{}/{} -> 0x{addr:08X} ({total} bytes)",
+                    "Flashing [{}/{}] {} -> 0x{addr:08x} ({total} bytes)\nWriting at 0x{addr:08x}... (0 %)",
                     self.segment_index + 1,
-                    self.segment_count
+                    self.segment_count,
+                    seg_name
                 )),
             },
         );
@@ -425,9 +503,30 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
     fn update(&mut self, current: usize) {
         let done = self.bytes_before_segment + (current as u64);
         let pct = ((done * 100) / self.grand_total_bytes.max(1)).min(99) as u8;
-        if pct != self.last_emitted_pct {
+        let seg_pct = ((current * 100) / self.segment_total).min(100);
+        // Emit an esptool-style `Writing at 0x... (XX %)` line every 5% (or on 100% of segment)
+        let bucket = if current >= self.segment_total {
+            20
+        } else {
+            seg_pct / 5
+        };
+        let should_log = bucket > self.last_logged_bucket;
+        if should_log {
+            self.last_logged_bucket = bucket;
+        }
+
+        if pct != self.last_emitted_pct || should_log {
             self.last_emitted_pct = pct;
-            let seg_pct = ((current * 100) / self.segment_total).min(100);
+            let cur_addr = self.addr.saturating_add(current as u32);
+            let log_line = if should_log {
+                Some(format!(
+                    "Writing at 0x{cur_addr:08x}... ({seg_pct:3} %)  [{:.1} / {:.1} KB]",
+                    current as f64 / 1024.0,
+                    self.segment_total as f64 / 1024.0
+                ))
+            } else {
+                None
+            };
             let _ = self.app.emit(
                 "lx://firmware-flash-progress",
                 FlashProgressEvent {
@@ -435,15 +534,13 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
                     overall_percent: pct,
                     segment_index: self.segment_index + 1,
                     segment_count: self.segment_count,
-                    current_addr_hex: format!("0x{:X}", self.addr),
+                    current_addr_hex: format!("0x{cur_addr:08x}"),
                     message: format!(
-                        "写入分区 {}/{} (0x{:X})：{}%",
+                        "Writing at 0x{cur_addr:08x}... ({seg_pct}%) [分区 {}/{}]",
                         self.segment_index + 1,
-                        self.segment_count,
-                        self.addr,
-                        seg_pct
+                        self.segment_count
                     ),
-                    log_line: None,
+                    log_line,
                 },
             );
         }
@@ -459,9 +556,12 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
                 overall_percent: pct,
                 segment_index: self.segment_index + 1,
                 segment_count: self.segment_count,
-                current_addr_hex: format!("0x{:X}", self.addr),
-                message: format!("正在执行 Flash MD5 读回校验 (0x{:X})…", self.addr),
-                log_line: Some(format!("[VERIFY] 正在校验 0x{:08X} MD5 摘要…", self.addr)),
+                current_addr_hex: format!("0x{:08x}", self.addr),
+                message: format!("Verifying MD5 hash @ 0x{:08x}…", self.addr),
+                log_line: Some(format!(
+                    "Verifying flash MD5 at 0x{:08x} ({} bytes)...",
+                    self.addr, self.segment_total
+                )),
             },
         );
     }
@@ -469,13 +569,18 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
     fn finish(&mut self, skipped: bool) {
         self.bytes_before_segment += self.segment_total as u64;
         let pct = ((self.bytes_before_segment * 100) / self.grand_total_bytes.max(1)).min(99) as u8;
+        let elapsed = self.seg_started_at.elapsed().as_secs_f64().max(0.01);
+        let kbps = (self.segment_total as f64 * 8.0) / 1000.0 / elapsed;
         let note = if skipped {
             format!(
-                "[SKIP] 0x{:08X} Flash 内容与目标完全一致，已智能跳过重复擦写",
-                self.addr
+                "Skipped {} bytes at 0x{:08x} (Flash MD5 already matches target image).",
+                self.segment_total, self.addr
             )
         } else {
-            format!("[OK] 0x{:08X} 写入与 MD5 校验通过", self.addr)
+            format!(
+                "Wrote {} bytes at 0x{:08x} in {:.1} seconds (effective {:.1} kbit/s)...\nHash of data verified (MD5 OK).",
+                self.segment_total, self.addr, elapsed, kbps
+            )
         };
         let _ = self.app.emit(
             "lx://firmware-flash-progress",
@@ -484,11 +589,11 @@ impl ProgressCallbacks for TauriFlashProgress<'_> {
                 overall_percent: pct,
                 segment_index: (self.segment_index + 1).min(self.segment_count),
                 segment_count: self.segment_count,
-                current_addr_hex: format!("0x{:X}", self.addr),
+                current_addr_hex: format!("0x{:08x}", self.addr),
                 message: if skipped {
-                    format!("分区 0x{:X} 内容未变，已跳过", self.addr)
+                    format!("0x{:08x} MD5 一致，已跳过擦写", self.addr)
                 } else {
-                    format!("分区 0x{:X} 校验完成", self.addr)
+                    format!("0x{:08x} 写入与 MD5 校验完成 ({:.1} kbit/s)", self.addr, kbps)
                 },
                 log_line: Some(note),
             },
@@ -518,6 +623,10 @@ pub fn execute_firmware_flash(
         .max()
         .unwrap_or(0);
 
+    let job_started_at = Instant::now();
+    let expected_chip = target_espflash_chip(input.target_board);
+    let chip_label = input.target_board.chip_label();
+
     let _ = app.emit(
         "lx://firmware-flash-progress",
         FlashProgressEvent {
@@ -527,21 +636,22 @@ pub fn execute_firmware_flash(
             segment_count: prepared.len(),
             current_addr_hex: "0x0".to_string(),
             message: format!(
-                "正在握手连接 {} (波特率 {})…",
+                "Connecting to {} ({chip_label} @ {} bps)…",
                 input.port, input.baud
             ),
             log_line: Some(format!(
-                "[CONNECT] 正在打开 {}，加载 ESP32-S3 Stub 并切换波特率至 {}…",
+                "Serial port {}\nConnecting... (Uploading {chip_label} flasher stub & switching baud to {})",
                 input.port, input.baud
             )),
         },
     );
 
-    let mut flasher = open_esp32s3_flasher(
+    let mut flasher = open_esp_flasher(
         &input.port,
         input.manual_boot_mode,
         true,
         !input.erase_all_first,
+        Some(expected_chip),
         Some(input.baud),
     )?;
 
@@ -568,6 +678,16 @@ pub fn execute_firmware_flash(
         ));
     }
 
+    let rev_label = dev_info
+        .revision
+        .map(|(maj, min)| format!("revision v{maj}.{min}"))
+        .unwrap_or_else(|| "revision unknown".to_string());
+    let features_line = if dev_info.features.is_empty() {
+        "Standard".to_string()
+    } else {
+        dev_info.features.join(", ")
+    };
+
     let _ = app.emit(
         "lx://firmware-flash-progress",
         FlashProgressEvent {
@@ -577,23 +697,21 @@ pub fn execute_firmware_flash(
             segment_count: prepared.len(),
             current_addr_hex: "0x0".to_string(),
             message: format!(
-                "已识别 ESP32-S3 ({} Flash{})",
-                dev_info.flash_size,
-                dev_info
-                    .mac_address
-                    .as_ref()
-                    .map(|m| format!(", MAC {m}"))
-                    .unwrap_or_default()
+                "Chip is {chip_label} ({rev_label}, {} Flash)",
+                dev_info.flash_size
             ),
             log_line: Some(format!(
-                "[CHIP] ESP32-S3 | Flash={} | MAC={}",
-                dev_info.flash_size,
-                dev_info.mac_address.as_deref().unwrap_or("unknown")
+                "Chip is {chip_label} ({rev_label})\nFeatures: {features_line}\nCrystal is {}\nMAC: {}\nStub running... Baud rate changed to {} bps\nAuto-detected Flash size: {}",
+                dev_info.crystal_frequency,
+                dev_info.mac_address.as_deref().unwrap_or("unknown"),
+                input.baud,
+                dev_info.flash_size
             )),
         },
     );
 
     if input.erase_all_first {
+        let erase_started = Instant::now();
         let _ = app.emit(
             "lx://firmware-flash-progress",
             FlashProgressEvent {
@@ -602,22 +720,39 @@ pub fn execute_firmware_flash(
                 segment_index: 0,
                 segment_count: prepared.len(),
                 current_addr_hex: "0x0".to_string(),
-                message: "正在执行整片 Flash 擦除（约需 5～15 秒，请勿断电）…".to_string(),
-                log_line: Some("[ERASE] 正在执行 erase_flash 清空整片 Flash…".to_string()),
+                message: "Erasing entire flash (约需 5～15 秒，请勿断电)…".to_string(),
+                log_line: Some("Erasing flash (this may take a while)...".to_string()),
             },
         );
         flasher
             .erase_flash()
             .map_err(|e| format!("整片擦除 Flash 失败：{e}"))?;
+        let _ = app.emit(
+            "lx://firmware-flash-progress",
+            FlashProgressEvent {
+                phase: "erasing".to_string(),
+                overall_percent: 10,
+                segment_index: 0,
+                segment_count: prepared.len(),
+                current_addr_hex: "0x0".to_string(),
+                message: "Chip erase completed.".to_string(),
+                log_line: Some(format!(
+                    "Chip erase completed successfully in {:.1}s",
+                    erase_started.elapsed().as_secs_f64()
+                )),
+            },
+        );
     }
 
     // Pad any segment whose byte length isn't a multiple of 4 with 0xFF (same as `write_bin_to_flash`)
+    let mut segment_names: Vec<String> = Vec::with_capacity(prepared.len());
     let mut padded_buffers: Vec<(u32, Vec<u8>)> = Vec::with_capacity(prepared.len());
-    for (offset, _name, mut bytes) in prepared {
+    for (offset, name, mut bytes) in prepared {
         if !bytes.len().is_multiple_of(4) {
             let pad = 4 - (bytes.len() % 4);
             bytes.resize(bytes.len() + pad, 0xFF);
         }
+        segment_names.push(name);
         padded_buffers.push((offset, bytes));
     }
 
@@ -633,21 +768,41 @@ pub fn execute_firmware_flash(
         app,
         segment_index: 0,
         segment_count: segments.len(),
+        segment_names,
         addr: 0,
         segment_total: 1,
         bytes_before_segment: 0,
         grand_total_bytes,
         last_emitted_pct: 0,
+        last_logged_bucket: 0,
+        seg_started_at: Instant::now(),
     };
 
     flasher
         .write_bins_to_flash(&segments, &mut progress_tracker)
         .map_err(|e| format!("写入或校验 Flash 失败：{e}"))?;
 
-    let reset_hint = if input.manual_boot_mode {
-        "烧录与校验全部完成！请释放 BOOT/GPIO0 并手动复位（或重新开关电源）启动新固件。"
+    let total_elapsed = job_started_at.elapsed().as_secs_f64();
+    let (reset_hint, reset_log) = if input.manual_boot_mode {
+        (
+            "烧录与 MD5 校验全部完成！请释放 BOOT/GPIO0 并手动复位启动新固件。",
+            format!(
+                "Leaving...\nStaying in bootloader (manual BOOT mode — release BOOT & reset device).\nDone! Flashed {} bytes across {} segment(s) in {:.1}s.",
+                grand_total_bytes,
+                segments.len(),
+                total_elapsed
+            ),
+        )
     } else {
-        "烧录与 MD5 读回校验全部完成，已发送硬件复位指令启动新固件！"
+        (
+            "烧录与 MD5 读回校验全部完成，已通过 RTS 硬复位启动新固件！",
+            format!(
+                "Leaving...\nHard resetting via RTS pin...\nDone! Flashed {} bytes across {} segment(s) in {:.1}s.",
+                grand_total_bytes,
+                segments.len(),
+                total_elapsed
+            ),
+        )
     };
 
     let _ = app.emit(
@@ -659,12 +814,12 @@ pub fn execute_firmware_flash(
             segment_count: segments.len(),
             current_addr_hex: "0x0".to_string(),
             message: reset_hint.to_string(),
-            log_line: Some(format!("[DONE] {reset_hint}")),
+            log_line: Some(reset_log),
         },
     );
 
     Ok(FlashJobResult {
-        chip: "ESP32-S3".to_string(),
+        chip: chip_label.to_string(),
         mac_address: dev_info.mac_address,
         flash_size_label: dev_info.flash_size.to_string(),
         segments_written: segments.len(),
@@ -683,11 +838,21 @@ mod tests {
         assert!(!likely_kb);
         assert!(is_cdc_kb);
 
-        let (label_ch342, likely_ch342, is_cdc_ch342) =
+        let (label_ch342_a, likely_ch342_a, is_cdc_ch342_a) =
             classify_usb_bridge(0x1A86, 0x55D2, Some("USB-Enhanced-SERIAL-A CH342"));
-        assert!(likely_ch342);
-        assert!(!is_cdc_ch342);
-        assert!(label_ch342.contains("CH342"));
+        assert!(likely_ch342_a);
+        assert!(!is_cdc_ch342_a);
+        assert!(label_ch342_a.contains("CH342"));
+        assert!(label_ch342_a.contains("SERIAL-A"));
+        assert!(label_ch342_a.contains("键盘"));
+
+        let (label_ch342_b, likely_ch342_b, is_cdc_ch342_b) =
+            classify_usb_bridge(0x1A86, 0x55D2, Some("USB-Enhanced-SERIAL-B CH342"));
+        assert!(likely_ch342_b);
+        assert!(!is_cdc_ch342_b);
+        assert!(label_ch342_b.contains("CH342"));
+        assert!(label_ch342_b.contains("SERIAL-B"));
+        assert!(label_ch342_b.contains("旋钮"));
 
         let (_, likely_jtag, is_cdc_jtag) =
             classify_usb_bridge(0x303A, 0x1001, Some("USB JTAG/serial debug unit"));

@@ -40,6 +40,10 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
 | `0x46` | `0x47` | `MODE_SET`：设置输入模式与 USB 策略 | USB CDC、BLE v3 | 变更时写 NVS 并重启 |
 | `0x48` | `0x49` | `BLE_STATUS_GET`：BLE 连接/广播/加密状态、活动槽位与 3 槽绑定信息 | USB CDC、BLE v3 | 否 |
 | `0x4A` | `0x4B` | `BLE_ACTION`：重新配对广播、切换槽位、清单个/全部绑定、断开、功率档位、名称 | USB CDC、BLE v3 | 视操作而定（不强制整机重启） |
+| `0x4C` | `0x4D` | `KNOB_GET`：读取智能电机旋钮 4 组自定义按键预设、当前预设与触觉阻尼配置 | USB CDC、BLE v3 | 否 |
+| `0x4E` | `0x4D` | `KNOB_SET`：原子保存智能电机旋钮 4 组自定义按键预设并同步给旋钮 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x50` | `0x51` | `KNOB_ACTION`：上位机驱动 FOC 电机步进/角度旋转、触觉脉冲、虚拟按压、预设切换与应变片按压阈值/防抖/去皮调参 | USB CDC、BLE v3 | 预设切换与应变片 `save_nvs=1` 写 NVS |
+| `0x52` | `0x53` | `KNOB_TELEM_GET`：读取旋钮实时 `0.1°` 磁编码器轴角、档位计数、在线状态与应变片实时压力遥测 | USB CDC、BLE v3 | 否 |
 | 任意未知 | `0x7F` | `ERROR_REPLY`：`[status=3(UNSUPPORTED), orig_type]` | USB CDC、BLE v3 | 否 |
 
 既有 v2 接口继续保留：配网（`14/15`）、小智激活（`16/17`）、自定义键（`18/19`）、灯光（`20/21`）、电源策略（`22/23`）、电脑负载/音乐/频谱（`9`、`12/13` op33/34/35）。
@@ -66,6 +70,7 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
     - `bit7 (0x0080)`：`CAP_LIGHTING` 支持 v2 LIGHTING 20/21
     - `bit8 (0x0100)`：`CAP_POWER_POLICY` 支持 v2 POWER 22/23
     - `bit9 (0x0200)`：`CAP_CUSTOM_KEYS` 支持 v2 CUSTOM_KEYS 18/19
+    - `bit10 (0x0400)`：`CAP_KNOB_CTRL` 支持 v3 智能电机旋钮远程旋转与自定义按键映射（`0x4C..0x51`）
   - `[10..15]` `device_mac`（6 字节 Wi-Fi STA MAC）
   - `[16..17]` `max_payload`（`uint16 LE`，`234`）
   - `[18]` `fw_ver_len`（UTF-8 版本字符串字节数）
@@ -82,12 +87,12 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
   - `[4]` `saved_usb_policy`：NVS 已保存 USB 策略
   - `[5]` `usb_role`：`0=DEVICE`、`1=HOST`
   - `[6]` `usb_flags`：`bit0=usb_mounted`、`bit1=usb_hid_enabled`、`bit2=usb_cdc_active`、`bit3=usb_host_mouse_connected`
-  - `[7]` `link_flags`：`bit0=ble_connected`、`bit1=ble_encrypted`、`bit2=ble_advertising`、`bit3=wifi_receiver_online`、`bit4=espnow_receiver_online`、`bit5=sle_active`、`bit6=switching_or_rebooting`
+  - `[7]` `link_flags`：`bit0=ble_connected`、`bit1=ble_encrypted`、`bit2=ble_advertising`、`bit3=wifi_receiver_online`、`bit4=espnow_receiver_online`、`bit5=sle_active`、`bit6=switching_or_rebooting`、`bit7=keypad_attached`
   - `[8]` `ble_active_slot`（`0..2`）
   - `[9]` `ble_bond_count`（`0..3`）
   - `[10..13]` `uptime_ms`（`uint32 LE`）
   - `[14]` `voice_flags`：`bit0=voice_compiled_in`、`bit1=voice_active`
-  - `[15]` `reserved`（`0`）
+  - `[15]` `power_flags`：`bit0=lights_off_dark`、`bit1=pseudo_off_standby`
 
 ### 4.3 `0x44 BATTERY_GET` -> `0x45 BATTERY_REPLY`
 
@@ -141,6 +146,21 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
   - `op=6` `SET_POWER_MODE`：`[6, mode]`（`0=auto`、`1=high`、`2=low`；写 NVS，BLE 运行中立即生效）
   - `op=7` `SET_NAME`：`[7, name_bytes...]`（1..24 字节无 NUL UTF-8；写 NVS，BLE 运行中更新 GAP 名称与广播）
 - 响应（4 字节）：`[status, op, active_slot, bond_count]`。
+
+### 4.7 `0x50 KNOB_ACTION` -> `0x51 KNOB_ACTION_REPLY` 与 `0x52 KNOB_TELEM_GET` -> `0x53 KNOB_TELEM_REPLY`
+
+- `0x50 KNOB_ACTION` 请求：`[op, a0, a1, a2]`
+  - `op=1` 步进旋转（`a0=int8 -32..32`, `a1=bit0:trigger_action`）
+  - `op=2` 角度旋转（`a0..a1=int16 LE -720..720`, `a2=bit0:trigger_action`）
+  - `op=3` 触觉脉冲（`a0=1..3`）
+  - `op=4` 虚拟按压（`a0=1` 短按、`2` 长按返回）
+  - `op=5` 切换预设与自定义模式（`a0=0..3/0xFF`, `a1=0/1/0xFF`）
+  - `op=6` 实时阻尼手感预览（`a0=0..10`）
+  - `op=7` 应变片灵敏度与空载去皮调参（`a0=press_pct` `0` 保持或 `15..160`%，`a1=debounce_ms` `0` 保持或 `40..240` ms，`a2=bit0:save_nvs | bit1:tare_zero`）
+  - `op=8` 1:1 实时绝对角度伺服跟随（`a0..a1=uint16 LE decideg 0..3599` 即 `0.0°..359.9°`，`a2=bit0:emit_detents | bit1:release`）
+- `0x53 KNOB_TELEM_REPLY` 响应（15 字节，前 10 字节向下兼容）：
+  - `[0]` `status`、`[1]` `uart_online`、`[2]` `knob_mode`、`[3]` `pressed`、`[4]` `active_preset`、`[5]` `custom_enabled`、`[6..7]` `angle_decideg` (`int16 LE`)、`[8..9]` `position` (`int16 LE`)
+  - `[10]` `strain_press_pct` (`15..160`, 旧固件为 `0`)、`[11]` `strain_debounce_ms` (`40..240`)、`[12]` `strain_live_load_pct` (`0..250`)、`[13..14]` `strain_span_div16` (`uint16 LE`, 原始 HX711 跨度 `/ 16`)
 
 ## 5. BLE GATT 扩展
 
