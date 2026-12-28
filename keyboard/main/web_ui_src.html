@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>LX Keyboard · Web 控制台</title>
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--bd:#233046;--fg:#e6edf7;--mut:#8b9bb4;--ac:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#f87171}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:9;background:rgba(11,15,23,.9);backdrop-filter:blur(10px);border-bottom:1px solid var(--bd);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px}.dot{width:9px;height:9px;border-radius:50%;background:var(--mut)}.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+nav{display:flex;gap:6px;flex-wrap:wrap}nav button{background:transparent;color:var(--mut);border:1px solid transparent;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:600}
+nav button.act{background:rgba(56,189,248,.14);color:var(--ac);border-color:rgba(56,189,248,.35)}
+main{max-width:1040px;margin:0 auto;padding:16px;display:grid;gap:14px}
+.pane{display:none;gap:14px}.pane.act{display:grid}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px}
+.card h3{margin:0 0 10px;font-size:14px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between}
+.stat{font-size:22px;font-weight:700;margin:2px 0}.sub{font-size:12px;color:var(--mut)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+label{font-size:12px;color:var(--mut);display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px}
+input,select,textarea{background:#0d131d;color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:7px 9px;font:inherit}
+input[type=range]{padding:0;accent-color:var(--ac)}input[type=color]{padding:2px;height:34px;cursor:pointer}
+.btn{background:var(--ac);color:#06131f;border:0;border-radius:8px;padding:7px 14px;font-weight:700;cursor:pointer}
+.btn.sec{background:#1e293b;color:var(--fg);border:1px solid var(--bd)}.btn.ok{background:var(--ok);color:#042016}.btn.err{background:var(--err);color:#200505}
+.pills{display:flex;gap:6px;flex-wrap:wrap}.pill{background:#182234;color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:6px 11px;cursor:pointer;font-size:12px;font-weight:600}
+.pill.on{background:rgba(56,189,248,.18);border-color:var(--ac);color:var(--ac)}
+.kb{display:flex;flex-direction:column;gap:4px;overflow-x:auto;padding-bottom:6px}
+.krow{display:flex;gap:4px;min-width:740px}
+.key{height:40px;background:#182234;border:1px solid #2b3b56;border-radius:6px;color:var(--fg);font-size:11px;font-weight:600;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2px;transition:.12s}
+.key:hover{border-color:var(--ac)}.key.sel{border-color:var(--ac);background:rgba(56,189,248,.22);box-shadow:0 0 0 2px rgba(56,189,248,.25)}
+.key.mod{background:#1c2538;color:#93c5fd}.key small{font-size:9px;color:var(--mut)}
+.sp{flex-shrink:0}
+pre{background:#090d14;border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-size:12px;max-height:280px;margin:6px 0}
+.toast{position:fixed;bottom:16px;right:16px;background:#1e293b;border:1px solid var(--ac);color:var(--fg);padding:9px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:99}
+.toast.show{opacity:1}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span id="wsDot" class="dot"></span><span>LX Keyboard</span><span id="verTag" class="sub"></span></div>
+  <nav>
+    <button class="act" data-tab="dash">总览与遥控</button>
+    <button data-tab="km">80 键改键与宏</button>
+    <button data-tab="ntf">通知与 MQTT</button>
+    <button data-tab="ota">无线 OTA</button>
+    <button data-tab="log">黑匣子日志</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-dash" class="pane act">
+    <div class="grid">
+      <div class="card"><h3>电量与供电</h3><div id="sBatt" class="stat">--%</div><div id="sVolt" class="sub">-- mV</div></div>
+      <div class="card"><h3>Wi-Fi 与网络</h3><div id="sIp" class="stat">--</div><div id="sWifi" class="sub">--</div></div>
+      <div class="card"><h3>连接模式 & 手速</h3><div id="sMode" class="stat">--</div><div id="sWpm" class="sub">0 WPM</div></div>
+      <div class="card"><h3>系统健康</h3><div id="sMem" class="stat">--</div><div id="sMqtt" class="sub">MQTT --</div></div>
+    </div>
+    <div class="card">
+      <h3>输入模式 & KVM 秒切</h3>
+      <div class="pills" id="modeBtns">
+        <button class="pill" data-mode="0">USB 有线</button>
+        <button class="pill" data-mode="1">蓝牙 BLE</button>
+        <button class="pill" data-mode="2">Wi-Fi</button>
+        <button class="pill" data-mode="3">ESP-NOW</button>
+        <button class="pill" data-mode="4">星闪 SLE</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <span class="sub">BLE 多主机槽位：</span>
+        <button class="pill" data-slot="0">BLE #1</button>
+        <button class="pill" data-slot="1">BLE #2</button>
+        <button class="pill" data-slot="2">BLE #3</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>RGB 灯效遥控</h3>
+      <div class="row">
+        <label>模式<select id="ltMode">
+          <option value="0">0 常亮</option><option value="1">1 呼吸</option><option value="2">2 律动</option><option value="3">3 闪烁</option>
+          <option value="4">4 彩虹</option><option value="5">5 关闭</option><option value="6">6 彩虹流动</option><option value="7">7 彩虹漂移</option>
+          <option value="8">8 彩虹擦除</option><option value="9">9 电脑律动</option><option value="10">10 音乐涟漪</option><option value="11">11 彩虹涟漪</option>
+          <option value="12">12 区域涟漪</option><option value="13">13 频谱渐进</option><option value="14">14 频谱翻转</option>
+          <option value="15">15 按键余晖</option><option value="16">16 按键 2D 涟漪</option><option value="17">17 十字激光</option><option value="18">18 糖果霓虹</option>
+        </select></label>
+        <label>色相 H (<span id="vH">0</span>)<input id="ltH" type="range" min="0" max="255" value="28"/></label>
+        <label>饱和度 S (<span id="vS">255</span>)<input id="ltS" type="range" min="0" max="255" value="200"/></label>
+        <label>亮度 V (<span id="vV">32</span>)<input id="ltV" type="range" min="0" max="255" value="20"/></label>
+        <label>速度 (<span id="vSp">60</span>)<input id="ltSp" type="range" min="1" max="100" value="60"/></label>
+      </div>
+      <div class="row">
+        <button class="btn" id="btnLtApply">应用灯效</button>
+        <button class="btn sec" id="btnLtDim">护眼微光</button>
+        <button class="btn sec" id="btnLtOff">熄灯</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>前缘金属触摸条横滑模式</h3>
+      <div class="pills" id="tbBtns">
+        <button class="pill" data-tb="0">关闭</button>
+        <button class="pill" data-tb="1">水平滚轮</button>
+        <button class="pill" data-tb="2">系统音量</button>
+        <button class="pill" data-tb="3">背光亮度</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-km" class="pane">
+    <div class="card">
+      <h3>80 键可视化无线改键（与上位机 & VIA 实时同步）
+        <span class="pills" id="layerBtns">
+          <button class="pill on" data-l="0">L0 主层</button><button class="pill" data-l="1">L1 Fn层</button>
+          <button class="pill" data-l="2">L2 扩展</button><button class="pill" data-l="3">L3 扩展</button>
+        </span>
+      </h3>
+      <div id="kbGrid" class="kb"></div>
+      <div class="row" style="margin-top:10px;border-top:1px solid var(--bd);padding-top:10px">
+        <span id="selInfo" class="sub" style="min-width:140px">点击上方任意按键编辑</span>
+        <select id="kcPick" style="min-width:180px"></select>
+        <input id="kcHex" placeholder="0x0004" style="width:96px"/>
+        <button class="btn" id="btnKmSave">写入按键</button>
+        <button class="btn err" id="btnKmReset">恢复默认键位</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>16 组板载文字宏 <span id="macStat" class="sub"></span></h3>
+      <div class="row">
+        <select id="macId" style="width:110px"></select>
+        <input id="macTxt" placeholder="输入 ASCII 文本宏（最多 128 字符）" style="flex:1;min-width:200px"/>
+        <button class="btn" id="btnMacSave">保存宏</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-ntf" class="pane">
+    <div class="card">
+      <h3>局域网通知测试台（闪键盘光波 + 旋钮 FOC 触觉震动）</h3>
+      <div class="row">
+        <label>颜色<input id="nCol" type="color" value="#00e5a0"/></label>
+        <label>光效<select id="nFx">
+          <option value="0">横扫光波 (wave)</option><option value="1">柔和呼吸 (breath)</option>
+          <option value="2">顶排轻闪 (top)</option><option value="3">左右交替 (split)</option>
+        </select></label>
+        <label>持续 (<span id="vDur">2.2</span>s)<input id="nDur" type="range" min="300" max="8000" step="100" value="2200"/></label>
+        <label>旋钮震动<select id="nPulse">
+          <option value="0">不震动</option><option value="1">轻震 1 级</option><option value="2" selected>中震 2 级</option><option value="3">强震 3 级</option>
+        </select></label>
+      </div>
+      <div class="row">
+        <button class="btn ok" id="btnNtfSend">立即触发通知！</button>
+        <button class="btn sec" data-qcol="#38bdf8" data-qfx="0" data-qp="1">消息蓝</button>
+        <button class="btn sec" data-qcol="#34d399" data-qfx="0" data-qp="2">编译绿</button>
+        <button class="btn sec" data-qcol="#f87171" data-qfx="3" data-qp="3">告警红</button>
+        <button class="btn sec" data-qcol="#fbbf24" data-qfx="2" data-qp="1">顶排暖提醒</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Webhook & MQTT 接入示例</h3>
+      <pre id="hookDoc"></pre>
+      <div class="sub">MQTT Broker 地址、账号密码与 Home Assistant 自动发现可在桌面端 Tauri 上位机「连接中心」中配置保存。</div>
+    </div>
+  </section>
+
+  <section id="tab-ota" class="pane">
+    <div class="card">
+      <h3>Wi-Fi 无线秒刷 OTA（双槽防变砖 + 异常自动回滚） <span id="otaSlot" class="sub">--</span></h3>
+      <div class="sub">选择键盘主程序固件（<code>lx_keyboard_*.bin</code>，非合并包），通过局域网 HTTP 直接写入备用 OTA 槽位并校验重启；无需拆壳按烧录键。</div>
+      <div class="row" style="margin-top:12px">
+        <input id="otaFile" type="file" accept=".bin"/>
+        <button class="btn ok" id="btnOtaGo">开始无线刷写</button>
+      </div>
+      <div style="height:10px;background:#0d131d;border:1px solid var(--bd);border-radius:99px;overflow:hidden;margin:10px 0">
+        <div id="otaBar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--ac),var(--ok));transition:width .15s"></div>
+      </div>
+      <div id="otaMsg" class="sub">就绪（需先刷写一次 16MB 分区表以启用双 OTA 槽位）</div>
+    </div>
+  </section>
+
+  <section id="tab-log" class="pane">
+    <div class="card">
+      <h3>设备环形诊断日志 <button class="btn sec" id="btnLogRef">刷新日志</button></h3>
+      <pre id="logOut">加载中…</pre>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast"></div>
+<script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const MODES=['USB 有线','蓝牙 BLE','Wi-Fi','ESP-NOW','星闪 SLE'];
+const toast=(m)=>{const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2400);};
+async function api(u,b){const r=await fetch(u,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
+$$('nav button').forEach(b=>b.onclick=()=>{$$('nav button').forEach(x=>x.classList.remove('act'));$$('.pane').forEach(x=>x.classList.remove('act'));b.classList.add('act');$('#tab-'+b.dataset.tab).classList.add('act');if(b.dataset.tab==='km')loadLayer(curL);if(b.dataset.tab==='log')loadLogs();});
+
+const KCS=[[0,'KC_NO (空)'],[1,'KC_TRNS (透明)'],[4,'A'],[5,'B'],[6,'C'],[7,'D'],[8,'E'],[9,'F'],[10,'G'],[11,'H'],[12,'I'],[13,'J'],[14,'K'],[15,'L'],[16,'M'],[17,'N'],[18,'O'],[19,'P'],[20,'Q'],[21,'R'],[22,'S'],[23,'T'],[24,'U'],[25,'V'],[26,'W'],[27,'X'],[28,'Y'],[29,'Z'],[30,'1'],[31,'2'],[32,'3'],[33,'4'],[34,'5'],[35,'6'],[36,'7'],[37,'8'],[38,'9'],[39,'0'],[40,'Enter'],[41,'Esc'],[42,'Bksp'],[43,'Tab'],[44,'Space'],[45,'-'],[46,'='],[47,'['],[48,']'],[49,'\\'],[51,';'],[52,"'"],[53,'`'],[54,','],[55,'.'],[56,'/'],[57,'Caps'],[58,'F1'],[59,'F2'],[60,'F3'],[61,'F4'],[62,'F5'],[63,'F6'],[64,'F7'],[65,'F8'],[66,'F9'],[67,'F10'],[68,'F11'],[69,'F12'],[70,'PrtSc'],[73,'Ins'],[74,'Home'],[75,'PgUp'],[76,'Del'],[77,'End'],[78,'PgDn'],[79,'Right'],[80,'Left'],[81,'Down'],[82,'Up'],[0xA8,'Mute'],[0xA9,'Vol+'],[0xAA,'Vol-'],[0xAB,'Next'],[0xAC,'Prev'],[0xAE,'Play'],[0xE0,'LCtrl'],[0xE1,'LShift'],[0xE2,'LAlt'],[0xE3,'LWin'],[0xE4,'RCtrl'],[0xE5,'RShift'],[0xE6,'RAlt'],[0x5221,'MO(1) Fn'],[0x5222,'MO(2)'],[0x5223,'MO(3)'],[0x7E00,'触摸条+'],[0x7E01,'触摸条-'],...Array.from({length:16},(_,i)=>[0x7700+i,'宏 M'+i])];
+const kcName=c=>{const f=KCS.find(x=>x[0]===c);if(f)return f[1].split(' ')[0];return '0x'+c.toString(16).toUpperCase().padStart(4,'0');};
+KCS.forEach(([v,n])=>{const o=document.createElement('option');o.value=v;o.textContent=n;o.dataset.hex='0x'+v.toString(16).toUpperCase().padStart(4,'0');$('#kcPick').appendChild(o);});
+for(let i=0;i<16;i++){const o=document.createElement('option');o.value=i;o.textContent='宏 M'+i;$('#macId').appendChild(o);}
+
+const LAYOUT=[
+  [[0,0,1],[0,1,1,0.5],[0,2,1],[0,3,1],[0,4,1],[0,5,1,0.3],[0,6,1],[0,7,1],[0,8,1],[0,9,1,0.3],[0,10,1],[0,11,1],[0,12,1]],
+  [[1,0,1],[1,1,1],[1,2,1],[1,3,1],[1,4,1],[1,5,1],[1,6,1],[1,7,1],[1,8,1],[1,9,1],[1,10,1],[1,11,1],[1,12,1],[1,13,2]],
+  [[2,0,1.5],[2,1,1],[2,2,1],[2,3,1],[2,4,1],[2,5,1],[2,6,1],[2,7,1],[2,8,1],[2,9,1],[2,10,1],[2,11,1],[2,12,1],[2,13,1.5]],
+  [[3,0,1.75],[3,1,1],[3,2,1],[3,3,1],[3,4,1],[3,5,1],[3,6,1],[3,7,1],[3,8,1],[3,9,1],[3,10,1],[3,11,1],[3,12,2.25]],
+  [[4,0,2.25],[4,1,1],[4,2,1],[4,3,1],[4,4,1],[4,5,1],[4,6,1],[4,7,1],[4,8,1],[4,9,1],[4,10,1],[4,11,2.2],[4,13,1,0.2],[4,14,1],[4,15,1]],
+  [[5,0,1.25],[5,1,1.25],[5,2,1.25],[5,3,5.2],[5,4,1.1],[5,5,1.1],[5,6,1.1],[5,7,1.1],[5,13,1,0.2],[5,14,1],[5,15,1]]
+];
+let curL=0,layerData=new Array(96).fill(0),selRC=null,macros=[];
+function renderKb(){
+  const g=$('#kbGrid');g.innerHTML='';
+  LAYOUT.forEach(row=>{
+    const d=document.createElement('div');d.className='krow';
+    row.forEach(([r,c,w,gap])=>{
+      if(gap){const sp=document.createElement('div');sp.className='sp';sp.style.width=(gap*42)+'px';d.appendChild(sp);}
+      const kc=layerData[r*16+c]||0;
+      const b=document.createElement('button');b.className='key'+(selRC&&selRC[0]===r&&selRC[1]===c?' sel':'')+(kc>=0xE0&&kc<=0xE7||kc>=0x5221?' mod':'');
+      b.style.width=(w*44)+'px';
+      b.innerHTML=`<span>${kcName(kc)}</span><small>${r},${c}</small>`;
+      b.onclick=()=>{selRC=[r,c];$('#selInfo').textContent=`已选 L${curL} (${r},${c}) = ${kcName(kc)}`;$('#kcHex').value='0x'+kc.toString(16).toUpperCase().padStart(4,'0');const match=KCS.find(x=>x[0]===kc);if(match)$('#kcPick').value=kc;renderKb();};
+      d.appendChild(b);
+    });
+    g.appendChild(d);
+  });
+}
+async function loadLayer(l){
+  curL=l;$$('#layerBtns .pill').forEach(x=>x.classList.toggle('on',+x.dataset.l===l));
+  try{const d=await api('/api/keymap?layer='+l);layerData=d.keys||[];renderKb();const m=await api('/api/macros');macros=m.macros||[];$('#macStat').textContent=`已用 ${m.used}/${m.cap} B`;$('#macTxt').value=macros[+$('#macId').value]||'';}catch(e){toast('读取键位失败: '+e.message);}
+}
+$('#kcPick').onchange=()=>$('#kcHex').value='0x'+(+$('#kcPick').value).toString(16).toUpperCase().padStart(4,'0');
+$('#macId').onchange=()=>$('#macTxt').value=macros[+$('#macId').value]||'';
+$$('#layerBtns .pill').forEach(b=>b.onclick=()=>loadLayer(+b.dataset.l));
+$('#btnKmSave').onclick=async()=>{if(!selRC)return toast('请先点击一个按键');const kc=parseInt($('#kcHex').value,16);if(isNaN(kc)||kc<0||kc>0xFFFF)return toast('键码格式应如 0x0004');await api('/api/keymap',{layer:curL,row:selRC[0],col:selRC[1],keycode:kc});layerData[selRC[0]*16+selRC[1]]=kc;renderKb();toast('键位已写入并生效');};
+$('#btnKmReset').onclick=async()=>{if(!confirm('确定恢复所有层为默认键位？'))return;await api('/api/keymap',{reset:true,reset_macros:false});await loadLayer(curL);toast('已恢复默认键位');};
+$('#btnMacSave').onclick=async()=>{const id=+$('#macId').value,text=$('#macTxt').value;await api('/api/macro',{id,text});macros[id]=text;toast('宏 M'+id+' 已保存');};
+
+function applyStatus(s){
+  $('#verTag').textContent=s.ver||'';
+  $('#sBatt').textContent=(s.batt_valid?s.batt_pct+'%':'--%')+(s.charging?' ⚡':'');
+  $('#sVolt').textContent=s.batt_valid?`${s.batt_mv} mV · ${s.batt_ma} mA`:'采样中';
+  $('#sIp').textContent=s.ip||'未联网';
+  $('#sWifi').textContent=`${s.ssid||'--'} · CH${s.channel||0} · ${s.rssi===127?'--':s.rssi+' dBm'}`;
+  $('#sMode').textContent=(MODES[s.mode]||'未知')+(s.mode===1?' #'+(s.ble_slot+1):'');
+  $('#sWpm').textContent=`${s.wpm||0} WPM（峰值 ${s.peak_wpm||0} · 累计 ${s.strokes||0} 击）`;
+  $('#sMem').textContent=`RAM ${s.int_kb}K / PS ${s.psram_kb}K`;
+  $('#sMqtt').textContent=`MQTT: ${s.mqtt_connected?'已连接':(s.mqtt_enabled?'重连中':'未启用')} · Flash:${s.storage?'OK':'内置'}${s.coredump?' · 有CrashDump':''}`;
+  $('#otaSlot').textContent=s.ota_supported?`当前槽位: ota_${s.running_slot||0}（支持无线 OTA）`:'旧分区表（需先刷 16MB 分区表）';
+  $$('#modeBtns .pill').forEach(x=>x.classList.toggle('on',+x.dataset.mode===s.mode));
+  $$('[data-slot]').forEach(x=>x.classList.toggle('on',s.mode===1&&+x.dataset.slot===s.ble_slot));
+  $$('#tbBtns .pill').forEach(x=>x.classList.toggle('on',+x.dataset.tb===s.touch_mode));
+  if(s.lighting&&!window._ltInit){window._ltInit=1;$('#ltMode').value=s.lighting.mode;$('#ltH').value=s.lighting.h;$('#ltS').value=s.lighting.s;$('#ltV').value=s.lighting.v;$('#ltSp').value=s.lighting.speed;updSliders();}
+  const host=s.ip||location.host;
+  $('#hookDoc').textContent=`# Webhook 一键闪键盘 + 震旋钮\ncurl -X POST http://${host}/api/notify \\\n  -H "Content-Type: application/json" \\\n  -d '{"color":"#00e5a0","effect":"wave","duration_ms":2200,"knob_pulse":2}'\n\n# MQTT 订阅主题（前缀: ${s.mqtt_topic||'lx/keyboard'}）\n${s.mqtt_topic||'lx/keyboard'}/notify      <- {"color":"#ff5577","effect":"breath","duration_ms":2500,"knob_pulse":2}\n${s.mqtt_topic||'lx/keyboard'}/light/set   <- {"mode":0,"h":28,"s":180,"v":20,"speed":60}\n${s.mqtt_topic||'lx/keyboard'}/knob/pulse  <- 2`;
+}
+function updSliders(){$('#vH').textContent=$('#ltH').value;$('#vS').textContent=$('#ltS').value;$('#vV').textContent=$('#ltV').value;$('#vSp').textContent=$('#ltSp').value;$('#vDur').textContent=(+$('#nDur').value/1000).toFixed(1);}
+['ltH','ltS','ltV','ltSp','nDur'].forEach(id=>$('#'+id).oninput=updSliders);
+$('#btnLtApply').onclick=async()=>{await api('/api/lighting',{mode:+$('#ltMode').value,h:+$('#ltH').value,s:+$('#ltS').value,v:+$('#ltV').value,speed:+$('#ltSp').value});toast('灯效已应用');};
+$('#btnLtDim').onclick=async()=>{$('#ltMode').value=0;$('#ltH').value=28;$('#ltS').value=180;$('#ltV').value=14;updSliders();await api('/api/lighting',{mode:0,h:28,s:180,v:14,speed:50});toast('已切护眼微光');};
+$('#btnLtOff').onclick=async()=>{$('#ltMode').value=5;await api('/api/lighting',{mode:5,h:+$('#ltH').value,s:+$('#ltS').value,v:+$('#ltV').value,speed:+$('#ltSp').value});toast('已熄灯');};
+$$('#modeBtns .pill').forEach(b=>b.onclick=async()=>{await api('/api/mode',{mode:+b.dataset.mode});toast('已请求切换模式');});
+$$('[data-slot]').forEach(b=>b.onclick=async()=>{await api('/api/mode',{ble_slot:+b.dataset.slot});toast('已切换 BLE 槽位 #'+(+b.dataset.slot+1));});
+$$('#tbBtns .pill').forEach(b=>b.onclick=async()=>{await api('/api/touch',{mode:+b.dataset.tb});toast('已切换触摸条模式');refresh();});
+
+const hexToRgb=h=>[parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)];
+async function fireNotify(col,fx,dur,pulse){const [r,g,b]=hexToRgb(col);await api('/api/notify',{r,g,b,effect:fx,duration_ms:dur,knob_pulse:pulse});toast('已触发键盘光波 + 旋钮震动');}
+$('#btnNtfSend').onclick=()=>fireNotify($('#nCol').value,+$('#nFx').value,+$('#nDur').value,+$('#nPulse').value);
+$$('[data-qcol]').forEach(b=>b.onclick=()=>fireNotify(b.dataset.qcol,+b.dataset.qfx,2200,+b.dataset.qp));
+
+async function loadLogs(){try{const d=await api('/api/logs');$('#logOut').textContent=(d.entries||[]).map(e=>`#${e.seq} [${(e.ms/1000).toFixed(2)}s] ${e.lvl}/${e.cat}: ${e.msg}`).join('\n')||'暂无日志';}catch(e){$('#logOut').textContent='读取失败: '+e.message;}}
+$('#btnLogRef').onclick=loadLogs;
+$('#btnOtaGo').onclick=()=>{
+  const f=$('#otaFile').files[0];
+  if(!f)return toast('请先选择 lx_keyboard_*.bin 主程序文件');
+  if(!confirm(`确认无线刷入 ${f.name} (${(f.size/1048576).toFixed(2)} MB)？刷完将自动重启。`))return;
+  $('#btnOtaGo').disabled=true;$('#otaBar').style.width='2%';$('#otaMsg').textContent='正在上传并写入备用分区…';
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota',true);
+  xhr.upload.onprogress=(ev)=>{if(ev.lengthComputable){const p=Math.round(ev.loaded*100/ev.total);$('#otaBar').style.width=p+'%';$('#otaMsg').textContent=`正在写入 ${p}% (${(ev.loaded/1024).toFixed(0)} / ${(ev.total/1024).toFixed(0)} KB)…`;}};
+  xhr.onload=()=>{
+    $('#btnOtaGo').disabled=false;
+    if(xhr.status===200){$('#otaBar').style.width='100%';$('#otaMsg').textContent='刷写校验通过，键盘正在重启切换新固件（约 3 秒后自动重连）…';toast('无线 OTA 成功，设备重启中');}
+    else{$('#otaMsg').textContent='OTA 失败: '+xhr.responseText;toast('OTA 失败');}
+  };
+  xhr.onerror=()=>{$('#btnOtaGo').disabled=false;$('#otaMsg').textContent='网络中断，已安全保留原槽位固件';};
+  xhr.send(f);
+};
+async function refresh(){try{applyStatus(await api('/api/status'));}catch{}}
+function connectWs(){
+  try{
+    const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+    ws.onopen=()=>$('#wsDot').classList.add('on');
+    ws.onmessage=(ev)=>{try{const d=JSON.parse(ev.data);if(d.type==='status')applyStatus(d);}catch{}};
+    ws.onclose=()=>{$('#wsDot').classList.remove('on');setTimeout(connectWs,3000);};
+  }catch{setTimeout(connectWs,4000);}
+}
+refresh();connectWs();setInterval(refresh,4000);
+</script>
+</body>
+</html>

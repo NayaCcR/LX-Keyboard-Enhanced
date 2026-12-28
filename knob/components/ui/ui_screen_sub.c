@@ -35,7 +35,7 @@ static const char *TAG = "ui_sub";
 
 static lv_obj_t *s_led;
 static lv_obj_t *s_led_caption;
-static lv_obj_t *s_led_btns[3];
+static lv_obj_t *s_led_btns[7];
 static lv_obj_t *s_led_hsv;
 static lv_obj_t *s_cw_h;
 static lv_obj_t *s_cw_s;
@@ -91,6 +91,17 @@ static lv_obj_t *s_instrument_gpu_row;
 static lv_obj_t *s_instrument_gpu_val_lbl;
 static lv_obj_t *s_instrument_ram_row;
 static lv_obj_t *s_instrument_ram_val_lbl;
+/* WPM 实时手速表子视图（在 Instrument 屏旋转旋钮可在 PC 负载三环 <-> WPM 手速表间切换） */
+static lv_obj_t *s_wpm_panel;
+static lv_obj_t *s_wpm_arc;
+static lv_obj_t *s_wpm_val_lbl;
+static lv_obj_t *s_wpm_peak_lbl;
+static lv_obj_t *s_wpm_kvm_lbl;
+static bool s_instrument_wpm_view;
+static uint16_t s_hud_wpm;
+static uint16_t s_hud_peak_wpm;
+static uint32_t s_hud_strokes;
+static char s_hud_kvm_label[16] = "USB PC";
 static lv_obj_t *s_astronaut;
 static lv_obj_t *s_strain_cal;
 static lv_obj_t *s_strain_cal_prompt_lbl;
@@ -466,6 +477,10 @@ static const char *const kLedCaptions[] = {
     "常亮",
     "呼吸",
     "律动",
+    "按键余晖",
+    "2D 涟漪",
+    "十字激光",
+    "糖果霓虹",
 };
 
 static int32_t ui_sub_hsv_wrap_hue(int32_t pos);
@@ -1118,6 +1133,18 @@ static void ui_sub_led_rhythm_cb(lv_event_t *e)
     ui_screens_show(UI_SCR_MENU);
 }
 
+static void ui_sub_led_mode_ex_cb(lv_event_t *e)
+{
+    uint8_t mode = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+    ui_post_remote_cmd(REMOTE_LED_MODE_EX, mode, 0, 0);
+    ui_screens_show(UI_SCR_MENU);
+}
+
+uint8_t ui_screen_sub_get_led_focus(void) { return s_led_focus_idx; }
+uint8_t ui_screen_sub_get_standby_focus(void) { return s_standby_focus_idx; }
+bool ui_screen_sub_is_audio_muted(void) { return s_audio_muted; }
+bool ui_screen_sub_is_wpm_view(void) { return s_instrument_wpm_view; }
+
 /* ========== Audio：switch 亮=有声；编码器发 UART，0x84 仅同步显示 ========== */
 
 static void ui_sub_audio_set_display(bool muted)
@@ -1440,6 +1467,72 @@ static void ui_sub_standby_astronaut_cb(lv_event_t *e)
     ui_screens_show(UI_SCR_ASTRONAUT);
 }
 
+static void ui_sub_wpm_refresh_locked(void)
+{
+    if (s_wpm_panel == NULL) {
+        return;
+    }
+    int32_t v = (int32_t)s_hud_wpm;
+    if (v > 160) v = 160;
+    uint32_t col = (s_hud_wpm >= 120) ? 0xFB7185 :
+                   (s_hud_wpm >= 80)  ? 0xFBBF24 :
+                   (s_hud_wpm >= 40)  ? 0x34D399 : 0x38BDF8;
+    if (s_wpm_arc != NULL) {
+        lv_arc_set_value(s_wpm_arc, v);
+        lv_obj_set_style_arc_color(s_wpm_arc, lv_color_hex(col), LV_PART_INDICATOR);
+    }
+    if (s_wpm_val_lbl != NULL) {
+        lv_label_set_text_fmt(s_wpm_val_lbl, "%u", (unsigned)s_hud_wpm);
+        lv_obj_set_style_text_color(s_wpm_val_lbl, lv_color_hex(col), LV_PART_MAIN);
+    }
+    if (s_wpm_peak_lbl != NULL) {
+        lv_label_set_text_fmt(s_wpm_peak_lbl, "PEAK %u  |  %lu",
+                              (unsigned)s_hud_peak_wpm, (unsigned long)s_hud_strokes);
+    }
+    if (s_wpm_kvm_lbl != NULL) {
+        lv_label_set_text(s_wpm_kvm_lbl, s_hud_kvm_label[0] ? s_hud_kvm_label : "USB PC");
+    }
+}
+
+void ui_screen_sub_on_typing_hud(uint16_t wpm, uint16_t peak_wpm, uint32_t strokes,
+                                 uint8_t active_mode, uint8_t ble_slot, uint8_t flags,
+                                 const char *kvm_label)
+{
+    (void)active_mode;
+    (void)ble_slot;
+    (void)flags;
+    ui_screen_sub_ensure_init();
+    s_hud_wpm = wpm;
+    s_hud_peak_wpm = peak_wpm;
+    s_hud_strokes = strokes;
+    if (kvm_label != NULL && kvm_label[0] != '\0') {
+        strncpy(s_hud_kvm_label, kvm_label, sizeof(s_hud_kvm_label) - 1);
+        s_hud_kvm_label[sizeof(s_hud_kvm_label) - 1] = '\0';
+    }
+    if (ui_screens_current() == UI_SCR_INSTRUMENT && s_instrument_wpm_view) {
+        display_lock();
+        ui_sub_wpm_refresh_locked();
+        display_unlock();
+    }
+}
+
+void ui_screen_sub_instrument_on_encoder(int32_t delta)
+{
+    if (delta == 0 || ui_screens_current() != UI_SCR_INSTRUMENT || s_wpm_panel == NULL) {
+        return;
+    }
+    s_instrument_wpm_view = !s_instrument_wpm_view;
+    display_lock();
+    if (s_instrument_wpm_view) {
+        ui_sub_wpm_refresh_locked();
+        lv_obj_clear_flag(s_wpm_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_wpm_panel);
+    } else {
+        lv_obj_add_flag(s_wpm_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+    display_unlock();
+}
+
 static void ui_sub_standby_instrument_cb(lv_event_t *e)
 {
     (void)e;
@@ -1492,6 +1585,10 @@ static void ui_sub_power_refresh_hold_label(void)
     case BOARD_PWR_HOLD_DIAL_ONLY:
         lv_label_set_text(s_power_hold_lbl, "保持：仅拨盘 (Dial)");
         lv_obj_set_style_text_color(s_power_hold_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+        break;
+    case BOARD_PWR_HOLD_DIAL_AND_CUSTOM:
+        lv_label_set_text(s_power_hold_lbl, "保持：拨盘+无线键");
+        lv_obj_set_style_text_color(s_power_hold_lbl, lv_color_hex(0xA78BFA), LV_PART_MAIN);
         break;
     case BOARD_PWR_HOLD_IDLE_10M:
         lv_label_set_text(s_power_hold_lbl, "保持：常开 (10m停)");
@@ -1748,6 +1845,14 @@ static void ui_screen_sub_build(void)
     s_led_btns[0] = ui_sub_led_add_btn(&alpha_led_on_pic, ui_sub_led_color_cb, LV_EVENT_PRESSED);
     s_led_btns[1] = ui_sub_led_add_btn(&alpha_led_breathing_pic, ui_sub_led_breath_cb, LV_EVENT_CLICKED);
     s_led_btns[2] = ui_sub_led_add_btn(&alpha_led_rhythm_pic, ui_sub_led_rhythm_cb, LV_EVENT_CLICKED);
+    s_led_btns[3] = ui_sub_led_add_btn(&alpha_led_on_pic, NULL, LV_EVENT_CLICKED);
+    lv_obj_add_event_cb(s_led_btns[3], ui_sub_led_mode_ex_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)15);
+    s_led_btns[4] = ui_sub_led_add_btn(&alpha_led_breathing_pic, NULL, LV_EVENT_CLICKED);
+    lv_obj_add_event_cb(s_led_btns[4], ui_sub_led_mode_ex_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)16);
+    s_led_btns[5] = ui_sub_led_add_btn(&alpha_led_rhythm_pic, NULL, LV_EVENT_CLICKED);
+    lv_obj_add_event_cb(s_led_btns[5], ui_sub_led_mode_ex_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)17);
+    s_led_btns[6] = ui_sub_led_add_btn(&alpha_led_on_pic, NULL, LV_EVENT_CLICKED);
+    lv_obj_add_event_cb(s_led_btns[6], ui_sub_led_mode_ex_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)18);
 
     s_led_caption = lv_label_create(lv_scr_act());
     lv_label_set_text(s_led_caption, kLedCaptions[0]);
@@ -1846,6 +1951,55 @@ static void ui_screen_sub_build(void)
         ui_sub_instrument_create_stat_row(s_instrument, "GPU:", kInstGpuRowY, &s_instrument_gpu_val_lbl);
     s_instrument_ram_row =
         ui_sub_instrument_create_stat_row(s_instrument, "RAM:", kInstRamRowY, &s_instrument_ram_val_lbl);
+
+    /* WPM 实时手速表覆盖层（在 Instrument 屏旋转一格切换显示） */
+    s_wpm_panel = lv_obj_create(s_instrument);
+    lv_obj_set_size(s_wpm_panel, 240, 240);
+    lv_obj_center(s_wpm_panel);
+    lv_obj_set_style_bg_color(s_wpm_panel, lv_color_hex(0x050914), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_wpm_panel, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_wpm_panel, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_wpm_panel, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(s_wpm_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_wpm_panel, LV_OBJ_FLAG_HIDDEN);
+
+    s_wpm_arc = lv_arc_create(s_wpm_panel);
+    lv_obj_set_size(s_wpm_arc, 212, 212);
+    lv_obj_center(s_wpm_arc);
+    lv_arc_set_rotation(s_wpm_arc, 135);
+    lv_arc_set_bg_angles(s_wpm_arc, 0, 270);
+    lv_arc_set_range(s_wpm_arc, 0, 160);
+    lv_arc_set_value(s_wpm_arc, 0);
+    lv_obj_clear_flag(s_wpm_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(s_wpm_arc, 12, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_wpm_arc, lv_color_hex(0x1E293B), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_wpm_arc, 12, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_wpm_arc, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
+    lv_obj_remove_style(s_wpm_arc, NULL, LV_PART_KNOB);
+
+    lv_obj_t *wpm_hdr = lv_label_create(s_wpm_panel);
+    lv_label_set_text(wpm_hdr, "LIVE WPM");
+    lv_obj_set_style_text_font(wpm_hdr, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(wpm_hdr, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+    lv_obj_align(wpm_hdr, LV_ALIGN_CENTER, 0, -42);
+
+    s_wpm_val_lbl = lv_label_create(s_wpm_panel);
+    lv_label_set_text(s_wpm_val_lbl, "0");
+    lv_obj_set_style_text_font(s_wpm_val_lbl, &lv_font_montserrat_34, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_wpm_val_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+    lv_obj_align(s_wpm_val_lbl, LV_ALIGN_CENTER, 0, -6);
+
+    s_wpm_peak_lbl = lv_label_create(s_wpm_panel);
+    lv_label_set_text(s_wpm_peak_lbl, "PEAK 0  |  0");
+    lv_obj_set_style_text_font(s_wpm_peak_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_wpm_peak_lbl, lv_color_hex(0xCBD5E1), LV_PART_MAIN);
+    lv_obj_align(s_wpm_peak_lbl, LV_ALIGN_CENTER, 0, 32);
+
+    s_wpm_kvm_lbl = lv_label_create(s_wpm_panel);
+    lv_label_set_text(s_wpm_kvm_lbl, "USB PC");
+    lv_obj_set_style_text_font(s_wpm_kvm_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_wpm_kvm_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+    lv_obj_align(s_wpm_kvm_lbl, LV_ALIGN_CENTER, 0, 56);
 
     s_astronaut = lv_animimg_create(lv_scr_act());
     lv_obj_set_size(s_astronaut, 240, 240);

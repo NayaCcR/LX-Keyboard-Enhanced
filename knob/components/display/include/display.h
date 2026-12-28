@@ -19,6 +19,9 @@ void display_lock(void);
 void display_unlock(void);
 /** @brief 返回已注册的 LVGL 显示设备 */
 lv_disp_t *display_get_lv_disp(void);
+/** @brief 独立息屏/唤醒控制（离座省电用，GC9A01 DISPOFF/DISPON） */
+void display_set_sleep(bool sleep);
+bool display_is_sleeping(void);
 
 #ifdef __cplusplus
 }

@@ -11,6 +11,7 @@ import { Button, Card, EmptyState } from "@nayaccr/ui";
 import { DesktopShell } from "@/components/layout/app-shell";
 import { ConnectivityPage } from "@/pages/connectivity-page";
 import { FirmwarePage } from "@/pages/firmware-page";
+import { KeymapPage } from "@/pages/keymap-page";
 import { KeypadPage } from "@/pages/keypad-page";
 import { KnobPage } from "@/pages/knob-page";
 import { LightingPage } from "@/pages/lighting-page";
@@ -21,9 +22,32 @@ export interface RouterContext {
   queryClient: QueryClient;
 }
 
+function renderDeckRoutePane(href: string) {
+  switch (href) {
+    case "/":
+      return <OverviewPage />;
+    case "/connectivity":
+      return <ConnectivityPage />;
+    case "/lighting":
+      return <LightingPage />;
+    case "/keymap":
+      return <KeymapPage />;
+    case "/knob":
+      return <KnobPage />;
+    case "/keypad":
+      return <KeypadPage />;
+    case "/settings":
+      return <SettingsPage />;
+    case "/firmware":
+      return <FirmwarePage />;
+    default:
+      return <OverviewPage />;
+  }
+}
+
 const rootRoute = createRootRouteWithContext<RouterContext>()({
   component: () => (
-    <DesktopShell>
+    <DesktopShell renderPane={({ href }) => renderDeckRoutePane(href)}>
       <Outlet />
     </DesktopShell>
   ),
@@ -63,6 +87,12 @@ const lightingRoute = createRoute({
   component: LightingPage,
 });
 
+const keymapRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/keymap",
+  component: KeymapPage,
+});
+
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
@@ -91,6 +121,7 @@ const routeTree = rootRoute.addChildren([
   overviewRoute,
   connectivityRoute,
   lightingRoute,
+  keymapRoute,
   knobRoute,
   keypadRoute,
   settingsRoute,

@@ -41,6 +41,15 @@ export interface CapabilityFlags {
   powerPolicy: boolean;
   customKeys: boolean;
   knobCtrl?: boolean;
+  hotSwitch?: boolean;
+  diagLog?: boolean;
+  nkroEager?: boolean;
+  viaRaw?: boolean;
+  typingHud?: boolean;
+  touchBar?: boolean;
+  keymapV3?: boolean;
+  wifiNet?: boolean;
+  otaWireless?: boolean;
 }
 
 export interface V3DeviceInfo {
@@ -171,6 +180,115 @@ export interface V3BleActionResult {
   refreshed: V3BleStatus | null;
 }
 
+export interface DiagLogEntry {
+  seq: number;
+  uptimeMs: number;
+  level: string;
+  category: string;
+  message: string;
+}
+
+export interface DiagBatteryPoint {
+  uptimeS: number;
+  voltageMv: number;
+  percent: number;
+  charging: boolean;
+  estimated: boolean;
+}
+
+export interface V3DiagLogSnapshot {
+  totalSeq: number;
+  storedCount: number;
+  capacity: number;
+  resetReason: number;
+  resetReasonLabel: string;
+  heapIntKb: number;
+  heapPsramKb: number;
+  entries: DiagLogEntry[];
+  batteryHistory: DiagBatteryPoint[];
+}
+
+export interface V3TypingStatsSnapshot {
+  liveWpm: number;
+  peakWpm: number;
+  totalStrokes: number;
+  topLed: number | null;
+  topCount: number;
+  activeMode: number;
+  bleSlot: number;
+  typingNow: boolean;
+  pureHotSwitch: boolean;
+  nkroEnabled: boolean;
+  eagerPress: boolean;
+  keyCounts: number[];
+}
+
+export interface V3InputCfg {
+  eagerPress: boolean;
+  nkroEnabled: boolean;
+  viaRawHid: boolean;
+}
+
+export interface V3TouchBarCfg {
+  hwSupported: boolean;
+  mode: number; // 0=关闭, 1=水平滚轮, 2=系统音量, 3=背光亮度
+  invertDir: boolean;
+  ledOverlay: boolean;
+  sensitivity: number; // 1..5
+  livePadMask: number;
+}
+
+export interface V3KeymapSnapshot {
+  rows: number;
+  cols: number;
+  customized: boolean;
+  layers: number[][]; // 4 layers * 96 QMK keycodes (row * 16 + col)
+}
+
+export interface V3MacrosSnapshot {
+  usedBytes: number;
+  capacityBytes: number;
+  macros: string[]; // 16 slots
+}
+
+export interface ConfigBackupResult {
+  path: string;
+  sections: string[];
+  warnings: string[];
+}
+
+export const TOUCH_BAR_MODE_OPTIONS: ReadonlyArray<{
+  mode: number;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  { mode: 0, label: "关闭横滑输出", shortLabel: "已关闭", description: "触摸条不触发系统输入（仅保留 1..6 诊断）" },
+  { mode: 1, label: "水平滚轮（横向平移）", shortLabel: "水平滚轮", description: "从 123 滑向 456 触发 Mouse Pan，适合表格、代码与剪辑轨道" },
+  { mode: 2, label: "系统音量调节", shortLabel: "系统音量", description: "右滑增大音量、左滑减小音量（支持方向反转）" },
+  { mode: 3, label: "键盘背光亮度", shortLabel: "背光亮度", description: "横滑实时无级调节键盘 RGB 背光亮度并自动写入 NVS" },
+];
+
+export const FIRMWARE_RESET_MODULES: ReadonlyArray<{
+  id: number;
+  label: string;
+  description: string;
+  danger?: boolean;
+}> = [
+  { id: 1, label: "灯光与电量条", description: "恢复默认灯效、亮度、速度与 7 色电量条调色板" },
+  { id: 2, label: "改键与文本宏", description: "恢复 4 层 VIA 键位、16 组宏与方向簇双自定义键" },
+  { id: 3, label: "智能旋钮预设", description: "恢复旋钮 4 组默认预设与触发模式（保留电机校准）" },
+  { id: 4, label: "电源节能策略", description: "恢复 3 分熄灯 / 10 分伪关机 / 30 分关机与 0% 阈值" },
+  { id: 5, label: "触摸条手势", description: "恢复触摸条为水平滚轮、灵敏度 3、开启灯效反馈" },
+  { id: 6, label: "输入性能", description: "恢复非对称极速防抖开、USB 真 NKRO 开与 GBK 编码" },
+  {
+    id: 0xff,
+    label: "恢复全部用户配置",
+    description: "一次性重置以上 6 项配置；严格保留 Wi-Fi 密码、蓝牙配对与电机/应变片校准",
+    danger: true,
+  },
+];
+
 export interface KeyboardLightingState {
   port: string;
   serial: string;
@@ -238,11 +356,12 @@ export const BATTERY_PALETTE_SLOT_META: ReadonlyArray<{
   { slot: 6, label: "充电中", hint: "连接电脑 USB 或充电时 10 颗电量灯统一显示色" },
 ];
 
-export type MusicRouteChoice = "auto" | "usb" | "ble" | "wifi" | "espnow";
+export type MusicRouteChoice = "auto" | "usb" | "ble" | "wifi" | "espnow" | "lan";
 
 export interface MusicReactiveParams {
   deviceId: string | null;
   route: MusicRouteChoice;
+  lanHost?: string | null;
   gain: number;
   basePct: number;
   radiusHalfKey: number;
@@ -275,6 +394,7 @@ export interface MusicReactiveSnapshot {
 export const DEFAULT_MUSIC_REACTIVE_PARAMS: MusicReactiveParams = {
   deviceId: null,
   route: "auto",
+  lanHost: null,
   gain: 1.0,
   basePct: 12,
   radiusHalfKey: 10,
@@ -390,6 +510,38 @@ export const LIGHTING_MODE_OPTIONS: ReadonlyArray<LightingModeOption> = [
     description: "常驻底色之上，激活频段翻转成互补色",
   },
   {
+    mode: 15,
+    label: "按键余晖",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: true,
+    description: "敲击单键瞬间高亮撞色并按速度平滑淡出",
+  },
+  {
+    mode: 16,
+    label: "按键涟漪",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: true,
+    description: "从敲击按键的真实物理坐标向外炸开二维彩色光环",
+  },
+  {
+    mode: 17,
+    label: "按键激光",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: true,
+    description: "每次按键沿所在横行与竖列发射双向十字激光束",
+  },
+  {
+    mode: 18,
+    label: "糖果霓虹",
+    category: "reactive",
+    usesColor: true,
+    usesSpeed: true,
+    description: "每次敲击跃迁随机糖果色相，打字如烟花绽放",
+  },
+  {
     mode: 5,
     label: "关闭装饰灯",
     category: "off",
@@ -413,8 +565,9 @@ export const CUSTOM_KEY_ACTION_OPTIONS: ReadonlyArray<{
   { code: 0x46, label: "PrintScreen（截图）", detail: "触发系统屏幕截图" },
   { code: 0x47, label: "ScrollLock（滚动锁定）", detail: "切换滚动锁定状态" },
   { code: 0x48, label: "Pause（暂停）", detail: "发送 Pause / Break 键码" },
-  { code: 0x01, label: "Fn 组合层键", detail: "按住触发固件 Fn 功能层" },
-  { code: 0x00, label: "禁用此按键", detail: "按下不发送任何键码" },
+  { code: 0x02, label: "切换触摸条横滑模式", detail: "循环切换触摸条：关闭 / 水平滚轮 / 音量 / 背光亮度" },
+  { code: 0x01, label: "切换环形电量条显示", detail: "一键开关旋钮外圈 10 颗电量指示灯" },
+  { code: 0x00, label: "旋钮电量预览", detail: "按住时在旋钮圆屏显示键盘实时电压/电流（V1 右键默认）" },
 ];
 
 export const USB_POLICY_HID_CDC = 0;
@@ -723,6 +876,170 @@ export async function executeV3BleAction(params: {
   });
 }
 
+export async function readV3DiagLog(
+  target?: ConnectionTarget | null
+): Promise<V3DiagLogSnapshot> {
+  return invokeDesktop<V3DiagLogSnapshot>("read_v3_diag_log", {
+    target: target ?? null,
+  });
+}
+
+export async function clearV3DiagLog(target?: ConnectionTarget | null): Promise<void> {
+  return invokeDesktop<void>("clear_v3_diag_log", {
+    target: target ?? null,
+  });
+}
+
+export async function readV3TypingStats(
+  target?: ConnectionTarget | null
+): Promise<V3TypingStatsSnapshot> {
+  return invokeDesktop<V3TypingStatsSnapshot>("read_v3_typing_stats", {
+    target: target ?? null,
+  });
+}
+
+export async function resetV3TypingStats(target?: ConnectionTarget | null): Promise<void> {
+  return invokeDesktop<void>("reset_v3_typing_stats", {
+    target: target ?? null,
+  });
+}
+
+export async function readV3InputCfg(
+  target?: ConnectionTarget | null
+): Promise<V3InputCfg> {
+  return invokeDesktop<V3InputCfg>("read_v3_input_cfg", {
+    target: target ?? null,
+  });
+}
+
+export async function saveV3InputCfg(params: {
+  target?: ConnectionTarget | null;
+  eagerPress?: boolean | null;
+  nkroEnabled?: boolean | null;
+}): Promise<V3InputCfg> {
+  return invokeDesktop<V3InputCfg>("save_v3_input_cfg", {
+    target: params.target ?? null,
+    eagerPress: params.eagerPress ?? null,
+    nkroEnabled: params.nkroEnabled ?? null,
+  });
+}
+
+export async function readV3Keymap(
+  target?: ConnectionTarget | null
+): Promise<V3KeymapSnapshot> {
+  return invokeDesktop<V3KeymapSnapshot>("read_v3_keymap", {
+    target: target ?? null,
+  });
+}
+
+export async function setV3KeymapKey(params: {
+  target?: ConnectionTarget | null;
+  layer: number;
+  row: number;
+  col: number;
+  keycode: number;
+}): Promise<number> {
+  return invokeDesktop<number>("set_v3_keymap_key", {
+    target: params.target ?? null,
+    layer: params.layer,
+    row: params.row,
+    col: params.col,
+    keycode: params.keycode,
+  });
+}
+
+export async function setV3KeymapLayerBatch(params: {
+  target?: ConnectionTarget | null;
+  layer: number;
+  keycodes: number[];
+}): Promise<void> {
+  return invokeDesktop<void>("set_v3_keymap_layer_batch", {
+    target: params.target ?? null,
+    layer: params.layer,
+    keycodes: params.keycodes,
+  });
+}
+
+export async function readV3Macros(
+  target?: ConnectionTarget | null
+): Promise<V3MacrosSnapshot> {
+  return invokeDesktop<V3MacrosSnapshot>("read_v3_macros", {
+    target: target ?? null,
+  });
+}
+
+export async function setV3MacroText(params: {
+  target?: ConnectionTarget | null;
+  macroId: number;
+  text: string;
+}): Promise<V3MacrosSnapshot> {
+  return invokeDesktop<V3MacrosSnapshot>("set_v3_macro_text", {
+    target: params.target ?? null,
+    macroId: params.macroId,
+    text: params.text,
+  });
+}
+
+export async function resetV3Keymap(params: {
+  target?: ConnectionTarget | null;
+  resetMacros?: boolean;
+}): Promise<void> {
+  return invokeDesktop<void>("reset_v3_keymap", {
+    target: params.target ?? null,
+    resetMacros: params.resetMacros ?? true,
+  });
+}
+
+export async function readV3TouchBarCfg(
+  target?: ConnectionTarget | null
+): Promise<V3TouchBarCfg> {
+  return invokeDesktop<V3TouchBarCfg>("read_v3_touch_bar_cfg", {
+    target: target ?? null,
+  });
+}
+
+export async function saveV3TouchBarCfg(params: {
+  target?: ConnectionTarget | null;
+  mode: number;
+  invertDir: boolean;
+  ledOverlay: boolean;
+  sensitivity: number;
+}): Promise<V3TouchBarCfg> {
+  return invokeDesktop<V3TouchBarCfg>("save_v3_touch_bar_cfg", {
+    target: params.target ?? null,
+    mode: params.mode,
+    invertDir: params.invertDir,
+    ledOverlay: params.ledOverlay,
+    sensitivity: params.sensitivity,
+  });
+}
+
+export async function resetV3FirmwareModule(params: {
+  target?: ConnectionTarget | null;
+  moduleId: number;
+}): Promise<void> {
+  return invokeDesktop<void>("reset_v3_firmware_module", {
+    target: params.target ?? null,
+    moduleId: params.moduleId,
+  });
+}
+
+export async function exportConfigJson(
+  target?: ConnectionTarget | null
+): Promise<ConfigBackupResult | null> {
+  return invokeDesktop<ConfigBackupResult | null>("export_config_json", {
+    target: target ?? null,
+  });
+}
+
+export async function importConfigJson(
+  target?: ConnectionTarget | null
+): Promise<ConfigBackupResult | null> {
+  return invokeDesktop<ConfigBackupResult | null>("import_config_json", {
+    target: target ?? null,
+  });
+}
+
 export async function readKeyboardLighting(port?: string | null): Promise<KeyboardLightingState> {
   return invokeDesktop<KeyboardLightingState>("read_keyboard_lighting", {
     port: port ?? null,
@@ -781,6 +1098,7 @@ export interface ReleaseAssetInfo {
   size: number;
   downloadUrl: string;
   isFirmwareCandidate: boolean;
+  targetBoards?: TargetBoard[];
   sha256Hint: string | null;
 }
 
@@ -902,8 +1220,14 @@ export interface FlashJobResult {
 
 export const DEFAULT_CHANNEL_REPOS: Record<ReleaseChannel, string> = {
   github: "NayaCcR/LX-Keyboard-Enhanced",
-  gitee: "",
-  cnb: "",
+  gitee: "liu-xueyang/LX-Keyboard-Enhanced",
+  cnb: "NayaCcR/LX-Keyboard-Enhanced",
+};
+
+export const DEFAULT_CHANNEL_WEB_URLS: Record<ReleaseChannel, string> = {
+  github: "https://github.com/NayaCcR/LX-Keyboard-Enhanced",
+  gitee: "https://gitee.com/liu-xueyang/LX-Keyboard-Enhanced",
+  cnb: "https://cnb.cool/NayaCcR/LX-Keyboard-Enhanced",
 };
 
 export async function fetchFirmwareReleases(params: {
@@ -1378,6 +1702,7 @@ export async function setBackendDeveloperMode(enabled: boolean): Promise<Develop
 }
 
 export type KnobActionKind = "none" | "key" | "consumer" | "mouse" | "builtin";
+export type KnobTriggerMode = "standard" | "wheel_click" | "wheel_ccw_fire";
 
 export interface KnobBinding {
   kind: KnobActionKind;
@@ -1388,6 +1713,7 @@ export interface KnobBinding {
   mouseSubkind: number; // 0 = vertical wheel, 1 = horizontal pan, 2 = mouse click
   mouseAmount: number;
   builtinOp: number;
+  builtinParam?: number;
 }
 
 export interface KnobPreset {
@@ -1404,7 +1730,21 @@ export interface KnobPreset {
 export interface KnobConfig {
   customModeEnabled: boolean;
   activePreset: number;
+  triggerMode?: KnobTriggerMode;
   presets: KnobPreset[];
+}
+
+export interface KnobNotifyCardState {
+  iconId: number;
+  r: number;
+  g: number;
+  b: number;
+  color: string;
+  pulseLevel: number;
+  durationSecs: number;
+  title: string;
+  body: string;
+  expiresAtMs: number;
 }
 
 export interface KnobStateSnapshot {
@@ -1419,9 +1759,18 @@ export interface KnobStateSnapshot {
   strainLiveLoadPct?: number;
   strainSpanCounts?: number;
   strainSupported?: boolean;
+  mirrorScreenId?: number;
+  mirrorFocusIdx?: number;
+  mirrorSubValue?: number;
+  knobBattPct?: number | null;
+  mirrorUiFlags?: number;
+  pomoRemSec?: number;
+  activeNotifyCard?: KnobNotifyCardState | null;
   hostInjectOnRotate: boolean;
   hardwareSynced: boolean;
   knobUartOnline: boolean;
+  wirelessRf?: boolean;
+  batteryHoldMode?: number;
   lastAction: string;
   updatedAtMs: number;
 }
@@ -1459,6 +1808,21 @@ export type KnobActionInput =
       tareZero?: boolean;
     }
   | { kind: "setHostInject"; enabled: boolean }
+  | { kind: "setBatteryHoldMode"; holdMode: number }
+  | { kind: "mirrorNavigate"; screenId: number; focusIdx?: number | null; subValue?: number | null }
+  | { kind: "pomodoroControl"; cmd: number; minutes?: number | null }
+  | { kind: "dismissNotify" }
+  | {
+      kind: "pushNotifyCard";
+      iconId?: number;
+      r: number;
+      g: number;
+      b: number;
+      pulseLevel?: number;
+      durationSecs?: number;
+      title: string;
+      body?: string;
+    }
   | { kind: "resetCounter" };
 
 export interface KnobHapticProfileMeta {
@@ -1482,13 +1846,294 @@ export const KNOB_HAPTIC_PROFILES: ReadonlyArray<KnobHapticProfileMeta> = [
   { id: 10, label: "±6 档弹簧回中拨杆（60° 大跨距）", shortLabel: "弹簧回中", stepDeg: 30, description: "偏转触发后带回中偏置力感，适合撤销/重做与快进拨杆" },
 ];
 
+const BROWSER_MOCK_KNOB_STORAGE_KEY = "lx_browser_knob_sim_v1";
+
+function createDefaultBrowserKnobConfig(): KnobConfig {
+  const mkKey = (modifier: number, keycode: number): KnobBinding => ({
+    kind: "key",
+    modifier,
+    keycode,
+    pulses: 1,
+    consumerUsage: 0,
+    mouseSubkind: 0,
+    mouseAmount: 0,
+    builtinOp: 0,
+    builtinParam: 0,
+  });
+  const mkConsumer = (consumerUsage: number): KnobBinding => ({
+    kind: "consumer",
+    modifier: 0,
+    keycode: 0,
+    pulses: 1,
+    consumerUsage,
+    mouseSubkind: 0,
+    mouseAmount: 0,
+    builtinOp: 0,
+    builtinParam: 0,
+  });
+  const mkMouse = (mouseSubkind: number, mouseAmount: number): KnobBinding => ({
+    kind: "mouse",
+    modifier: 0,
+    keycode: 0,
+    pulses: 1,
+    consumerUsage: 0,
+    mouseSubkind,
+    mouseAmount,
+    builtinOp: 0,
+    builtinParam: 0,
+  });
+  const mkBuiltin = (builtinOp: number, builtinParam = 0): KnobBinding => ({
+    kind: "builtin",
+    modifier: 0,
+    keycode: 0,
+    pulses: 1,
+    consumerUsage: 0,
+    mouseSubkind: 0,
+    mouseAmount: 0,
+    builtinOp,
+    builtinParam,
+  });
+
+  return {
+    customModeEnabled: false,
+    activePreset: 0,
+    triggerMode: "standard",
+    presets: [
+      {
+        name: "MEDIA",
+        hapticProfile: 7,
+        stepMultiplier: 1,
+        cw: mkConsumer(0x00e9),
+        ccw: mkConsumer(0x00ea),
+        click: mkConsumer(0x00cd),
+        holdCw: mkConsumer(0x00b5),
+        holdCcw: mkConsumer(0x00b6),
+      },
+      {
+        name: "TIMELINE",
+        hapticProfile: 4,
+        stepMultiplier: 1,
+        cw: mkKey(0, 0x4f),
+        ccw: mkKey(0, 0x50),
+        click: mkKey(0, 0x2c),
+        holdCw: mkKey(0x01, 0x2e),
+        holdCcw: mkKey(0x01, 0x2d),
+      },
+      {
+        name: "BRUSH",
+        hapticProfile: 8,
+        stepMultiplier: 1,
+        cw: mkKey(0, 0x30),
+        ccw: mkKey(0, 0x2f),
+        click: mkKey(0x01, 0x27),
+        holdCw: mkKey(0x01, 0x1c),
+        holdCcw: mkKey(0x01, 0x1d),
+      },
+      {
+        name: "SCROLL",
+        hapticProfile: 0,
+        stepMultiplier: 1,
+        cw: mkMouse(0, -2),
+        ccw: mkMouse(0, 2),
+        click: mkBuiltin(7),
+        holdCw: mkKey(0x01, 0x2b),
+        holdCcw: mkKey(0x03, 0x2b),
+      },
+    ],
+  };
+}
+
+let browserKnobMockState: KnobStateSnapshot | null = null;
+
+function getBrowserKnobMock(): KnobStateSnapshot {
+  if (!browserKnobMockState) {
+    let savedConfig: KnobConfig | null = null;
+    try {
+      const raw = window.localStorage.getItem(BROWSER_MOCK_KNOB_STORAGE_KEY);
+      if (raw) savedConfig = JSON.parse(raw) as KnobConfig;
+    } catch {
+      /* ignore */
+    }
+    const config =
+      savedConfig && Array.isArray(savedConfig.presets) && savedConfig.presets.length === 4
+        ? savedConfig
+        : createDefaultBrowserKnobConfig();
+    browserKnobMockState = {
+      config,
+      liveHapticProfile: config.presets[config.activePreset]?.hapticProfile ?? 7,
+      virtualAngleDeg: 0,
+      stepCounter: 0,
+      knobPressed: false,
+      knobMode: 0,
+      strainPressPct: 65,
+      strainDebounceMs: 90,
+      strainLiveLoadPct: 0,
+      strainSpanCounts: 62400,
+      strainSupported: true,
+      mirrorScreenId: 0,
+      mirrorFocusIdx: 0,
+      mirrorSubValue: 0,
+      knobBattPct: 86,
+      mirrorUiFlags: 0,
+      pomoRemSec: 25 * 60,
+      activeNotifyCard: null,
+      hostInjectOnRotate: false,
+      hardwareSynced: false,
+      knobUartOnline: false,
+      wirelessRf: false,
+      batteryHoldMode: 3,
+      lastAction: "浏览器交互模拟器已就绪",
+      updatedAtMs: Date.now(),
+    };
+  }
+  return structuredClone(browserKnobMockState);
+}
+
+function applyBrowserKnobMockAction(action: KnobActionInput): KnobStateSnapshot {
+  const s = getBrowserKnobMock();
+  const now = Date.now();
+  switch (action.kind) {
+    case "rotateSteps": {
+      const meta =
+        KNOB_HAPTIC_PROFILES.find((p) => p.id === s.liveHapticProfile) ??
+        KNOB_HAPTIC_PROFILES[0];
+      s.stepCounter += action.steps;
+      s.virtualAngleDeg += action.steps * meta.stepDeg;
+      s.lastAction = `模拟器旋转 ${action.steps > 0 ? `+${action.steps}` : action.steps} 格`;
+      break;
+    }
+    case "rotateDegrees": {
+      s.virtualAngleDeg += action.degrees;
+      s.lastAction = `模拟器伺服旋转 ${action.degrees > 0 ? `+${action.degrees}` : action.degrees}°`;
+      break;
+    }
+    case "servoAngle": {
+      const delta = action.angleDeg - s.virtualAngleDeg;
+      s.virtualAngleDeg = action.angleDeg;
+      if (Math.abs(delta) >= 8) {
+        s.stepCounter += Math.trunc(delta / 10);
+      }
+      s.lastAction = `模拟器伺服定位 → ${(((action.angleDeg % 360) + 360) % 360).toFixed(1)}°`;
+      break;
+    }
+    case "hapticPulse":
+      s.lastAction = `模拟器触觉脉冲（强度 ${action.strength ?? 1}）`;
+      break;
+    case "virtualPress":
+      s.lastAction = action.longPress ? "模拟器长按确认" : "模拟器短按确认";
+      break;
+    case "selectPreset":
+      if (typeof action.presetIndex === "number") {
+        s.config.activePreset = Math.max(0, Math.min(3, action.presetIndex));
+        s.liveHapticProfile =
+          s.config.presets[s.config.activePreset]?.hapticProfile ?? s.liveHapticProfile;
+      }
+      if (typeof action.customMode === "boolean") {
+        s.config.customModeEnabled = action.customMode;
+        s.mirrorScreenId = action.customMode ? 13 : 0;
+      }
+      s.lastAction = `切换至预设 #${s.config.activePreset + 1} (${s.config.presets[s.config.activePreset]?.name ?? "CUSTOM"})`;
+      break;
+    case "setHapticProfile":
+      s.liveHapticProfile = action.profileId;
+      s.lastAction = `切换力反馈阻尼 Profile #${action.profileId}`;
+      break;
+    case "setStrainTuning":
+      if (typeof action.pressPct === "number") s.strainPressPct = action.pressPct;
+      if (typeof action.debounceMs === "number") s.strainDebounceMs = action.debounceMs;
+      s.lastAction = action.tareZero
+        ? "模拟器应变片空载去皮归零"
+        : `模拟器应变片 ${s.strainPressPct}% · ${s.strainDebounceMs}ms`;
+      break;
+    case "setHostInject":
+      s.hostInjectOnRotate = action.enabled;
+      s.lastAction = action.enabled ? "已开启上位机本地快捷键模拟" : "已关闭上位机本地快捷键模拟";
+      break;
+    case "setBatteryHoldMode":
+      s.batteryHoldMode = action.holdMode;
+      s.lastAction = `离座电源策略切换为模式 ${action.holdMode}`;
+      break;
+    case "mirrorNavigate":
+      s.mirrorScreenId = action.screenId;
+      if (typeof action.focusIdx === "number") s.mirrorFocusIdx = action.focusIdx;
+      if (typeof action.subValue === "number") s.mirrorSubValue = action.subValue;
+      s.config.customModeEnabled = action.screenId === 13;
+      s.lastAction = `镜像导航 → 屏幕 #${action.screenId} (focus=${s.mirrorFocusIdx ?? 0})`;
+      break;
+    case "pomodoroControl": {
+      const mins = Math.max(1, Math.min(60, action.minutes ?? 25));
+      s.mirrorScreenId = 11;
+      s.mirrorFocusIdx = mins;
+      if (action.cmd === 1) {
+        s.mirrorSubValue = 1;
+        s.pomoRemSec = mins * 60;
+        s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) | (1 << 2);
+        s.lastAction = `番茄钟开始：${mins} 分钟`;
+      } else if (action.cmd === 2) {
+        s.mirrorSubValue = 2;
+        s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) & ~(1 << 2);
+        s.lastAction = "番茄钟已暂停";
+      } else if (action.cmd === 3) {
+        s.mirrorSubValue = 0;
+        s.pomoRemSec = mins * 60;
+        s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) & ~(1 << 2);
+        s.lastAction = `番茄钟时长设为 ${mins} 分钟`;
+      } else {
+        s.mirrorSubValue = 0;
+        s.pomoRemSec = mins * 60;
+        s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) & ~(1 << 2);
+        s.lastAction = "番茄钟已重置";
+      }
+      break;
+    }
+    case "dismissNotify":
+      s.activeNotifyCard = null;
+      s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) & ~(1 << 1);
+      s.lastAction = "已关闭旋钮圆屏通知卡";
+      break;
+    case "pushNotifyCard": {
+      const dur = action.durationSecs ?? 6;
+      const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0").toUpperCase();
+      s.activeNotifyCard = {
+        iconId: action.iconId ?? 1,
+        r: action.r,
+        g: action.g,
+        b: action.b,
+        color: `#${toHex(action.r)}${toHex(action.g)}${toHex(action.b)}`,
+        pulseLevel: action.pulseLevel ?? 2,
+        durationSecs: dur,
+        title: action.title,
+        body: action.body ?? "",
+        expiresAtMs: now + dur * 1000,
+      };
+      s.mirrorUiFlags = (s.mirrorUiFlags ?? 0) | (1 << 1);
+      s.lastAction = `推送圆屏通知卡：${action.title}`;
+      break;
+    }
+    case "resetCounter":
+      s.stepCounter = 0;
+      s.virtualAngleDeg = 0;
+      s.lastAction = "虚拟角度与计数已归零";
+      break;
+  }
+  s.updatedAtMs = now;
+  browserKnobMockState = structuredClone(s);
+  return s;
+}
+
 export async function knobGetState(): Promise<KnobStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return getBrowserKnobMock();
+  }
   return invokeDesktop<KnobStateSnapshot>("knob_get_state");
 }
 
 export async function knobReadConfig(
   target?: ConnectionTarget | null
 ): Promise<KnobStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return getBrowserKnobMock();
+  }
   return invokeDesktop<KnobStateSnapshot>("knob_read_config", {
     target: target ?? null,
   });
@@ -1498,6 +2143,22 @@ export async function knobSaveConfig(params: {
   target?: ConnectionTarget | null;
   config: KnobConfig;
 }): Promise<KnobStateSnapshot> {
+  if (!isTauriRuntime()) {
+    const s = getBrowserKnobMock();
+    s.config = structuredClone(params.config);
+    s.updatedAtMs = Date.now();
+    s.lastAction = "浏览器模拟配置已保存至 localStorage";
+    browserKnobMockState = structuredClone(s);
+    try {
+      window.localStorage.setItem(
+        BROWSER_MOCK_KNOB_STORAGE_KEY,
+        JSON.stringify(params.config)
+      );
+    } catch {
+      /* ignore */
+    }
+    return s;
+  }
   return invokeDesktop<KnobStateSnapshot>("knob_save_config", {
     target: params.target ?? null,
     config: params.config,
@@ -1508,6 +2169,9 @@ export async function knobExecuteAction(params: {
   target?: ConnectionTarget | null;
   action: KnobActionInput;
 }): Promise<KnobStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return applyBrowserKnobMockAction(params.action);
+  }
   return invokeDesktop<KnobStateSnapshot>("knob_execute_action", {
     target: params.target ?? null,
     action: params.action,
@@ -1517,7 +2181,234 @@ export async function knobExecuteAction(params: {
 export async function knobPollTelemetry(
   target?: ConnectionTarget | null
 ): Promise<KnobStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return getBrowserKnobMock();
+  }
   return invokeDesktop<KnobStateSnapshot>("knob_poll_telemetry", {
     target: target ?? null,
+  });
+}
+
+// ==================== Wi-Fi 连接状态 / 配网 & 局域网 Web / MQTT 通知联动 ====================
+
+export interface V3WifiStatus {
+  started: boolean;
+  ready: boolean;
+  connecting: boolean;
+  powerSave: boolean;
+  profilePresent: boolean;
+  webRunning: boolean;
+  mqttConnected: boolean;
+  mqttEnabled: boolean;
+  channel: number;
+  rssi: number | null;
+  ip: string | null;
+  disconnectReason: number;
+  peerIp: string | null;
+  httpPort: number;
+  ssid: string;
+  mdnsHost: string;
+}
+
+export type WifiActionInput =
+  | { kind: "reconnect" }
+  | { kind: "disconnect" }
+  | { kind: "setCredentials"; ssid: string; password: string }
+  | { kind: "setReceiverIp"; ip: string };
+
+export interface V3NotifyConfig {
+  webEnabled: boolean;
+  mqttEnabled: boolean;
+  haDiscovery: boolean;
+  knobHaptic: boolean;
+  webRunning: boolean;
+  mqttConnected: boolean;
+  hasPassword: boolean;
+  storageReady: boolean;
+  coredumpPresent: boolean;
+  httpPort: number;
+  mqttUri: string;
+  mqttTopic: string;
+  mqttUser: string;
+}
+
+export interface V3NotifyConfigSaveInput {
+  webEnabled: boolean;
+  mqttEnabled: boolean;
+  haDiscovery: boolean;
+  knobHaptic: boolean;
+  httpPort: number;
+  mqttUri: string;
+  mqttTopic: string;
+  mqttUser: string;
+  mqttPass: string | null;
+}
+
+export interface V3NotifyTriggerInput {
+  effect: number; // 0=wave, 1=breath, 2=top, 3=split
+  r: number;
+  g: number;
+  b: number;
+  durationMs: number;
+  knobPulse: number; // 0..3
+}
+
+export const NOTIFY_EFFECT_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  desc: string;
+}> = [
+  { value: 0, label: "横扫光波", desc: "彩色光浪从左到右横扫全键后还原" },
+  { value: 1, label: "柔和呼吸", desc: "全键柔和渐亮渐暗呼吸提示" },
+  { value: 2, label: "顶排轻闪", desc: "仅在功能键顶排轻闪，不打扰打字" },
+  { value: 3, label: "左右交替", desc: "左右分区交替脉动，适合重要告警" },
+];
+
+export async function readV3WifiStatus(
+  target?: ConnectionTarget | null
+): Promise<V3WifiStatus> {
+  return invokeDesktop<V3WifiStatus>("read_v3_wifi_status", {
+    target: target ?? null,
+  });
+}
+
+export async function executeV3WifiAction(params: {
+  target?: ConnectionTarget | null;
+  action: WifiActionInput;
+}): Promise<V3WifiStatus> {
+  return invokeDesktop<V3WifiStatus>("execute_v3_wifi_action", {
+    target: params.target ?? null,
+    action: params.action,
+  });
+}
+
+export async function readV3NotifyConfig(
+  target?: ConnectionTarget | null
+): Promise<V3NotifyConfig> {
+  return invokeDesktop<V3NotifyConfig>("read_v3_notify_config", {
+    target: target ?? null,
+  });
+}
+
+export async function saveV3NotifyConfig(params: {
+  target?: ConnectionTarget | null;
+  input: V3NotifyConfigSaveInput;
+}): Promise<V3NotifyConfig> {
+  return invokeDesktop<V3NotifyConfig>("save_v3_notify_config", {
+    target: params.target ?? null,
+    input: params.input,
+  });
+}
+
+export async function triggerV3Notify(params: {
+  target?: ConnectionTarget | null;
+  input: V3NotifyTriggerInput;
+}): Promise<V3NotifyConfig> {
+  return invokeDesktop<V3NotifyConfig>("trigger_v3_notify", {
+    target: params.target ?? null,
+    input: params.input,
+  });
+}
+
+export async function openLanUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invokeDesktop<void>("open_lan_url", { url });
+}
+
+// ==================== 统一无线 OTA (Wi-Fi 秒刷 + BLE 兜底) & 前台应用自动切预设 ====================
+
+export interface OtaStatusInfo {
+  supported: boolean;
+  runningSlot: number;
+  nextLabel: string;
+  state: number;
+  maxChunk: number;
+  partSize: number;
+  received: number;
+  totalSize: number;
+  transport: string;
+  lastError: string;
+}
+
+export interface OtaProgressEvent {
+  phase: "preparing" | "uploading" | "verifying" | "rebooting" | "error" | string;
+  percent: number;
+  sentBytes: number;
+  totalBytes: number;
+  speedKbps: number;
+  message: string;
+}
+
+export interface WirelessOtaInput {
+  mode: "wifi" | "v3";
+  filePath: string;
+  wifiHost?: string | null;
+  wifiPort?: number | null;
+  target?: ConnectionTarget | null;
+}
+
+export interface WirelessOtaResult {
+  mode: string;
+  bytesSent: number;
+  sha256: string;
+  elapsedMs: number;
+  appVersion: string;
+  message: string;
+}
+
+export async function probeWirelessOta(params: {
+  mode: "wifi" | "v3";
+  wifiHost?: string | null;
+  wifiPort?: number | null;
+  target?: ConnectionTarget | null;
+}): Promise<OtaStatusInfo> {
+  return invokeDesktop<OtaStatusInfo>("probe_wireless_ota", {
+    mode: params.mode,
+    wifiHost: params.wifiHost ?? null,
+    wifiPort: params.wifiPort ?? null,
+    target: params.target ?? null,
+  });
+}
+
+export async function startWirelessOta(input: WirelessOtaInput): Promise<WirelessOtaResult> {
+  return invokeDesktop<WirelessOtaResult>("start_wireless_ota", { input });
+}
+
+export interface AppPresetRule {
+  id: string;
+  processNames: string;
+  label: string;
+  presetIndex: number;
+  enabled: boolean;
+}
+
+export interface AppWatchConfig {
+  enabled: boolean;
+  rules: AppPresetRule[];
+}
+
+export interface AppWatchSnapshot {
+  enabled: boolean;
+  rules: AppPresetRule[];
+  currentProcess: string | null;
+  matchedRuleLabel: string | null;
+  lastSwitchedPreset: number | null;
+  message: string;
+}
+
+export async function appWatchGetState(): Promise<AppWatchSnapshot> {
+  return invokeDesktop<AppWatchSnapshot>("app_watch_get_state");
+}
+
+export async function appWatchUpdateConfig(params: {
+  config: AppWatchConfig;
+  target?: ConnectionTarget | null;
+}): Promise<AppWatchSnapshot> {
+  return invokeDesktop<AppWatchSnapshot>("app_watch_update_config", {
+    config: params.config,
+    target: params.target ?? null,
   });
 }

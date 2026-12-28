@@ -42,6 +42,7 @@ void battery_led_palette_set(unsigned slot,const uint8_t rgb[3]);
 bool battery_led_palette_dirty(void);
 void battery_led_palette_save(void);
 bool battery_led_palette_get(unsigned slot,uint8_t rgb[3]);
+esp_err_t battery_led_palette_reset_defaults(void);
 void battery_led_overlay(uint8_t pixels[BOARD_LED_COUNT][3],uint8_t key_v,battery_led_frame_t *frame);
 void battery_led_result(esp_err_t result,const battery_led_frame_t *frame);
 typedef struct {

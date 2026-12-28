@@ -42,6 +42,11 @@ import {
   Zap,
 } from "lucide-react";
 import { useDeviceConnection } from "@/components/providers/device-provider";
+import { WirelessOtaCard } from "@/components/firmware/wireless-ota-card";
+import {
+  ReleaseNotesMarkdown,
+  extractReleaseNotesForBoard,
+} from "@/components/firmware/release-notes-markdown";
 import {
   RELEASE_CHANNEL_META,
   useAppPreferences,
@@ -59,6 +64,7 @@ import {
   type FlashProgressEvent,
   type FlashSerialPortInfo,
   type ProbedChipInfo,
+  type ReleaseAssetInfo,
   type ReleaseChannel,
   type ReleaseListResponse,
   type ResolvedFirmwareBundle,
@@ -122,10 +128,50 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function assetMatchesBoard(asset: ReleaseAssetInfo, board: TargetBoard): boolean {
+  if (!asset.isFirmwareCandidate) return false;
+  if (Array.isArray(asset.targetBoards) && asset.targetBoards.length > 0) {
+    return asset.targetBoards.includes(board);
+  }
+  const lower = asset.name.toLowerCase();
+  if (lower.includes("keypad_c6") || lower.includes("keypad-c6") || lower.includes("network_adapter")) {
+    return board === "keypad_c6";
+  }
+  if (lower.includes("keypad")) {
+    return board === "keypad" || board === "keypad_c6";
+  }
+  if (lower.includes("knob")) return board === "knob";
+  if (lower.includes("receiver")) return board === "receiver";
+  if (lower.includes("no-voice") || lower.includes("no_voice") || lower.includes("-pure-")) {
+    return board === "keyboard";
+  }
+  return board === "keyboard" || board === "knob" || board === "receiver";
+}
+
+function describeAssetBadge(asset: ReleaseAssetInfo, board: TargetBoard): string | null {
+  const lower = asset.name.toLowerCase();
+  if (board === "keyboard") {
+    if (lower.includes("pure")) return "Pure 纯净极速版（无语音）";
+    if (lower.includes("no-voice") || lower.includes("no_voice")) return "无语音精简版";
+    if (lower.includes("nova")) return "Nova 全功能语音版";
+    if (lower.includes("modded")) return "魔改全功能版（含语音）";
+  }
+  if ((board === "knob" || board === "receiver") && asset.targetBoards && asset.targetBoards.length > 1) {
+    return "ESP32-S3 三端合集（自动提取本端）";
+  }
+  if ((board === "keypad" || board === "keypad_c6") && asset.targetBoards && asset.targetBoards.length > 1) {
+    return "小键盘 P4 + C6 合集（自动提取本端）";
+  }
+  if (asset.targetBoards && asset.targetBoards.length === 1) {
+    return "专用单端固件";
+  }
+  return null;
+}
+
 export function FirmwarePage() {
   const { toast } = useToast();
   const desktopReady = isTauriRuntime();
-  const { overview, rescanTargets } = useDeviceConnection();
+  const { overview, resolvedTarget, rescanTargets } = useDeviceConnection();
   const {
     developerMode,
     firmwareChannel: channel,
@@ -142,6 +188,8 @@ export function FirmwarePage() {
   const [releaseError, setReleaseError] = useState<string | null>(null);
   const [releaseResponse, setReleaseResponse] = useState<ReleaseListResponse | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>("");
+  const [showAllReleaseAssets, setShowAllReleaseAssets] = useState(false);
+  const [notesScope, setNotesScope] = useState<"board" | "full">("board");
 
   // 3. 下载与解析后的固件包（在线下载与本地自选共用同一结构）
   const [downloadingAsset, setDownloadingAsset] = useState<string | null>(null);
@@ -552,18 +600,58 @@ export function FirmwarePage() {
     [releaseResponse, selectedTag]
   );
 
+  // 切换目标硬件端时重置防呆过滤状态，并在当前发行版不含该硬件时自动切至最新兼容发行版
+  useEffect(() => {
+    setShowAllReleaseAssets(false);
+    setNotesScope("board");
+    const list = releaseResponse?.releases ?? [];
+    if (list.length === 0) return;
+    setSelectedTag((prevTag) => {
+      const current = list.find((r) => r.tagName === prevTag) ?? list[0];
+      if (current && current.assets.some((a) => assetMatchesBoard(a, targetBoard))) {
+        return prevTag || current.tagName;
+      }
+      const compatible = list.find((r) => r.assets.some((a) => assetMatchesBoard(a, targetBoard)));
+      return compatible ? compatible.tagName : (prevTag || list[0].tagName);
+    });
+  }, [releaseResponse, targetBoard]);
+
+  const allFirmwareAssets = useMemo(
+    () => (selectedRelease?.assets ?? []).filter((a) => a.isFirmwareCandidate),
+    [selectedRelease]
+  );
+
+  const boardMatchedAssets = useMemo(
+    () => allFirmwareAssets.filter((a) => assetMatchesBoard(a, targetBoard)),
+    [allFirmwareAssets, targetBoard]
+  );
+
+  const hiddenOtherBoardCount = Math.max(0, allFirmwareAssets.length - boardMatchedAssets.length);
+  const visibleReleaseAssets = showAllReleaseAssets ? allFirmwareAssets : boardMatchedAssets;
+
+  const parsedReleaseNotes = useMemo(
+    () => extractReleaseNotesForBoard(selectedRelease?.body ?? "", targetBoard),
+    [selectedRelease?.body, targetBoard]
+  );
+
   const releaseSelectOptions = useMemo<SelectMenuOption<string>[]>(
     () =>
-      (releaseResponse?.releases ?? []).map((rel, idx) => ({
-        value: rel.tagName,
-        label: `${rel.name || rel.tagName}${idx === 0 ? " (最新)" : ""}${
-          rel.prerelease ? " [预发布]" : ""
-        }`,
-        description: rel.publishedAt
-          ? `${rel.tagName} · ${rel.publishedAt.slice(0, 10)}`
-          : rel.tagName,
-      })),
-    [releaseResponse]
+      (releaseResponse?.releases ?? []).map((rel, idx) => {
+        const matchCount = rel.assets.filter((a) => assetMatchesBoard(a, targetBoard)).length;
+        const datePart = rel.publishedAt ? `${rel.tagName} · ${rel.publishedAt.slice(0, 10)}` : rel.tagName;
+        const compatPart =
+          matchCount > 0
+            ? `含 ${matchCount} 个${BOARD_SHORT_NAMES[targetBoard]}固件`
+            : `不含${BOARD_SHORT_NAMES[targetBoard]}固件`;
+        return {
+          value: rel.tagName,
+          label: `${rel.name || rel.tagName}${idx === 0 ? " (最新)" : ""}${
+            rel.prerelease ? " [预发布]" : ""
+          }`,
+          description: `${datePart} · ${compatPart}`,
+        };
+      }),
+    [releaseResponse, targetBoard]
   );
 
   const portSelectOptions = useMemo<SelectMenuOption<string>[]>(
@@ -790,65 +878,172 @@ export function FirmwarePage() {
                       </div>
                     </div>
 
-                    {selectedRelease.body.trim() && (
-                      <div className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border/60 bg-background/70 p-3 text-xs leading-5 text-muted-foreground">
-                        {selectedRelease.body.trim()}
+                    {parsedReleaseNotes.fullMarkdown && (
+                      <div className="overflow-hidden rounded-xl border border-border/65 bg-background/75">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/35 px-3 py-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-foreground">发行说明</span>
+                            {parsedReleaseNotes.hasBoardSections ? (
+                              <Badge variant="secondary" className="text-[10px]">
+                                {notesScope === "board"
+                                  ? `当前硬件：${BOARD_SHORT_NAMES[targetBoard]}`
+                                  : "全部硬件完整说明"}
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="text-[10px]">
+                                Markdown
+                              </Badge>
+                            )}
+                          </div>
+                          {parsedReleaseNotes.hasBoardSections && (
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-border/70 bg-background/80 p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setNotesScope("board")}
+                                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                  notesScope === "board"
+                                    ? "bg-primary text-primary-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                仅看当前硬件
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setNotesScope("full")}
+                                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                  notesScope === "full"
+                                    ? "bg-primary text-primary-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                完整说明
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="max-h-56 overflow-y-auto p-3">
+                          {parsedReleaseNotes.hasBoardSections &&
+                          notesScope === "board" &&
+                          !parsedReleaseNotes.matchedBoard ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                              <span>
+                                本发行版未单独列出「{BOARD_SHORT_NAMES[targetBoard]}」的固件变更说明。
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setNotesScope("full")}
+                                className="font-medium text-primary hover:underline"
+                              >
+                                查看完整说明
+                              </button>
+                            </div>
+                          ) : (
+                            <ReleaseNotesMarkdown
+                              markdown={
+                                parsedReleaseNotes.hasBoardSections && notesScope === "board"
+                                  ? parsedReleaseNotes.boardMarkdown
+                                  : parsedReleaseNotes.fullMarkdown
+                              }
+                            />
+                          )}
+                        </div>
                       </div>
                     )}
 
                     <div className="space-y-2">
-                      <div className="text-xs font-medium text-muted-foreground">
-                        可下载的固件附件（点击下载后自动解压校验并载入下方烧录台）
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">
+                            适用「{BOARD_SHORT_NAMES[targetBoard]}」的可下载固件
+                          </span>
+                          <Badge variant="outline" className="text-[10px]">
+                            防呆过滤
+                          </Badge>
+                          {hiddenOtherBoardCount > 0 && !showAllReleaseAssets && (
+                            <span className="text-[11px] text-muted-foreground">
+                              （已自动隐藏 {hiddenOtherBoardCount} 个其他硬件包）
+                            </span>
+                          )}
+                        </div>
+                        {hiddenOtherBoardCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllReleaseAssets((v) => !v)}
+                            className="text-[11px] font-medium text-primary hover:underline"
+                          >
+                            {showAllReleaseAssets
+                              ? "恢复仅显示当前硬件"
+                              : `显示全部固件 (${allFirmwareAssets.length})`}
+                          </button>
+                        )}
                       </div>
-                      {selectedRelease.assets.filter((a) => a.isFirmwareCandidate).length ===
-                      0 ? (
-                        <div className="rounded-lg border border-border/60 bg-background/50 p-3 text-xs text-muted-foreground">
-                          此发行版下未检测到 `.zip` 固件包或 `.bin` 镜像附件。
+                      {visibleReleaseAssets.length === 0 ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                          <span>
+                            此发行版（<code className="font-mono">{selectedRelease.tagName}</code>）未包含适用「
+                            <strong>{BOARD_SHORT_NAMES[targetBoard]}</strong>」的固件包，已拦截其他硬件包以防错刷；请切换其他版本或使用「自行选择本地固件」。
+                          </span>
                         </div>
                       ) : (
                         <div className="grid grid-cols-1 gap-2">
-                          {selectedRelease.assets
-                            .filter((a) => a.isFirmwareCandidate)
-                            .map((asset) => {
-                              const isDownloadingThis = downloadingAsset === asset.name;
-                              return (
-                                <div
-                                  key={asset.name}
-                                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-background/75 px-3.5 py-2.5"
-                                >
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="truncate font-mono text-xs font-semibold">
-                                        {asset.name}
-                                      </span>
-                                      <Badge variant="outline" className="text-[10px]">
-                                        {formatBytes(asset.size)}
+                          {visibleReleaseAssets.map((asset) => {
+                            const isDownloadingThis = downloadingAsset === asset.name;
+                            const matchesCurrent = assetMatchesBoard(asset, targetBoard);
+                            const editionHint = describeAssetBadge(asset, targetBoard);
+                            return (
+                              <div
+                                key={asset.name}
+                                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                                  matchesCurrent
+                                    ? "border-border/80 bg-background/75"
+                                    : "border-amber-500/40 bg-amber-500/5"
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="truncate font-mono text-xs font-semibold">
+                                      {asset.name}
+                                    </span>
+                                    {editionHint && (
+                                      <Badge variant="secondary" className="text-[10px]">
+                                        {editionHint}
                                       </Badge>
-                                      {asset.sha256Hint && (
-                                        <Badge variant="secondary" className="text-[10px]">
-                                          含 SHA-256 校验
-                                        </Badge>
-                                      )}
-                                    </div>
+                                    )}
+                                    {!matchesCurrent && (
+                                      <Badge variant="warning" className="text-[10px]">
+                                        非当前所选硬件
+                                      </Badge>
+                                    )}
+                                    <Badge variant="outline" className="text-[10px]">
+                                      {formatBytes(asset.size)}
+                                    </Badge>
+                                    {asset.sha256Hint && (
+                                      <Badge variant="secondary" className="text-[10px]">
+                                        含 SHA-256 校验
+                                      </Badge>
+                                    )}
                                   </div>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    disabled={Boolean(downloadingAsset) || flashing}
-                                    onClick={() =>
-                                      void handleDownloadAsset(
-                                        asset.name,
-                                        asset.downloadUrl,
-                                        asset.sha256Hint
-                                      )
-                                    }
-                                  >
-                                    <HardDriveDownload className="mr-1.5 h-3.5 w-3.5" />
-                                    {isDownloadingThis ? "正在下载…" : "下载并载入"}
-                                  </Button>
                                 </div>
-                              );
-                            })}
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={matchesCurrent ? "default" : "outline"}
+                                  disabled={Boolean(downloadingAsset) || flashing}
+                                  onClick={() =>
+                                    void handleDownloadAsset(
+                                      asset.name,
+                                      asset.downloadUrl,
+                                      asset.sha256Hint
+                                    )
+                                  }
+                                >
+                                  <HardDriveDownload className="mr-1.5 h-3.5 w-3.5" />
+                                  {isDownloadingThis ? "正在下载…" : "下载并载入"}
+                                </Button>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -924,7 +1119,14 @@ export function FirmwarePage() {
                 {bundle.flavor && <Badge variant="secondary">硬件分支：{bundle.flavor}</Badge>}
                 {bundle.keyboardVariant && (
                   <Badge variant="outline">
-                    键盘风味：{bundle.keyboardVariant === "no-voice" ? "无语音精简版" : "标准全功能版"}
+                    键盘风味：
+                    {bundle.keyboardVariant === "pure"
+                      ? "Pure 纯净极速版（无语音 · 五模热切）"
+                      : bundle.keyboardVariant === "no-voice"
+                        ? "无语音精简版"
+                        : bundle.keyboardVariant === "nova"
+                          ? "Nova 魔改全功能语音版"
+                          : "标准全功能版"}
                   </Badge>
                 )}
                 {bundle.gitRevision && (
@@ -1386,6 +1588,19 @@ export function FirmwarePage() {
       </Card>
 
       {/* 烧录前强制二次确认对话框 */}
+      {targetBoard === "keyboard" && (
+        <WirelessOtaCard
+          target={resolvedTarget}
+          bundleAppPath={
+            activeBoardPlan?.upgradeSegments.find((s) => s.offset === 0x10000)?.filePath ?? null
+          }
+          bundleAppName={
+            activeBoardPlan?.upgradeSegments.find((s) => s.offset === 0x10000)?.fileName ?? null
+          }
+          onOtaComplete={() => void rescanTargets()}
+        />
+      )}
+
       <ConfirmDialog
         open={confirmFlashOpen}
         onOpenChange={setConfirmFlashOpen}

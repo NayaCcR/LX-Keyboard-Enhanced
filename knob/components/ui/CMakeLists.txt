@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "ui.c" "ui_screens.c" "ui_screen_sub.c" "ui_nav.c" "ui_boot_nvs.c"
+    SRCS "ui.c" "ui_screens.c" "ui_screen_sub.c" "ui_phase_b.c" "ui_nav.c" "ui_boot_nvs.c"
          "assets/alpha_menu_con_pic.c"
          "assets/alpha_menu_led_pic.c"
          "assets/alpha_menu_aucfg_pic.c"

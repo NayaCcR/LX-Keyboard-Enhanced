@@ -76,10 +76,32 @@ pub struct KnobBinding {
     pub mouse_amount: i8,
     #[serde(default)]
     pub builtin_op: u8,
+    #[serde(default)]
+    pub builtin_param: u8,
 }
 
 fn default_pulses() -> u8 {
     1
+}
+
+fn default_trigger_mode() -> String {
+    "standard".to_string()
+}
+
+fn trigger_mode_to_u8(mode: &str) -> u8 {
+    match mode {
+        "wheel_click" => 1,
+        "wheel_ccw_fire" => 2,
+        _ => 0,
+    }
+}
+
+fn trigger_mode_from_u8(v: u8) -> String {
+    match v {
+        1 => "wheel_click".to_string(),
+        2 => "wheel_ccw_fire".to_string(),
+        _ => "standard".to_string(),
+    }
 }
 
 impl KnobBinding {
@@ -93,6 +115,7 @@ impl KnobBinding {
             mouse_subkind: 0,
             mouse_amount: 0,
             builtin_op: 0,
+            builtin_param: 0,
         }
     }
 
@@ -145,7 +168,7 @@ impl KnobBinding {
                 self.mouse_amount as u8,
                 0,
             ],
-            KnobActionKind::Builtin => [4, self.builtin_op, 0, 0],
+            KnobActionKind::Builtin => [4, self.builtin_op, self.builtin_param, 0],
         }
     }
 
@@ -177,6 +200,7 @@ impl KnobBinding {
             KnobActionKind::Builtin => Self {
                 kind,
                 builtin_op: w[1],
+                builtin_param: w[2],
                 ..Self::none()
             },
         })
@@ -201,6 +225,8 @@ pub struct KnobPreset {
 pub struct KnobConfig {
     pub custom_mode_enabled: bool,
     pub active_preset: u8,
+    #[serde(default = "default_trigger_mode")]
+    pub trigger_mode: String,
     pub presets: Vec<KnobPreset>,
 }
 
@@ -209,6 +235,7 @@ impl Default for KnobConfig {
         Self {
             custom_mode_enabled: false,
             active_preset: 0,
+            trigger_mode: default_trigger_mode(),
             presets: vec![
                 KnobPreset {
                     name: "MEDIA".to_string(),
@@ -269,7 +296,7 @@ pub fn encode_knob_wire(cfg: &KnobConfig) -> Result<[u8; KNOB_WIRE_BYTES], Strin
     out[0] = KNOB_CFG_VERSION;
     out[1] = if cfg.custom_mode_enabled { 1 } else { 0 };
     out[2] = cfg.active_preset;
-    out[3] = 0;
+    out[3] = trigger_mode_to_u8(&cfg.trigger_mode);
 
     let mut off = 4;
     for pr in &cfg.presets {
@@ -318,6 +345,7 @@ pub fn decode_knob_wire(bytes: &[u8]) -> Result<KnobConfig, String> {
     }
     let custom_mode_enabled = (bytes[1] & 0x01) != 0;
     let active_preset = bytes[2] & 0x03;
+    let trigger_mode = trigger_mode_from_u8(bytes[3]);
     let mut off = 4;
     let mut presets = Vec::with_capacity(KNOB_PRESET_COUNT);
     for idx in 0..KNOB_PRESET_COUNT {
@@ -362,6 +390,7 @@ pub fn decode_knob_wire(bytes: &[u8]) -> Result<KnobConfig, String> {
     Ok(KnobConfig {
         custom_mode_enabled,
         active_preset,
+        trigger_mode,
         presets,
     })
 }
@@ -381,6 +410,21 @@ pub fn haptic_profile_step_deg(profile_id: u8) -> f64 {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct KnobNotifyCardState {
+    pub icon_id: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub color: String,
+    pub title: String,
+    pub body: String,
+    pub pulse_level: u8,
+    pub duration_secs: u8,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KnobStateSnapshot {
     pub config: KnobConfig,
     pub live_haptic_profile: u8,
@@ -393,9 +437,18 @@ pub struct KnobStateSnapshot {
     pub strain_live_load_pct: u8,
     pub strain_span_counts: u32,
     pub strain_supported: bool,
+    pub mirror_screen_id: u8,
+    pub mirror_focus_idx: u8,
+    pub mirror_sub_value: u8,
+    pub knob_batt_pct: Option<u8>,
+    pub mirror_ui_flags: u8,
+    pub pomo_rem_sec: u16,
+    pub active_notify_card: Option<KnobNotifyCardState>,
     pub host_inject_on_rotate: bool,
     pub hardware_synced: bool,
     pub knob_uart_online: bool,
+    pub wireless_rf: bool,
+    pub battery_hold_mode: u8,
     pub last_action: String,
     pub updated_at_ms: u64,
 }
@@ -469,7 +522,47 @@ pub enum KnobActionInput {
     SetHostInject {
         enabled: bool,
     },
+    SetBatteryHoldMode {
+        #[serde(alias = "hold_mode")]
+        hold_mode: u8,
+    },
+    MirrorNavigate {
+        #[serde(alias = "screen_id")]
+        screen_id: u8,
+        #[serde(default, alias = "focus_idx")]
+        focus_idx: Option<u8>,
+        #[serde(default, alias = "sub_value")]
+        sub_value: Option<u8>,
+    },
+    PomodoroControl {
+        /// 0=stop/reset, 1=start, 2=pause, 3=set_minutes
+        cmd: u8,
+        #[serde(default)]
+        minutes: Option<u8>,
+    },
+    DismissNotify,
+    PushNotifyCard {
+        #[serde(default, alias = "icon_id")]
+        icon_id: u8,
+        #[serde(default)]
+        r: u8,
+        #[serde(default)]
+        g: u8,
+        #[serde(default)]
+        b: u8,
+        #[serde(default = "default_pulses", alias = "pulse_level")]
+        pulse_level: u8,
+        #[serde(default = "default_notify_dur", alias = "duration_secs")]
+        duration_secs: u8,
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
     ResetCounter,
+}
+
+fn default_notify_dur() -> u8 {
+    6
 }
 
 fn default_true() -> bool {
@@ -488,11 +581,20 @@ struct KnobInner {
     strain_live_load_pct: u8,
     strain_span_counts: u32,
     strain_supported: bool,
+    mirror_screen_id: u8,
+    mirror_focus_idx: u8,
+    mirror_sub_value: u8,
+    knob_batt_pct: Option<u8>,
+    mirror_ui_flags: u8,
+    pomo_rem_sec: u16,
+    active_notify_card: Option<KnobNotifyCardState>,
     servo_residue_deg: f64,
     last_remote_cmd_ms: u64,
     host_inject_on_rotate: bool,
     hardware_synced: bool,
     knob_uart_online: bool,
+    wireless_rf: bool,
+    battery_hold_mode: u8,
     last_action: String,
     updated_at_ms: u64,
 }
@@ -674,10 +776,6 @@ fn execute_host_binding(b: &KnobBinding, count: usize) -> Option<u8> {
                     cycle_preset = Some(1);
                 } else if b.builtin_op == 6 {
                     win32_inject_consumer_usage(0x00E2, 1);
-                } else if b.builtin_op == 9 {
-                    let _ = win32_adjust_master_volume_exact_pct(1);
-                } else if b.builtin_op == 10 {
-                    let _ = win32_adjust_master_volume_exact_pct(-1);
                 }
             }
         }
@@ -701,11 +799,20 @@ impl KnobService {
                 strain_live_load_pct: 0,
                 strain_span_counts: 0,
                 strain_supported: false,
+                mirror_screen_id: 0,
+                mirror_focus_idx: 0,
+                mirror_sub_value: 0,
+                knob_batt_pct: None,
+                mirror_ui_flags: 0,
+                pomo_rem_sec: 25 * 60,
+                active_notify_card: None,
                 servo_residue_deg: 0.0,
                 last_remote_cmd_ms: 0,
                 host_inject_on_rotate: true,
                 hardware_synced: false,
                 knob_uart_online: false,
+                wireless_rf: false,
+                battery_hold_mode: 3,
                 last_action: "就绪".to_string(),
                 updated_at_ms: now_ms(),
             }),
@@ -745,9 +852,22 @@ impl KnobService {
             strain_live_load_pct: g.strain_live_load_pct,
             strain_span_counts: g.strain_span_counts,
             strain_supported: g.strain_supported,
+            mirror_screen_id: g.mirror_screen_id,
+            mirror_focus_idx: g.mirror_focus_idx,
+            mirror_sub_value: g.mirror_sub_value,
+            knob_batt_pct: g.knob_batt_pct,
+            mirror_ui_flags: g.mirror_ui_flags,
+            pomo_rem_sec: g.pomo_rem_sec,
+            active_notify_card: g
+                .active_notify_card
+                .as_ref()
+                .filter(|c| c.expires_at_ms > now_ms())
+                .cloned(),
             host_inject_on_rotate: g.host_inject_on_rotate,
             hardware_synced: g.hardware_synced,
             knob_uart_online: g.knob_uart_online,
+            wireless_rf: g.wireless_rf,
+            battery_hold_mode: g.battery_hold_mode,
             last_action: g.last_action.clone(),
             updated_at_ms: g.updated_at_ms,
         }
@@ -1135,6 +1255,134 @@ impl KnobService {
                         "已关闭上位机旋转同步执行电脑快捷键（仅驱动电机/预览）".to_string()
                     };
                 }
+                KnobActionInput::SetBatteryHoldMode { hold_mode } => {
+                    if hold_mode > 3 {
+                        return Err("离座电池保持模式编号需在 0..3 之间".to_string());
+                    }
+                    event_kind = "power";
+                    g.battery_hold_mode = hold_mode;
+                    hw_payload = Some(vec![9, hold_mode, 0, 0]);
+                    let label = match hold_mode {
+                        0 => "仅蓝牙拨盘保持",
+                        1 => "常开 10 分钟",
+                        2 => "随键盘立即关机",
+                        _ => "拨盘 + 离座无线自定义键",
+                    };
+                    summary = format!("已设置旋钮离座电池保持策略：{label}");
+                }
+                KnobActionInput::MirrorNavigate {
+                    screen_id,
+                    focus_idx,
+                    sub_value,
+                } => {
+                    if screen_id > 14 {
+                        return Err("旋钮圆屏页面编号需在 0..14 之间".to_string());
+                    }
+                    event_kind = "mirror";
+                    g.mirror_screen_id = screen_id;
+                    if let Some(fi) = focus_idx {
+                        g.mirror_focus_idx = fi;
+                    }
+                    if let Some(sv) = sub_value {
+                        g.mirror_sub_value = sv;
+                    }
+                    g.config.custom_mode_enabled = screen_id == 13;
+                    hw_payload = Some(vec![
+                        10,
+                        screen_id,
+                        focus_idx.unwrap_or(0xFF),
+                        sub_value.unwrap_or(0xFF),
+                    ]);
+                    summary = format!("虚拟圆屏导航 → 屏幕 #{screen_id}");
+                }
+                KnobActionInput::PomodoroControl { cmd, minutes } => {
+                    if cmd > 3 {
+                        return Err("番茄钟指令编号需在 0..3 之间".to_string());
+                    }
+                    let mins = minutes.unwrap_or(25).clamp(1, 60);
+                    event_kind = "pomodoro";
+                    g.mirror_screen_id = 11;
+                    g.mirror_focus_idx = mins;
+                    match cmd {
+                        0 => {
+                            g.mirror_sub_value = 0;
+                            g.pomo_rem_sec = (mins as u16) * 60;
+                            g.mirror_ui_flags &= !(1 << 2);
+                        }
+                        1 => {
+                            let was_paused = g.mirror_sub_value == 2;
+                            g.mirror_sub_value = 1;
+                            if minutes.is_some() || !was_paused || g.pomo_rem_sec == 0 {
+                                g.pomo_rem_sec = (mins as u16) * 60;
+                            }
+                            g.mirror_ui_flags |= 1 << 2;
+                        }
+                        2 => {
+                            g.mirror_sub_value = 2;
+                            g.mirror_ui_flags &= !(1 << 2);
+                        }
+                        _ => {
+                            g.mirror_sub_value = 0;
+                            g.pomo_rem_sec = (mins as u16) * 60;
+                            g.mirror_ui_flags &= !(1 << 2);
+                        }
+                    }
+                    hw_payload = Some(vec![11, cmd, minutes.unwrap_or(0), 0]);
+                    summary = format!("旋钮番茄钟指令 cmd={cmd} ({mins} 分钟)");
+                }
+                KnobActionInput::DismissNotify => {
+                    event_kind = "notify";
+                    g.active_notify_card = None;
+                    g.mirror_ui_flags &= !(1 << 1);
+                    hw_payload = Some(vec![12, 0, 0, 0]);
+                    summary = "已消除旋钮圆屏通知卡片".to_string();
+                }
+                KnobActionInput::PushNotifyCard {
+                    icon_id,
+                    r,
+                    g: gc,
+                    b,
+                    pulse_level,
+                    duration_secs,
+                    title,
+                    body,
+                } => {
+                    event_kind = "notify";
+                    let dur = duration_secs.clamp(2, 30);
+                    let pulse = pulse_level.min(3);
+                    let title_bytes: Vec<u8> = title.trim().bytes().take(24).collect();
+                    let body_bytes: Vec<u8> = body.trim().bytes().take(32).collect();
+                    let mut p = Vec::with_capacity(8 + title_bytes.len() + body_bytes.len());
+                    p.push(13);
+                    p.push(icon_id & 0x07);
+                    p.push(r);
+                    p.push(gc);
+                    p.push(b);
+                    p.push(pulse);
+                    p.push(dur);
+                    p.push(title_bytes.len() as u8);
+                    p.extend_from_slice(&title_bytes);
+                    p.extend_from_slice(&body_bytes);
+                    hw_payload = Some(p);
+                    g.mirror_ui_flags |= 1 << 1;
+                    g.active_notify_card = Some(KnobNotifyCardState {
+                        icon_id: icon_id & 0x07,
+                        r,
+                        g: gc,
+                        b,
+                        color: format!("#{:02X}{:02X}{:02X}", r, gc, b),
+                        title: if title.trim().is_empty() {
+                            "LX Notice".to_string()
+                        } else {
+                            title.trim().to_string()
+                        },
+                        body: body.trim().to_string(),
+                        pulse_level: pulse,
+                        duration_secs: dur,
+                        expires_at_ms: now_ms() + (dur as u64) * 1000,
+                    });
+                    summary = format!("已推送旋钮通知卡「{}」", title.trim());
+                }
                 KnobActionInput::ResetCounter => {
                     event_kind = "reset";
                     g.virtual_angle_deg = 0.0;
@@ -1212,6 +1460,7 @@ impl KnobService {
             return Err("旋钮实时遥测帧不完整或当前固件不支持 0x52".to_string());
         }
         let online = pkt.payload[1] != 0;
+        let wireless_rf = (pkt.payload[1] & 0x02) != 0;
         let mode = pkt.payload[2];
         let pressed = pkt.payload[3] != 0;
         let preset = pkt.payload[4] & 0x03;
@@ -1229,11 +1478,28 @@ impl KnobService {
             None
         };
 
+        let mirror_ext = if pkt.payload.len() >= 22 {
+            let sid = pkt.payload[15];
+            let fidx = pkt.payload[16];
+            let sval = pkt.payload[17];
+            let kbatt = if pkt.payload[18] <= 100 {
+                Some(pkt.payload[18])
+            } else {
+                None
+            };
+            let uflags = pkt.payload[19];
+            let prem = u16::from_le_bytes([pkt.payload[20], pkt.payload[21]]);
+            Some((sid, fidx, sval, kbatt, uflags, prem))
+        } else {
+            None
+        };
+
         let mut changed_evt: Option<KnobRealtimeEvent> = None;
         {
             let mut g = self.inner.lock().unwrap();
             g.hardware_synced = true;
             g.knob_uart_online = online;
+            g.wireless_rf = wireless_rf;
             g.knob_mode = mode;
             g.knob_pressed = pressed;
             g.config.active_preset = preset;
@@ -1245,6 +1511,17 @@ impl KnobService {
                     g.strain_debounce_ms = s_db;
                     g.strain_live_load_pct = s_load;
                     g.strain_span_counts = s_span;
+                }
+                if let Some((sid, fidx, sval, kbatt, uflags, prem)) = mirror_ext {
+                    g.mirror_screen_id = sid;
+                    g.mirror_focus_idx = fidx;
+                    g.mirror_sub_value = sval;
+                    g.knob_batt_pct = kbatt;
+                    g.mirror_ui_flags = uflags;
+                    g.pomo_rem_sec = prem;
+                    if (uflags & (1 << 1)) == 0 {
+                        g.active_notify_card = None;
+                    }
                 }
                 let in_servo_grace = now_ms().saturating_sub(g.last_remote_cmd_ms) < 750;
                 if !in_servo_grace {
@@ -1299,18 +1576,25 @@ mod tests {
         let mut cfg = KnobConfig::default();
         cfg.custom_mode_enabled = true;
         cfg.active_preset = 2;
+        cfg.trigger_mode = "wheel_ccw_fire".to_string();
         cfg.presets[2].name = "FIGMA_ZOOM".to_string();
         cfg.presets[2].haptic_profile = 10;
         cfg.presets[2].step_multiplier = 2;
         cfg.presets[2].cw = KnobBinding::key(0x01, 0x2E); // Ctrl + '='
         cfg.presets[2].ccw = KnobBinding::key(0x01, 0x2D); // Ctrl + '-'
-        cfg.presets[2].click = KnobBinding::mouse_wheel(true, 3); // Horizontal Pan
+        cfg.presets[2].click = KnobBinding {
+            kind: KnobActionKind::Builtin,
+            builtin_op: 10,
+            builtin_param: 5,
+            ..KnobBinding::none()
+        };
 
         let wire = encode_knob_wire(&cfg).expect("encode 140B wire");
         assert_eq!(wire.len(), KNOB_WIRE_BYTES);
         assert_eq!(wire[0], KNOB_CFG_VERSION);
         assert_eq!(wire[1], 1);
         assert_eq!(wire[2], 2);
+        assert_eq!(wire[3], 2);
 
         let decoded = decode_knob_wire(&wire).expect("decode 140B wire");
         assert_eq!(decoded, cfg);
@@ -1419,5 +1703,115 @@ mod tests {
                 ..
             }
         ));
+
+        let bh: KnobActionInput =
+            serde_json::from_str(r#"{"kind":"setBatteryHoldMode","holdMode":3}"#)
+                .expect("camelCase setBatteryHoldMode");
+        assert!(matches!(bh, KnobActionInput::SetBatteryHoldMode { hold_mode: 3 }));
+
+        let nav: KnobActionInput = serde_json::from_str(
+            r#"{"kind":"mirrorNavigate","screenId":11,"focusIdx":25,"subValue":1}"#,
+        )
+        .expect("camelCase mirrorNavigate");
+        assert!(matches!(
+            nav,
+            KnobActionInput::MirrorNavigate {
+                screen_id: 11,
+                focus_idx: Some(25),
+                sub_value: Some(1),
+            }
+        ));
+
+        let pomo: KnobActionInput =
+            serde_json::from_str(r#"{"kind":"pomodoroControl","cmd":1,"minutes":25}"#)
+                .expect("camelCase pomodoroControl");
+        assert!(matches!(
+            pomo,
+            KnobActionInput::PomodoroControl {
+                cmd: 1,
+                minutes: Some(25),
+            }
+        ));
+
+        let dis: KnobActionInput =
+            serde_json::from_str(r#"{"kind":"dismissNotify"}"#).expect("dismissNotify");
+        assert!(matches!(dis, KnobActionInput::DismissNotify));
+
+        let push: KnobActionInput = serde_json::from_str(
+            r#"{"kind":"pushNotifyCard","iconId":2,"r":52,"g":211,"b":153,"pulseLevel":2,"durationSecs":8,"title":"CI OK","body":"All checks passed"}"#,
+        )
+        .expect("camelCase pushNotifyCard");
+        assert!(matches!(
+            push,
+            KnobActionInput::PushNotifyCard {
+                icon_id: 2,
+                r: 52,
+                g: 211,
+                b: 153,
+                pulse_level: 2,
+                duration_secs: 8,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn phase_b_mirror_pomodoro_and_notify_card_work_locally_in_simulator_mode() {
+        let svc = KnobService::new();
+
+        let nav = svc
+            .execute_action(
+                None,
+                KnobActionInput::MirrorNavigate {
+                    screen_id: 12,
+                    focus_idx: Some(1),
+                    sub_value: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(nav.mirror_screen_id, 12);
+        assert_eq!(nav.mirror_focus_idx, 1);
+
+        let pomo_start = svc
+            .execute_action(
+                None,
+                KnobActionInput::PomodoroControl {
+                    cmd: 1,
+                    minutes: Some(15),
+                },
+            )
+            .unwrap();
+        assert_eq!(pomo_start.mirror_screen_id, 11);
+        assert_eq!(pomo_start.mirror_focus_idx, 15);
+        assert_eq!(pomo_start.mirror_sub_value, 1);
+        assert_eq!(pomo_start.pomo_rem_sec, 900);
+        assert_ne!(pomo_start.mirror_ui_flags & (1 << 2), 0);
+
+        let pushed = svc
+            .execute_action(
+                None,
+                KnobActionInput::PushNotifyCard {
+                    icon_id: 4,
+                    r: 248,
+                    g: 113,
+                    b: 113,
+                    pulse_level: 3,
+                    duration_secs: 10,
+                    title: "Build Alert".to_string(),
+                    body: "Check logs".to_string(),
+                },
+            )
+            .unwrap();
+        assert_ne!(pushed.mirror_ui_flags & (1 << 1), 0);
+        let card = pushed.active_notify_card.as_ref().expect("notify card stored");
+        assert_eq!(card.title, "Build Alert");
+        assert_eq!(card.body, "Check logs");
+        assert_eq!(card.icon_id, 4);
+
+        let dismissed = svc
+            .execute_action(None, KnobActionInput::DismissNotify)
+            .unwrap();
+        assert_eq!(dismissed.mirror_ui_flags & (1 << 1), 0);
+        assert!(dismissed.active_notify_card.is_none());
     }
 }

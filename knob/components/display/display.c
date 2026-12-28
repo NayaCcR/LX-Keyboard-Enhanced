@@ -35,6 +35,7 @@ static lv_disp_drv_t s_disp_drv;
 static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_t *s_display;
 static esp_lcd_panel_handle_t s_panel;
+static bool s_disp_sleeping;
 static esp_timer_handle_t s_tick_timer;
 static void *s_draw_buf1;
 static void *s_draw_buf2;
@@ -225,4 +226,18 @@ void display_unlock(void)
 lv_disp_t *display_get_lv_disp(void)
 {
     return s_display;
+}
+
+void display_set_sleep(bool sleep)
+{
+    if (s_panel == NULL || s_disp_sleeping == sleep) {
+        return;
+    }
+    s_disp_sleeping = sleep;
+    (void)esp_lcd_panel_disp_on_off(s_panel, !sleep);
+}
+
+bool display_is_sleeping(void)
+{
+    return s_disp_sleeping;
 }

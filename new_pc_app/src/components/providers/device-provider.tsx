@@ -28,6 +28,16 @@ const LEGACY_V2_CAPABILITIES: CapabilityFlags = {
   lighting: true,
   powerPolicy: true,
   customKeys: true,
+  knobCtrl: false,
+  hotSwitch: false,
+  diagLog: false,
+  nkroEager: false,
+  viaRaw: false,
+  typingHud: false,
+  touchBar: false,
+  keymapV3: false,
+  wifiNet: false,
+  otaWireless: false,
 };
 
 const DISCONNECTED_CAPABILITIES: CapabilityFlags = {
@@ -42,6 +52,16 @@ const DISCONNECTED_CAPABILITIES: CapabilityFlags = {
   lighting: true,
   powerPolicy: true,
   customKeys: true,
+  knobCtrl: false,
+  hotSwitch: false,
+  diagLog: false,
+  nkroEager: false,
+  viaRaw: false,
+  typingHud: false,
+  touchBar: false,
+  keymapV3: false,
+  wifiNet: false,
+  otaWireless: false,
 };
 
 export interface DeviceConnectionContextValue {

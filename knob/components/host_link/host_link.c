@@ -26,6 +26,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "knob_events.h"
+#include "nvs.h"
 
 #include <string.h>
 
@@ -56,12 +57,95 @@ static bool s_rf_inited = false;
 static bool s_rf_wifi_running = false;
 static volatile bool s_ble_coex_active = false;
 static volatile bool s_rf_force_reannounce = false;
+static volatile bool s_rf_force_start = false;
 static uint8_t s_knob_mac[6] = {0};
 static uint8_t s_rf_token[4] = {0};
+static bool s_rf_token_ready = false;
+static bool s_kb_peer_ready = false;
+static uint8_t s_kb_mac[6] = {0};
+static uint8_t s_kb_ch = 0;
+static uint8_t s_pending_kb_mac[6] = {0};
+static volatile bool s_pending_kb_mac_flag = false;
+static int64_t s_last_rf_telem_tx_us = 0;
 static uint8_t s_rf_chan_idx = 0;
 static const uint8_t kScanChannels[13] = {6, 1, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13};
 
 static void host_link_espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int data_len);
+
+static uint8_t host_link_find_chan_idx(uint8_t ch)
+{
+    for (uint8_t i = 0; i < 13; i++) {
+        if (kScanChannels[i] == ch) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+static void host_link_rf_load_nvs(void)
+{
+    if (s_rf_token_ready) {
+        return;
+    }
+    nvs_handle_t h;
+    if (nvs_open("lx_knob_rf", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t blob[11];
+        size_t sz = sizeof(blob);
+        if (nvs_get_blob(h, "peer", blob, &sz) == ESP_OK && sz == sizeof(blob) &&
+            blob[6] >= 1 && blob[6] <= 13) {
+            memcpy(s_kb_mac, blob, 6);
+            s_kb_ch = blob[6];
+            memcpy(s_rf_token, blob + 7, 4);
+            s_rf_chan_idx = host_link_find_chan_idx(s_kb_ch);
+            s_kb_peer_ready = true;
+            s_rf_token_ready = true;
+        }
+        nvs_close(h);
+    }
+    if (!s_rf_token_ready) {
+        uint32_t tok = esp_random();
+        memcpy(s_rf_token, &tok, 4);
+        s_rf_token_ready = true;
+    }
+}
+
+static void host_link_rf_save_nvs(void)
+{
+    if (!s_kb_peer_ready || s_kb_ch < 1 || s_kb_ch > 13) {
+        return;
+    }
+    nvs_handle_t h;
+    if (nvs_open("lx_knob_rf", NVS_READWRITE, &h) == ESP_OK) {
+        uint8_t blob[11];
+        memcpy(blob, s_kb_mac, 6);
+        blob[6] = s_kb_ch;
+        memcpy(blob + 7, s_rf_token, 4);
+        if (nvs_set_blob(h, "peer", blob, sizeof(blob)) == ESP_OK) {
+            (void)nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
+
+static void host_link_register_kb_peer(const uint8_t mac[6])
+{
+    esp_now_peer_info_t peer = {
+        .channel = 0,
+        .ifidx = WIFI_IF_STA,
+        .encrypt = false,
+    };
+    memcpy(peer.peer_addr, mac, 6);
+    esp_err_t rc = esp_now_is_peer_exist(mac) ? esp_now_mod_peer(&peer) : esp_now_add_peer(&peer);
+    if (rc == ESP_OK) {
+        s_kb_peer_ready = true;
+    }
+}
+
+void host_link_ensure_rf_bridge(void)
+{
+    s_rf_force_start = true;
+    s_rf_force_reannounce = true;
+}
 
 bool host_link_is_direct_rx_alive(void)
 {
@@ -97,6 +181,9 @@ void host_link_set_ble_coex_mode(bool ble_active)
                 (void)esp_wifi_set_channel(kScanChannels[s_rf_chan_idx], WIFI_SECOND_CHAN_NONE);
                 if (esp_now_init() == ESP_OK) {
                     (void)esp_now_register_recv_cb(host_link_espnow_recv_cb);
+                    if (s_kb_peer_ready) {
+                        host_link_register_kb_peer(s_kb_mac);
+                    }
                 }
                 s_rf_wifi_running = true;
                 s_rf_force_reannounce = true;
@@ -201,6 +288,89 @@ static void host_link_publish_keyboard_fw(const uint8_t *payload, uint8_t plen, 
     event_bus_publish(&evt, 0);
 }
 
+static void host_link_publish_typing_hud(const uint8_t *payload, uint8_t plen)
+{
+    if (plen < 11) {
+        return;
+    }
+    knob_event_t evt = {};
+    evt.type = KNOB_EVT_TYPING_HUD;
+    evt.data.typing_hud.wpm = (uint16_t)(payload[0] | ((uint16_t)payload[1] << 8));
+    evt.data.typing_hud.peak_wpm = (uint16_t)(payload[2] | ((uint16_t)payload[3] << 8));
+    evt.data.typing_hud.strokes = (uint32_t)payload[4] |
+                                  ((uint32_t)payload[5] << 8) |
+                                  ((uint32_t)payload[6] << 16) |
+                                  ((uint32_t)payload[7] << 24);
+    evt.data.typing_hud.active_mode = payload[8];
+    evt.data.typing_hud.ble_slot = payload[9];
+    evt.data.typing_hud.flags = payload[10];
+    size_t j = 0;
+    for (uint8_t i = 11; i < plen && j + 1 < sizeof(evt.data.typing_hud.kvm_label); i++) {
+        uint8_t ch = payload[i];
+        if (ch == 0) {
+            break;
+        }
+        if (ch >= 0x20 && ch <= 0x7E) {
+            evt.data.typing_hud.kvm_label[j++] = (char)ch;
+        }
+    }
+    evt.data.typing_hud.kvm_label[j] = '\0';
+    event_bus_publish(&evt, 0);
+}
+
+static void host_link_publish_notify_card(const uint8_t *payload, uint8_t plen)
+{
+    if (plen < 8) {
+        return;
+    }
+    knob_event_t evt = {};
+    evt.type = KNOB_EVT_NOTIFY_CARD;
+    evt.data.notify_card.icon_id = payload[0];
+    evt.data.notify_card.r = payload[1];
+    evt.data.notify_card.g = payload[2];
+    evt.data.notify_card.b = payload[3];
+    evt.data.notify_card.pulse_lvl = payload[4];
+    evt.data.notify_card.flags = payload[5];
+    evt.data.notify_card.dur_s = payload[6] < 2 ? 2 : (payload[6] > 30 ? 30 : payload[6]);
+    uint8_t tlen = payload[7];
+    if (8u + tlen > plen) {
+        tlen = (uint8_t)(plen - 8u);
+    }
+    size_t tcpy = tlen < sizeof(evt.data.notify_card.title) - 1 ? tlen : sizeof(evt.data.notify_card.title) - 1;
+    if (tcpy > 0) {
+        memcpy(evt.data.notify_card.title, payload + 8, tcpy);
+    }
+    evt.data.notify_card.title[tcpy] = '\0';
+    size_t brem = (size_t)plen - (8u + tlen);
+    size_t bcpy = brem < sizeof(evt.data.notify_card.body) - 1 ? brem : sizeof(evt.data.notify_card.body) - 1;
+    if (bcpy > 0) {
+        memcpy(evt.data.notify_card.body, payload + 8 + tlen, bcpy);
+    }
+    evt.data.notify_card.body[bcpy] = '\0';
+    event_bus_publish(&evt, 0);
+}
+
+static void host_link_publish_clock_sync(const uint8_t *payload, uint8_t plen)
+{
+    if (plen < 12) {
+        return;
+    }
+    knob_event_t evt = {};
+    evt.type = KNOB_EVT_CLOCK_SYNC;
+    evt.data.clock_sync.epoch = (uint32_t)payload[0] |
+                                ((uint32_t)payload[1] << 8) |
+                                ((uint32_t)payload[2] << 16) |
+                                ((uint32_t)payload[3] << 24);
+    evt.data.clock_sync.tz_min = (int16_t)((uint16_t)payload[4] | ((uint16_t)payload[5] << 8));
+    evt.data.clock_sync.kb_batt_pct = payload[6];
+    evt.data.clock_sync.kb_charging = payload[7];
+    evt.data.clock_sync.strokes = (uint32_t)payload[8] |
+                                  ((uint32_t)payload[9] << 8) |
+                                  ((uint32_t)payload[10] << 16) |
+                                  ((uint32_t)payload[11] << 24);
+    event_bus_publish(&evt, 0);
+}
+
 static void host_link_parse_rx(const uint8_t *frame, uint8_t len, bool from_rf)
 {
     if (len < 5) {
@@ -251,6 +421,12 @@ static void host_link_parse_rx(const uint8_t *frame, uint8_t len, bool from_rf)
         host_link_publish_remote_motor(payload, plen);
     } else if (type == HOST_MSG_KEYBOARD_FW && plen >= 2) {
         host_link_publish_keyboard_fw(payload, plen, from_rf);
+    } else if (type == HOST_MSG_TYPING_HUD && plen >= 11) {
+        host_link_publish_typing_hud(payload, plen);
+    } else if (type == HOST_MSG_NOTIFY_CARD && plen >= 8) {
+        host_link_publish_notify_card(payload, plen);
+    } else if (type == HOST_MSG_CLOCK_SYNC && plen >= 12) {
+        host_link_publish_clock_sync(payload, plen);
     }
 }
 
@@ -287,7 +463,6 @@ static void host_link_feed_bytes(rx_parser_t *p, const uint8_t *buf, int n, bool
 
 static void host_link_espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int data_len)
 {
-    (void)info;
     if (!data || data_len < 14 || !s_rf_rx_q) {
         return;
     }
@@ -296,6 +471,10 @@ static void host_link_espnow_recv_cb(const esp_now_recv_info_t *info, const uint
     }
     if (memcmp(data + 4, s_rf_token, 4) != 0) {
         return;
+    }
+    if (info && info->src_addr) {
+        memcpy(s_pending_kb_mac, info->src_addr, 6);
+        s_pending_kb_mac_flag = true;
     }
     const uint8_t *body = data + 8;
     int rem = data_len - 8;
@@ -314,12 +493,11 @@ static void host_link_espnow_ensure_started(void)
     if (s_rf_inited) {
         return;
     }
+    host_link_rf_load_nvs();
     s_rf_rx_q = xQueueCreate(16, sizeof(rf_rx_chunk_t));
     if (!s_rf_rx_q) {
         return;
     }
-    uint32_t tok = esp_random();
-    memcpy(s_rf_token, &tok, 4);
 
     esp_err_t err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -342,7 +520,7 @@ static void host_link_espnow_ensure_started(void)
     }
     (void)esp_wifi_set_ps(s_ble_coex_active ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
     (void)esp_wifi_set_max_tx_power(40);
-    (void)esp_wifi_set_channel(kScanChannels[0], WIFI_SECOND_CHAN_NONE);
+    (void)esp_wifi_set_channel(kScanChannels[s_rf_chan_idx], WIFI_SECOND_CHAN_NONE);
     (void)esp_wifi_get_mac(WIFI_IF_STA, s_knob_mac);
 
     if (esp_now_init() != ESP_OK) {
@@ -351,11 +529,15 @@ static void host_link_espnow_ensure_started(void)
     if (esp_now_register_recv_cb(host_link_espnow_recv_cb) != ESP_OK) {
         return;
     }
+    if (s_kb_peer_ready) {
+        host_link_register_kb_peer(s_kb_mac);
+    }
     s_rf_inited = true;
     s_rf_wifi_running = true;
-    ESP_LOGI(TAG, "ESP-NOW fallback RX ready mac=%02X:%02X:%02X:%02X:%02X:%02X",
+    ESP_LOGI(TAG, "ESP-NOW bridge ready mac=%02X:%02X:%02X:%02X:%02X:%02X ch=%u peer=%u",
              s_knob_mac[0], s_knob_mac[1], s_knob_mac[2],
-             s_knob_mac[3], s_knob_mac[4], s_knob_mac[5]);
+             s_knob_mac[3], s_knob_mac[4], s_knob_mac[5],
+             kScanChannels[s_rf_chan_idx], s_kb_peer_ready ? 1 : 0);
 }
 
 static void host_link_send_rf_beacon_uart(uint8_t cur_chan)
@@ -400,14 +582,34 @@ static void host_link_rx_task(void *arg)
         }
 
         int64_t now_us = esp_timer_get_time();
-        /* 上电 600ms 内若原生 RX44 未收到包，则自动启用 ESP-NOW 2.4GHz 回传接收桥（蓝牙拨盘独占期间暂停） */
-        if (!s_ble_coex_active && !host_link_is_direct_rx_alive() && (now_us - boot_us) > 600000LL) {
+        /* 上电 600ms 内若原生 RX44 未收到包，或进入自定义无线键模式请求预热 RF 桥，则自动启用 ESP-NOW 双向无线桥 */
+        bool need_rf = !s_ble_coex_active &&
+                       (s_rf_force_start || (!host_link_is_direct_rx_alive() && (now_us - boot_us) > 600000LL));
+        if (need_rf) {
             if (!s_rf_inited) {
                 host_link_espnow_ensure_started();
                 last_hop_us = now_us;
                 last_beacon_us = 0;
             }
             if (s_rf_inited && s_rf_wifi_running) {
+                if (s_pending_kb_mac_flag) {
+                    uint8_t new_mac[6];
+                    memcpy(new_mac, s_pending_kb_mac, 6);
+                    s_pending_kb_mac_flag = false;
+                    uint8_t cur_ch = kScanChannels[s_rf_chan_idx];
+                    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+                    (void)esp_wifi_get_channel(&cur_ch, &sec);
+                    bool changed = !s_kb_peer_ready || memcmp(s_kb_mac, new_mac, 6) != 0 || s_kb_ch != cur_ch;
+                    memcpy(s_kb_mac, new_mac, 6);
+                    s_kb_ch = cur_ch;
+                    host_link_register_kb_peer(s_kb_mac);
+                    if (changed) {
+                        host_link_rf_save_nvs();
+                        ESP_LOGI(TAG, "Learned keyboard RF peer %02X:%02X:%02X:%02X:%02X:%02X ch=%u",
+                                 s_kb_mac[0], s_kb_mac[1], s_kb_mac[2],
+                                 s_kb_mac[3], s_kb_mac[4], s_kb_mac[5], s_kb_ch);
+                    }
+                }
                 if (s_rf_force_reannounce) {
                     s_rf_force_reannounce = false;
                     last_beacon_us = now_us;
@@ -415,7 +617,11 @@ static void host_link_rx_task(void *arg)
                 }
                 bool rf_locked = (s_last_rf_rx_us > 0) && ((now_us - s_last_rf_rx_us) < RF_RX_ALIVE_US);
                 if (!rf_locked) {
-                    if ((now_us - last_hop_us) >= RF_HOP_INTERVAL_US) {
+                    /* 已保存键盘配对信道时，优先长驻该信道（3s）保障离座首包必达，再做扫描跳频 */
+                    int64_t hop_interval = (s_kb_peer_ready && kScanChannels[s_rf_chan_idx] == s_kb_ch)
+                                               ? 3000000LL
+                                               : RF_HOP_INTERVAL_US;
+                    if ((now_us - last_hop_us) >= hop_interval) {
                         s_rf_chan_idx = (uint8_t)((s_rf_chan_idx + 1) % 13);
                         uint8_t ch = kScanChannels[s_rf_chan_idx];
                         (void)esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
@@ -502,6 +708,39 @@ esp_err_t host_link_send_frame(host_msg_type_t type, const uint8_t *payload, uin
 
     int written = uart_write_bytes(BOARD_HOST_UART_NUM, frame, idx);
     xSemaphoreGive(s_uart_mtx);
+
+    /* 离座无线反向 ESP-NOW 上行（LXE 0x02）：自定义键事件/远程命令零延迟直发，遥测限频 4Hz 省电 */
+    if (type != HOST_MSG_DEVICE_STATUS && s_rf_inited && s_rf_wifi_running &&
+        !s_ble_coex_active && s_kb_peer_ready) {
+        bool send_rf = true;
+        if (type == HOST_MSG_KNOB_TELEMETRY) {
+            int64_t now_us = esp_timer_get_time();
+            if ((now_us - s_last_rf_telem_tx_us) < 250000LL) {
+                send_rf = false;
+            } else {
+                s_last_rf_telem_tx_us = now_us;
+            }
+        }
+        if (send_rf) {
+            /* 触发按键事件且尚未锁频时，优先回切到记忆的键盘信道确保首包命中 */
+            if (type == HOST_MSG_KNOB_INPUT && s_kb_ch >= 1 && s_kb_ch <= 13) {
+                int64_t now_us = esp_timer_get_time();
+                bool rf_locked = (s_last_rf_rx_us > 0) && ((now_us - s_last_rf_rx_us) < RF_RX_ALIVE_US);
+                if (!rf_locked && kScanChannels[s_rf_chan_idx] != s_kb_ch) {
+                    s_rf_chan_idx = host_link_find_chan_idx(s_kb_ch);
+                    (void)esp_wifi_set_channel(s_kb_ch, WIFI_SECOND_CHAN_NONE);
+                }
+            }
+            uint8_t pkt[8 + sizeof(frame)];
+            pkt[0] = 'L';
+            pkt[1] = 'X';
+            pkt[2] = 'E';
+            pkt[3] = 0x02;
+            memcpy(pkt + 4, s_rf_token, 4);
+            memcpy(pkt + 8, frame, idx);
+            (void)esp_now_send(s_kb_mac, pkt, (size_t)(8 + idx));
+        }
+    }
     return written == idx ? ESP_OK : ESP_FAIL;
 }
 
@@ -512,12 +751,15 @@ static host_msg_type_t host_link_map_remote_type(remote_cmd_t cmd)
     case REMOTE_LINK_BLE:
     case REMOTE_LINK_WIFI:
     case REMOTE_LINK_ESPNOW:
+    case REMOTE_LINK_SLE:
+    case REMOTE_LINK_BLE_SLOT:
         return HOST_MSG_REMOTE_LINK;
     case REMOTE_LED_HSV:
     case REMOTE_LED_HSV_COMMIT:
         return HOST_MSG_REMOTE_LED_COLOR;
     case REMOTE_LED_BREATH:
     case REMOTE_LED_RHYTHM:
+    case REMOTE_LED_MODE_EX:
         return HOST_MSG_REMOTE_LED_MODE;
     case REMOTE_AUDIO_MUTE:
     case REMOTE_AUDIO_UNMUTE:
@@ -534,6 +776,18 @@ esp_err_t host_link_send_remote_cmd(remote_cmd_t cmd, uint8_t arg0, uint8_t arg1
         uint8_t payload[4] = { (uint8_t)cmd, arg0, arg1, arg2 };
         return host_link_send_frame(type, payload, 4);
     }
+    if (cmd == REMOTE_LINK_SLE) {
+        uint8_t payload[3] = { 4, 0, 0 };
+        return host_link_send_frame(HOST_MSG_REMOTE_LINK, payload, 3);
+    }
+    if (cmd == REMOTE_LINK_BLE_SLOT) {
+        uint8_t payload[3] = { 1, (uint8_t)(0x80u | (arg0 & 0x03u)), 0 };
+        return host_link_send_frame(HOST_MSG_REMOTE_LINK, payload, 3);
+    }
+    if (cmd == REMOTE_LED_MODE_EX) {
+        uint8_t payload[3] = { 0x10u, arg0, 0 };
+        return host_link_send_frame(HOST_MSG_REMOTE_LED_MODE, payload, 3);
+    }
     uint8_t payload[3] = { (uint8_t)cmd, arg0, arg1 };
     return host_link_send_frame(type, payload, 3);
 }
@@ -544,6 +798,12 @@ esp_err_t host_link_send_knob_input(uint8_t kind, int8_t delta, uint8_t held)
     return host_link_send_frame(HOST_MSG_KNOB_INPUT, payload, sizeof(payload));
 }
 
+esp_err_t host_link_send_pomo_done(uint8_t minutes, uint8_t kind)
+{
+    uint8_t payload[2] = { minutes, kind };
+    return host_link_send_frame(HOST_MSG_POMO_DONE, payload, sizeof(payload));
+}
+
 esp_err_t host_link_send_knob_telemetry(uint8_t mode,
                                         uint8_t pressed,
                                         int16_t angle_decideg,
@@ -551,7 +811,13 @@ esp_err_t host_link_send_knob_telemetry(uint8_t mode,
                                         uint8_t strain_press_pct,
                                         uint8_t strain_debounce_ms,
                                         uint8_t strain_live_load_pct,
-                                        uint16_t strain_span_div16)
+                                        uint16_t strain_span_div16,
+                                        uint8_t screen_id,
+                                        uint8_t focus_idx,
+                                        uint8_t sub_value,
+                                        uint8_t knob_batt_pct,
+                                        uint8_t ui_flags,
+                                        uint16_t pomo_rem_sec)
 {
     int64_t now_us = esp_timer_get_time();
     bool direct_ok = host_link_is_direct_rx_alive();
@@ -559,7 +825,7 @@ esp_err_t host_link_send_knob_telemetry(uint8_t mode,
     uint8_t pressed_wire = (uint8_t)(((pressed != 0) ? HOST_LINK_TELEM_PRESSED_MASK : 0u) |
                                      (direct_ok ? HOST_LINK_TELEM_DIRECT_RX_OK : 0u) |
                                      (rf_ok ? HOST_LINK_TELEM_HDX_RX_OK : 0u));
-    uint8_t payload[11] = {
+    uint8_t payload[18] = {
         mode,
         pressed_wire,
         (uint8_t)(angle_decideg & 0xFF),
@@ -571,6 +837,13 @@ esp_err_t host_link_send_knob_telemetry(uint8_t mode,
         strain_live_load_pct,
         (uint8_t)(strain_span_div16 & 0xFF),
         (uint8_t)(strain_span_div16 >> 8),
+        screen_id,
+        focus_idx,
+        sub_value,
+        knob_batt_pct,
+        ui_flags,
+        (uint8_t)(pomo_rem_sec & 0xFF),
+        (uint8_t)(pomo_rem_sec >> 8),
     };
     return host_link_send_frame(HOST_MSG_KNOB_TELEMETRY, payload, sizeof(payload));
 }

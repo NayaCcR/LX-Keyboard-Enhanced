@@ -3,15 +3,20 @@
  * @brief HX711 24 位 ADC 位 bang 读取
  *
  * DOUT 就绪低电平有效；SCK 脉冲读 24 位有符号值，增益 128 一次脉冲。
+ * 每个 SCK 高电平脉冲放进临界区（~1.5 us），防止被高优先级 UI/射频任务抢占导致
+ * SCK 高电平超过 60 us 触发 HX711 异常掉电复位及假按压毛刺。
  */
 
 #include "hx711.h"
 
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 
 static int s_dout = -1;
 static int s_sck = -1;
+static portMUX_TYPE s_hx_mux = portMUX_INITIALIZER_UNLOCKED;
 
 esp_err_t hx711_init(int dout_gpio, int sck_gpio)
 {
@@ -53,16 +58,21 @@ int32_t hx711_read_raw(void)
     }
 
     for (int i = 0; i < 24; i++) {
+        portENTER_CRITICAL(&s_hx_mux);
         gpio_set_level(s_sck, 1);
         esp_rom_delay_us(1);
-        value = (value << 1) | gpio_get_level(s_dout);
+        int bit = gpio_get_level(s_dout);
         gpio_set_level(s_sck, 0);
+        portEXIT_CRITICAL(&s_hx_mux);
+        value = (value << 1) | bit;
         esp_rom_delay_us(1);
     }
 
+    portENTER_CRITICAL(&s_hx_mux);
     gpio_set_level(s_sck, 1);
     esp_rom_delay_us(1);
     gpio_set_level(s_sck, 0);
+    portEXIT_CRITICAL(&s_hx_mux);
     esp_rom_delay_us(1);
 
     if (value & 0x800000) {

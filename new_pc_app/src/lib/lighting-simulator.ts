@@ -366,6 +366,93 @@ export function renderLightingFrame(
       }
       pixels[i] = firmwareHsvToRgb(hue, draft.saturation, Math.min(peakV, val));
     }
+  } else if (mode >= 15 && mode <= 18) {
+    // 交互式打字特效演示（15 余晖 / 16 2D 涟漪 / 17 十字激光 / 18 糖果霓虹）
+    const lifeMs = Math.max(260, 1400 - speed * 11);
+    const stepMs = 240;
+    const baseV = Math.round(peakV / (mode === 15 || mode === 18 ? 6 : 7));
+    const accentH = (draft.hue + 72) & 255;
+    const demoKeys = [52, 51, 50, 49, 46, 45, 44, 30, 31, 35, 36, 70, 58, 60];
+    const curStep = Math.floor(nowMs / stepMs);
+    const waves: Array<{ led: number; x: number; y: number; hue: number; age: number }> = [];
+    for (let s = curStep - 5; s <= curStep; s += 1) {
+      const age = nowMs - s * stepMs;
+      if (age < 0 || age >= lifeMs) continue;
+      const led = demoKeys[((s % demoKeys.length) + demoKeys.length) % demoKeys.length];
+      const [wx, wy] = FIRMWARE_KEY_XY[led] ?? [10, 4];
+      waves.push({ led, x: wx, y: wy, hue: (s * 47 + 24) & 255, age });
+    }
+    const ringBaseRgb = firmwareHsvToRgb(draft.hue, draft.saturation, baseV);
+    for (let i = 0; i < BOARD_LED_COUNT; i += 1) {
+      if (i >= 80) {
+        pixels[i] = ringBaseRgb;
+        continue;
+      }
+      const [kx, ky] = FIRMWARE_KEY_XY[i] ?? [0, 0];
+      let val = baseV;
+      let hue = draft.hue;
+      let sat = draft.saturation;
+      if (mode === 15 || mode === 18) {
+        for (const w of waves) {
+          if (w.led !== i) continue;
+          const rem = (lifeMs - w.age) / lifeMs;
+          const add = (peakV - baseV) * rem * rem;
+          if (baseV + add > val) {
+            val = baseV + add;
+            hue = mode === 18 ? w.hue : rem > 0.5 ? accentH : draft.hue;
+            sat = mode === 18 ? 255 : draft.saturation;
+          }
+        }
+      } else if (mode === 16) {
+        let bestAdd = 0;
+        let bestH = accentH;
+        for (const w of waves) {
+          const adx = Math.abs(kx - w.x);
+          const ady = Math.abs(ky - w.y);
+          const dist10 = adx > ady ? adx * 10 + ady * 4 : ady * 10 + adx * 4;
+          const front10 = (w.age * 220) / lifeMs;
+          const diff10 = Math.abs(dist10 - front10);
+          if (diff10 < 36) {
+            const env = (lifeMs - w.age) / lifeMs;
+            const add = ((peakV - baseV) * (36 - diff10) * env) / 36;
+            val += add;
+            if (add > bestAdd) {
+              bestAdd = add;
+              bestH = (w.hue + Math.floor(front10 / 4)) & 255;
+            }
+          }
+        }
+        if (bestAdd > 10) {
+          hue = bestH;
+          sat = 255;
+        }
+      } else if (mode === 17) {
+        let bestAdd = 0;
+        let bestH = accentH;
+        for (const w of waves) {
+          const adx = Math.abs(kx - w.x);
+          const ady = Math.abs(ky - w.y);
+          const dist = ady <= 1 ? adx : adx <= 1 ? ady * 2 : -1;
+          if (dist < 0) continue;
+          const front = (w.age * 28) / lifeMs;
+          const diff = Math.abs(dist - front);
+          if (diff <= 4) {
+            const env = (lifeMs - w.age) / lifeMs;
+            const add = ((peakV - baseV) * (5 - diff) * env) / 5;
+            val += add;
+            if (add > bestAdd) {
+              bestAdd = add;
+              bestH = w.hue;
+            }
+          }
+        }
+        if (bestAdd > 10) {
+          hue = bestH;
+          sat = 255;
+        }
+      }
+      pixels[i] = firmwareHsvToRgb(hue, sat, Math.min(peakV, Math.round(val)));
+    }
   }
 
   // 2. 状态指示灯叠层 80..82（CAPS / NUM / LINK）

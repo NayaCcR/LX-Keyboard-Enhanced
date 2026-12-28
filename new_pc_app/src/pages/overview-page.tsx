@@ -30,6 +30,8 @@ import {
 } from "lucide-react";
 import { useDeviceConnection } from "@/components/providers/device-provider";
 import { useAppPreferences } from "@/components/providers/preferences-provider";
+import { DiagLogCard } from "@/components/overview/diag-log-card";
+import { TypingHeatmapCard } from "@/components/overview/typing-heatmap-card";
 import type { CapabilityFlags } from "@/lib/tauri";
 
 function formatUptime(ms: number): string {
@@ -92,6 +94,66 @@ const CAPABILITY_ITEMS: ReadonlyArray<{
     code: "CAP_POWER_POLICY",
     label: "电源节能策略",
     hint: "支持空闲自动熄灯、自动关机与低电关灯阈值",
+  },
+  {
+    key: "knobCtrl",
+    code: "CAP_KNOB_CTRL",
+    label: "旋钮联动控制",
+    hint: "支持通过键盘链路读写旋钮阻尼手感、屏显与应用设置",
+  },
+  {
+    key: "hotSwitch",
+    code: "CAP_HOT_SWITCH",
+    label: "五模零重启热切",
+    hint: "Pure 版常驻 TinyUSB Device，五模切换零重启且不断开 USB 串口",
+  },
+  {
+    key: "diagLog",
+    code: "CAP_DIAG_LOG",
+    label: "环形诊断黑匣子",
+    hint: "PSRAM 常驻 256 条系统/蓝牙/模式日志与 120 点电池轨迹（全版本）",
+  },
+  {
+    key: "nkroEager",
+    code: "CAP_NKRO_EAGER",
+    label: "极速防抖 + NKRO",
+    hint: "非对称 Eager-Press 0ms 触发防抖 + USB Report ID 4 全键无冲",
+  },
+  {
+    key: "viaRaw",
+    code: "CAP_VIA_RAW",
+    label: "内置 VIA v11",
+    hint: "USB Raw HID (0xFF60:0x61) 支持 usevia.app 4 层全键改键与 16 组宏",
+  },
+  {
+    key: "typingHud",
+    code: "CAP_TYPING_HUD",
+    label: "热力图与 WPM HUD",
+    hint: "80 键打字热力图 + 旋钮圆屏 270° 实时 WPM 手速表与 KVM 弹窗",
+  },
+  {
+    key: "touchBar",
+    code: "CAP_TOUCH_BAR",
+    label: "前缘电容触摸条",
+    hint: "V1 前缘 6 格金属电容触摸条横滑手势（水平滚轮/音量/亮度）",
+  },
+  {
+    key: "keymapV3",
+    code: "CAP_KEYMAP_V3",
+    label: "原生可视化改键",
+    hint: "LX v3 4 层 80 键动态改键与 16 组文本宏（与 VIA 实时同步）",
+  },
+  {
+    key: "wifiNet",
+    code: "CAP_WIFI_NET",
+    label: "Wi-Fi Web & MQTT",
+    hint: "无线配网、内置轻网页控制台、mDNS 发现与 MQTT 通知光波/震动联动",
+  },
+  {
+    key: "otaWireless",
+    code: "CAP_OTA_WIRELESS",
+    label: "统一无线 OTA",
+    hint: "Wi-Fi HTTP 秒刷 + BLE 兜底双槽 OTA，支持 SHA-256 校验与异常自动回滚",
   },
 ];
 
@@ -332,24 +394,34 @@ export function OverviewPage() {
               label="USB 与外接鼠标"
               icon={<Cable className="h-4 w-4" />}
               value={
-                status.activeInput === 0
-                  ? "有线键鼠 + Hub"
-                  : status.usbRole === 0
-                    ? "CDC 在线 + Hub 鼠标"
-                    : "纯无线 + H1 转发"
+                info.capabilities.hotSwitch
+                  ? status.activeInput === 0
+                    ? "Pure 有线 + CDC"
+                    : "Pure 常驻 CDC + Hub"
+                  : status.activeInput === 0
+                    ? "有线键鼠 + Hub"
+                    : status.usbRole === 0
+                      ? "CDC 在线 + Hub 鼠标"
+                      : "纯无线 + H1 转发"
               }
               detail={
-                status.activeInput === 0
-                  ? status.usbMounted
-                    ? "USB 键鼠、CDC 与内置 Hub 直连"
-                    : "等待电脑 USB 主机挂载"
-                  : status.usbRole === 0
-                    ? "已保留 CDC，H1 鼠标经内置 Hub 直连电脑"
-                    : status.activeInput === 4
-                      ? "CDC 已关闭（SLE 暂不转发无线鼠标）"
-                      : status.usbHostMouseConnected
-                        ? `H1 外接鼠标正随 ${status.activeInputLabel} 转发`
-                        : "CDC 已关闭，等待 H1 外接鼠标接入"
+                info.capabilities.hotSwitch
+                  ? status.activeInput === 0
+                    ? status.usbMounted
+                      ? "常驻 TinyUSB Device（五模零重启热切），H1 鼠标经内置 Hub 直连电脑"
+                      : "Pure 常驻 USB Device，等待电脑 USB 主机挂载"
+                    : "无线输入时仍常驻 USB CDC 调参口，五模零重启秒切；H1 鼠标插线走内置 Hub"
+                  : status.activeInput === 0
+                    ? status.usbMounted
+                      ? "USB 键鼠、CDC 与内置 Hub 直连"
+                      : "等待电脑 USB 主机挂载"
+                    : status.usbRole === 0
+                      ? "已保留 CDC，H1 鼠标经内置 Hub 直连电脑"
+                      : status.activeInput === 4
+                        ? "CDC 已关闭（SLE 暂不转发无线鼠标）"
+                        : status.usbHostMouseConnected
+                          ? `H1 外接鼠标正随 ${status.activeInputLabel} 转发`
+                          : "CDC 已关闭，等待 H1 外接鼠标接入"
               }
             />
 
@@ -511,11 +583,16 @@ export function OverviewPage() {
                           : `BLE 已绑定 ${status.bleBondCount} 台`
                     }
                   />
+                  {info.capabilities.hotSwitch && (
+                    <StatusBadge status="healthy" label="Pure 五模零重启热切" />
+                  )}
                   <StatusBadge
                     status={status.voiceCompiledIn ? (status.voiceActive ? "running" : "ready") : "idle"}
                     label={
                       !status.voiceCompiledIn
-                        ? "无语音模块 (精简固件)"
+                        ? info.capabilities.hotSwitch
+                          ? "Pure 无语音 · 高余量"
+                          : "无语音模块 (精简固件)"
                         : status.voiceActive
                           ? "语音采集中"
                           : "语音模块就绪"
@@ -525,6 +602,16 @@ export function OverviewPage() {
               </CardContent>
             </Card>
           </div>
+
+          {/* 80 键打字热力图与实时 WPM 手速表 */}
+          {info.capabilities.typingHud && (
+            <TypingHeatmapCard target={resolvedTarget} enabled={Boolean(overview?.v3Supported)} />
+          )}
+
+          {/* PSRAM 环形诊断日志与电池历史黑匣子 */}
+          {info.capabilities.diagLog && (
+            <DiagLogCard target={resolvedTarget} enabled={Boolean(overview?.v3Supported)} />
+          )}
 
           {/* 固件能力位矩阵（开发者选项开启时展示） */}
           {developerMode && (

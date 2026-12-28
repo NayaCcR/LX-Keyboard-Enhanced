@@ -146,3 +146,67 @@ body::before {
     animation: none !important;
   }
 }
+
+/* Fix NyaStack AppShell Dock 50vw shrink-to-fit clamp (fixed left-1/2 + width:auto
+ * caps the frosted pill at 50vw in Chromium/WebView2 when 8+1 items exceed 50vw)
+ * and widen 5-column two-row Dock so Chinese labels never spill or truncate. */
+nav.nya-shell-dock {
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  transform: none;
+  width: fit-content;
+  max-width: calc(100vw - 1.25rem);
+  bottom: calc(var(--lx-dock-bottom, 1.375rem) + env(safe-area-inset-bottom, 0px)) !important;
+}
+
+/* Footer stays flush at the very bottom; Dock smoothly lifts 16px above the footer when visible. */
+.nya-dock-shell .nya-dock-footer {
+  padding-bottom: 0 !important;
+}
+
+.nya-dock-shell .nya-dock-main {
+  padding-bottom: calc(var(--lx-dock-height, 3.5rem) + 2.25rem) !important;
+}
+
+.nya-dock-shell .nya-scroll-to-top-dock {
+  bottom: calc(
+    var(--lx-dock-bottom, 1.375rem) + var(--lx-dock-height, 3.5rem) + 0.75rem +
+      env(safe-area-inset-bottom, 0px)
+  ) !important;
+}
+
+nav.nya-shell-dock .nya-shell-dock-bar {
+  width: auto;
+  max-width: 100%;
+}
+
+nav.nya-shell-dock .nya-dock-label {
+  white-space: nowrap;
+}
+
+nav.nya-shell-dock[data-dock-compact="two-row"][data-dock-overflow="true"],
+nav.nya-shell-dock[data-dock-compact="two-row"][data-dock-rows="2"] {
+  width: min(calc(100vw - 1.25rem), max(var(--nya-dock-compact-max-w, 28rem), 44rem));
+}
+
+nav.nya-shell-dock[data-dock-compact="two-row"][data-dock-overflow="true"] .nya-shell-dock-bar,
+nav.nya-shell-dock[data-dock-compact="two-row"][data-dock-rows="2"] .nya-shell-dock-bar {
+  width: 100%;
+}
+
+@media (max-width: 900px) {
+  nav.nya-shell-dock[data-dock-compact="two-row"] {
+    width: min(calc(100vw - 1.25rem), max(var(--nya-dock-compact-max-w, 28rem), 44rem));
+  }
+
+  nav.nya-shell-dock[data-dock-compact="two-row"] .nya-shell-dock-bar {
+    width: 100%;
+  }
+}
+
+@media (max-width: 380px) {
+  nav.nya-shell-dock[data-dock-compact="two-row"] {
+    width: calc(100vw - 1rem);
+  }
+}

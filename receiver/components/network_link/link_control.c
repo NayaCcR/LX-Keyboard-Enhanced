@@ -29,6 +29,10 @@ static void (*s_stats_handler)(const uint8_t values[3]);
 static void (*s_palette_set)(unsigned slot,const uint8_t rgb[3]);
 static bool (*s_palette_get)(unsigned slot,uint8_t rgb[3]);
 void link_control_set_stats_handler(void (*handler)(const uint8_t values[3])) { s_stats_handler=handler; }
+void link_control_set_mode(uint8_t mode)
+{
+    portENTER_CRITICAL(&s_lock);s_mode=mode;portEXIT_CRITICAL(&s_lock);
+}
 void link_control_set_palette_handlers(void (*set)(unsigned slot,const uint8_t rgb[3]),
     bool (*get)(unsigned slot,uint8_t rgb[3])) { s_palette_set=set;s_palette_get=get; }
 unsigned link_control_band(unsigned index)

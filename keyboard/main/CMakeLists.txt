@@ -18,6 +18,11 @@ set(LX_MAIN_SRCS
     "sle_keys.c"
     "keypad_link.c"
     "touch_bar.c"
+    "diag_log.c"
+    "typing_stats.c"
+    "via_keymap.c"
+    "ota_mgr.c"
+    "net_services.c"
     "lx_v3.c"
 )
 
@@ -36,6 +41,12 @@ set(LX_MAIN_REQUIRES
     esp_driver_gptimer
     esp_adc
     esp_app_format
+    app_update
+    esp_http_server
+    mqtt
+    spiffs
+    espcoredump
+    cjson
     esp_pm
     esp_timer
     esp_psram
@@ -50,7 +61,7 @@ set(LX_MAIN_REQUIRES
 
 set(LX_MAIN_EMBED_FILES "")
 set(LX_BUILD_VOICE ON)
-if(LX_NO_VOICE)
+if(LX_EDITION_PURE OR LX_NO_VOICE)
     set(LX_BUILD_VOICE OFF)
 elseif(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT CONFIG_LX_VOICE_ENABLED)
     set(LX_BUILD_VOICE OFF)
@@ -77,7 +88,6 @@ if(LX_BUILD_VOICE)
         esp_codec_dev
         esp-sr
         esp_http_client
-        cjson
         esp_audio_codec
         esp_websocket_client
     )

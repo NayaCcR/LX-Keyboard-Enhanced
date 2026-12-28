@@ -1,3 +1,4 @@
-# Layered after sdkconfig.defaults for the compile-time no-voice firmware variant.
+# Legacy alias for sdkconfig.pure (compile-time voice-free Pure edition).
 CONFIG_LX_VOICE_ENABLED=n
+CONFIG_LX_EDITION_PURE=y
 CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=n

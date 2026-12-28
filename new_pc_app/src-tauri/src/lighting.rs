@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::device::{is_device_present, resolve_keyboard_usb, UsbDevice};
 use crate::protocol::{KIND_LIGHTING, KIND_LIGHTING_REPLY};
 
-pub const MODE_LABELS: [&str; 15] = [
+pub const MODE_LABELS: [&str; 19] = [
     "常亮",
     "呼吸",
     "律动",
@@ -24,9 +24,13 @@ pub const MODE_LABELS: [&str; 15] = [
     "区域涟漪",
     "频谱·渐进",
     "频谱·翻转",
+    "按键余晖",
+    "按键涟漪",
+    "按键激光",
+    "糖果霓虹",
 ];
 
-pub const AVAILABLE_MODES: [u8; 13] = [0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5];
+pub const AVAILABLE_MODES: [u8; 17] = [0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 5];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightingEffect {
@@ -282,7 +286,10 @@ mod tests {
             }
         );
         assert_eq!(MODE_LABELS[effect.mode as usize], "彩虹·流动");
-        assert!(parse_effect_reply(&[1, 2, 0, 0, 15, 0, 0, 0, 60], 2).is_err());
+        let reactive = parse_effect_reply(&[1, 2, 0, 0, 16, 40, 255, 200, 60], 2)
+            .expect("mode 16 reactive ripple valid");
+        assert_eq!(MODE_LABELS[reactive.mode as usize], "按键涟漪");
+        assert!(parse_effect_reply(&[1, 2, 0, 0, 19, 0, 0, 0, 60], 2).is_err());
         assert!(parse_effect_reply(&[1, 2, 0, 0, 0, 0, 0, 0, 0], 2).is_err());
         assert!(parse_effect_reply(&[1, 3, 2, 0, 0, 0, 0, 0, 60], 3).is_err());
     }

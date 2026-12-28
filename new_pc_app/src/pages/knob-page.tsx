@@ -26,6 +26,7 @@ import {
   Keyboard,
   Mouse,
   Music2,
+  Radio,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -35,6 +36,8 @@ import {
   Zap,
 } from "lucide-react";
 import { useDeviceConnection } from "@/components/providers/device-provider";
+import { AutoPresetCard } from "@/components/knob/auto-preset-card";
+import { VirtualKnobMirror } from "@/components/knob/virtual-knob-mirror";
 import {
   KNOB_HAPTIC_PROFILES,
   isTauriRuntime,
@@ -49,6 +52,7 @@ import {
   type KnobPreset,
   type KnobRealtimeEvent,
   type KnobStateSnapshot,
+  type KnobTriggerMode,
 } from "@/lib/tauri";
 
 type TriggerFieldKey = "cw" | "ccw" | "click" | "holdCw" | "holdCcw";
@@ -222,10 +226,57 @@ const CONSUMER_OPTIONS: ReadonlyArray<{ usage: number; label: string }> = [
   { usage: 0x0225, label: "浏览器前进 (Browser Forward)" },
 ];
 
+const TRIGGER_MODE_OPTIONS: ReadonlyArray<SegmentedOption<KnobTriggerMode>> = [
+  { value: "standard", label: "标准全自定义" },
+  { value: "wheel_click", label: "轮盘 · 旋转选组 + 按压触发" },
+  { value: "wheel_ccw_fire", label: "轮盘 · 右旋选组 + 左旋/按压触发" },
+];
+
+const BATTERY_HOLD_OPTIONS: ReadonlyArray<SelectMenuOption<string>> = [
+  {
+    value: "3",
+    label: "拨盘 + 离座无线自定义键（默认推荐）",
+    description: "进入蓝牙拨盘或自定义快捷键模式后离座不断电，支持反向 ESP-NOW 无线按压/旋转触发",
+  },
+  {
+    value: "0",
+    label: "仅蓝牙拨盘保持供电",
+    description: "仅在 Surface Dial 模式下离座保持供电，其他模式离座自动关机",
+  },
+  {
+    value: "1",
+    label: "常开 10 分钟离线模式",
+    description: "离座后任意界面均保持 10 分钟供电再自动关机",
+  },
+  {
+    value: "2",
+    label: "随键盘立即自动关机",
+    description: "离开底座或键盘熄灯后 2 秒内立即自动关机省电",
+  },
+];
+
+const MACRO_SLOT_OPTIONS: SelectMenuOption<string>[] = Array.from({ length: 16 }, (_, idx) => ({
+  value: String(idx),
+  label: `文本宏 M${idx}`,
+}));
+
+const MQTT_SMART_ACT_OPTIONS: SelectMenuOption<string>[] = [
+  { value: "0", label: "开关切换 (toggle)" },
+  { value: "1", label: "调亮 / 调高 (up)" },
+  { value: "2", label: "调暗 / 调低 (down)" },
+  { value: "3", label: "触发场景 (scene)" },
+];
+
+const MQTT_SMART_CH_OPTIONS: SelectMenuOption<string>[] = Array.from({ length: 16 }, (_, idx) => ({
+  value: String(idx),
+  label: `通道 #${idx} (knob/smart/${idx})`,
+}));
+
 const BUILTIN_OPTIONS: ReadonlyArray<{ op: number; label: string }> = [
   { op: 7, label: "循环切换下一组旋钮预设 (#1→#4)" },
-  { op: 9, label: "电脑系统音量 +1%（CoreAudio 真无极精细微调）" },
-  { op: 10, label: "电脑系统音量 -1%（CoreAudio 真无极精细微调）" },
+  { op: 9, label: "切换触摸条横滑模式（关/水平滚轮/音量/亮度）" },
+  { op: 10, label: "执行键盘 VIA 文本宏（M0~M15，可在下方选槽位）" },
+  { op: 11, label: "MQTT 智能家居控制（调光/空调/开关/场景，需启用 MQTT）" },
   { op: 1, label: "键盘背光亮度 +" },
   { op: 2, label: "键盘背光亮度 -" },
   { op: 3, label: "键盘背光色相顺时针偏移" },
@@ -245,6 +296,7 @@ function emptyBinding(kind: KnobActionKind = "none"): KnobBinding {
     mouseSubkind: 0,
     mouseAmount: kind === "mouse" ? -2 : 0,
     builtinOp: kind === "builtin" ? 7 : 0,
+    builtinParam: 0,
   };
 }
 
@@ -355,6 +407,9 @@ function formatHidBindingSummary(b: KnobBinding): string {
     }
     return b.mouseAmount === 2 ? "鼠标右键" : b.mouseAmount === 4 ? "鼠标中键" : "鼠标左键";
   }
+  if (b.kind === "builtin" && b.builtinOp === 10) {
+    return `执行宏 M${b.builtinParam ?? 0}`;
+  }
   return BUILTIN_OPTIONS.find((x) => x.op === b.builtinOp)?.label ?? "键盘联动";
 }
 
@@ -396,26 +451,13 @@ export function KnobPage() {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [draggingWheel, setDraggingWheel] = useState(false);
-  const [liveDragAngleDeg, setLiveDragAngleDeg] = useState<number | null>(null);
   const [strainPctDraft, setStrainPctDraft] = useState<number>(65);
   const [strainDbDraft, setStrainDbDraft] = useState<number>(90);
   const [strainSaving, setStrainSaving] = useState<boolean>(false);
 
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const lastDragDegRef = useRef<number | null>(null);
-  const dragResidueDegRef = useRef<number>(0);
-  const wheelResidueRef = useRef<number>(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const actionBusyRef = useRef(false);
   const editingStrainUntilRef = useRef<number>(0);
-  const dragStartInfoRef = useRef<{
-    x: number;
-    y: number;
-    inCenterScreen: boolean;
-    movedPx: number;
-    movedDeg: number;
-  } | null>(null);
-  const liveAngleValRef = useRef<number>(0);
   const pendingServoRef = useRef<{ angleDeg: number; release: boolean } | null>(null);
   const servoPumpRunningRef = useRef<boolean>(false);
 
@@ -432,10 +474,11 @@ export function KnobPage() {
 
   const refreshFromDevice = useCallback(
     async (forceDraft = false) => {
-      if (!isTauriRuntime()) return;
       setLoading(true);
       try {
-        const snap = await knobReadConfig(resolvedTarget);
+        const snap = isTauriRuntime()
+          ? await knobReadConfig(resolvedTarget)
+          : await knobGetState();
         applyBackendSnapshot(snap, forceDraft);
       } catch {
         const fallback = await knobGetState();
@@ -640,25 +683,6 @@ export function KnobPage() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [capturingTrigger, editingPresetIdx, toast]);
 
-  // Interactive pointer drag on 360° virtual motorized dial (1:1 real-time motor servo)
-  const computePointerPolar = (
-    clientX: number,
-    clientY: number
-  ): { deg: number; radiusSvg: number } | null => {
-    const svg = svgRef.current;
-    if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const dx = clientX - cx;
-    const dy = clientY - cy;
-    const radiusSvg = (Math.hypot(dx, dy) / (rect.width / 2)) * 130;
-    const rad = Math.atan2(dy, dx);
-    const deg = ((rad * 180) / Math.PI + 90 + 360) % 360;
-    return { deg, radiusSvg };
-  };
-
   const pumpServoQueue = useCallback(async () => {
     if (servoPumpRunningRef.current) return;
     servoPumpRunningRef.current = true;
@@ -682,118 +706,25 @@ export function KnobPage() {
           angleDeg: number;
           release: boolean;
         } | null;
-        if (job.release && queuedAfterAwait === null) {
-          setLiveDragAngleDeg(null);
-        }
         if (queuedAfterAwait !== null && !queuedAfterAwait.release) {
           await new Promise((r) => window.setTimeout(r, 18));
         }
       }
     } catch {
-      if (pendingServoRef.current === null) {
-        setLiveDragAngleDeg(null);
-      }
+      /* ignore transient servo error */
     } finally {
       servoPumpRunningRef.current = false;
       actionBusyRef.current = false;
     }
   }, [resolvedTarget, simHoldDown]);
 
-  const handleWheelPointerDown = (e: React.PointerEvent<SVGCircleElement>) => {
-    const polar = computePointerPolar(e.clientX, e.clientY);
-    if (!polar) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const startAngle = liveDragAngleDeg ?? snapshot?.virtualAngleDeg ?? 0;
-    liveAngleValRef.current = startAngle;
-    lastDragDegRef.current = polar.radiusSvg >= 16 ? polar.deg : null;
-    dragResidueDegRef.current = 0;
-    dragStartInfoRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      inCenterScreen: polar.radiusSvg <= 76,
-      movedPx: 0,
-      movedDeg: 0,
-    };
-    setLiveDragAngleDeg(startAngle);
-    setDraggingWheel(true);
-  };
-
-  const handleWheelPointerMove = (e: React.PointerEvent<SVGCircleElement>) => {
-    if (!draggingWheel) return;
-    const polar = computePointerPolar(e.clientX, e.clientY);
-    if (!polar) return;
-
-    if (dragStartInfoRef.current) {
-      const dist = Math.hypot(
-        e.clientX - dragStartInfoRef.current.x,
-        e.clientY - dragStartInfoRef.current.y
-      );
-      dragStartInfoRef.current.movedPx = Math.max(dragStartInfoRef.current.movedPx, dist);
-    }
-
-    // 靠近绝对圆心 (<16px) 时仅更新起始锚点，防止 atan2 在圆心奇点跳变
-    if (polar.radiusSvg < 16) {
-      lastDragDegRef.current = null;
-      return;
-    }
-    if (lastDragDegRef.current === null) {
-      lastDragDegRef.current = polar.deg;
-      return;
-    }
-
-    let delta = polar.deg - lastDragDegRef.current;
-    if (delta > 180) delta -= 360;
-    if (delta < -180) delta += 360;
-    lastDragDegRef.current = polar.deg;
-    if (Math.abs(delta) < 0.05) return;
-
-    if (dragStartInfoRef.current) {
-      dragStartInfoRef.current.movedDeg += Math.abs(delta);
-    }
-
-    const nextAngle = liveAngleValRef.current + delta;
-    liveAngleValRef.current = nextAngle;
-    setLiveDragAngleDeg(nextAngle);
-
-    dragResidueDegRef.current += delta;
-    const stepDeg = Math.max(2, liveProfileMeta.stepDeg);
-    if (Math.abs(dragResidueDegRef.current) >= stepDeg) {
-      const ticks = Math.trunc(dragResidueDegRef.current / stepDeg);
-      dragResidueDegRef.current -= ticks * stepDeg;
-      playDetentTick(audioCtxRef, false);
-    }
-
-    pendingServoRef.current = { angleDeg: nextAngle, release: false };
-    void pumpServoQueue();
-  };
-
-  const handleWheelPointerUp = (e: React.PointerEvent<SVGCircleElement>) => {
-    if (draggingWheel) {
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        /* ignore */
-      }
-    }
-    const info = dragStartInfoRef.current;
-    dragStartInfoRef.current = null;
-    setDraggingWheel(false);
-    lastDragDegRef.current = null;
-    dragResidueDegRef.current = 0;
-
-    if (info && info.inCenterScreen && info.movedPx < 6 && info.movedDeg < 3.5) {
-      setLiveDragAngleDeg(null);
-      void runKnobAction({ kind: "virtualPress", longPress: false });
-      return;
-    }
-
-    if (info && info.movedDeg >= 0.2) {
-      pendingServoRef.current = { angleDeg: liveAngleValRef.current, release: true };
+  const handleMirrorAngleDrag = useCallback(
+    (angleDeg: number, release: boolean) => {
+      pendingServoRef.current = { angleDeg, release };
       void pumpServoQueue();
-    } else {
-      setLiveDragAngleDeg(null);
-    }
-  };
+    },
+    [pumpServoQueue]
+  );
 
   const dirty = useMemo(() => {
     if (!draft || !snapshot) return false;
@@ -840,14 +771,6 @@ export function KnobPage() {
     });
   };
 
-  const angleDeg = liveDragAngleDeg ?? snapshot?.virtualAngleDeg ?? 0;
-  const normalizedDeg = ((angleDeg % 360) + 360) % 360;
-  const activeRunPresetIdx = snapshot?.config.activePreset ?? 0;
-  const activeRunPresetName =
-    draft?.presets[activeRunPresetIdx]?.name ??
-    snapshot?.config.presets[activeRunPresetIdx]?.name ??
-    "MEDIA";
-
   const hapticSelectOptions = useMemo<SelectMenuOption<string>[]>(
     () =>
       KNOB_HAPTIC_PROFILES.map((p) => ({
@@ -866,6 +789,12 @@ export function KnobPage() {
         description="上位机可直接驱动旋钮内置无刷 FOC 电机物理旋转与切换力反馈阻尼，并为顺时针、逆时针、短按及「按住旋转」二层绑定任意键盘组合键、多媒体与横向/垂直滚轮。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {snapshot?.wirelessRf && (
+              <Badge variant="success" className="gap-1">
+                <Radio className="h-3 w-3" />
+                离座 2.4G ESP-NOW 无线直连
+              </Badge>
+            )}
             {snapshot?.hardwareSynced ? (
               <Badge variant="success">
                 硬件已同步 · {resolvedTarget?.transport === "ble" ? "BLE v3 无线" : "USB CDC"}
@@ -926,274 +855,36 @@ export function KnobPage() {
       )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* 左栏：交互式 360° FOC 电机旋钮远程驾驶舱 */}
+        {/* 左栏：1:1 虚拟旋钮圆屏镜像 / 交互模拟器 & FOC 力反馈驾驶舱 */}
         <Card className="lg:col-span-5">
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Disc3 className="h-4 w-4 text-primary" />
-                <CardTitle className="text-base">FOC 电机远程旋转与力反馈台</CardTitle>
+                <CardTitle className="text-base">1:1 旋钮圆屏镜像与 FOC 模拟器</CardTitle>
               </div>
               <Badge variant={snapshot?.config.customModeEnabled ? "success" : "secondary"}>
                 {snapshot?.config.customModeEnabled ? "自定义键模式" : "原厂菜单模式"}
               </Badge>
             </div>
             <CardDescription>
-              鼠标拖动金属滚花外圈、在表盘上滚轮滚动，或点击下方伺服按钮，即可实时驱动桌面实体旋钮旋转并触发快捷键。
+              1:1 复刻 GC9A01 240×240 圆屏与 50 颗 RGB 外环：支持离线模拟器体验番茄钟、网络时钟、物理通知卡与离座低功耗，接上硬件后自动双向镜像同步。
             </CardDescription>
           </CardHeader>
 
           <CardContent className="space-y-4">
-            {/* 1:1 240x240 GC9A01 圆屏 + CNC 滚花金属环 */}
-            <div
-              className="relative mx-auto flex max-w-[276px] flex-col items-center justify-center select-none"
-              onWheel={(e) => {
-                e.preventDefault();
-                // 高精度滚轮/触控板防连跳累积器（满 100 单位才步进 1 格，告别轻轻一拨连跳 5 格）
-                wheelResidueRef.current += -e.deltaY;
-                if (Math.abs(wheelResidueRef.current) < 95) return;
-                const dir = wheelResidueRef.current > 0 ? 1 : -1;
-                wheelResidueRef.current = 0;
-                void runKnobAction({
-                  kind: "rotateSteps",
-                  steps: dir,
-                  triggerAction: true,
-                  holdDown: simHoldDown,
-                });
-              }}
-            >
-              <svg
-                ref={svgRef}
-                viewBox="0 0 260 260"
-                className="h-[256px] w-[256px] drop-shadow-md"
-              >
-                <defs>
-                  <radialGradient id="lx-foc-knob-metal" cx="35%" cy="30%" r="70%">
-                    <stop offset="0%" stopColor="#334155" />
-                    <stop offset="55%" stopColor="#1e293b" />
-                    <stop offset="100%" stopColor="#090d16" />
-                  </radialGradient>
-                </defs>
-
-                {/* 外围 12 段氛围光环 */}
-                <circle
-                  cx={130}
-                  cy={130}
-                  r={122}
-                  fill="none"
-                  stroke="#0f172a"
-                  strokeWidth={8}
-                />
-                <circle
-                  cx={130}
-                  cy={130}
-                  r={122}
-                  fill="none"
-                  stroke={simHoldDown ? "#fbbf24" : "#38bdf8"}
-                  strokeOpacity={0.55}
-                  strokeWidth={5}
-                  strokeDasharray="18 6"
-                />
-
-                {/* 可拖拽旋转的 CNC 金属外圈 */}
-                <circle
-                  cx={130}
-                  cy={130}
-                  r={108}
-                  fill="url(#lx-foc-knob-metal)"
-                  stroke={draggingWheel ? "#38bdf8" : "#475569"}
-                  strokeWidth={draggingWheel ? 2.5 : 1.5}
-                  className="cursor-grab active:cursor-grabbing"
-                  onPointerDown={handleWheelPointerDown}
-                  onPointerMove={handleWheelPointerMove}
-                  onPointerUp={handleWheelPointerUp}
-                  onPointerCancel={handleWheelPointerUp}
-                />
-
-                {/* 随电机实时轴角 1:1 无极转动的 36 道 CNC 滚花纹与荧光定位针（去除 CSS matrix 回弹过渡） */}
-                <g
-                  transform={`rotate(${angleDeg.toFixed(2)} 130 130)`}
-                  className="pointer-events-none"
-                >
-                  {Array.from({ length: 36 }, (_, idx) => {
-                    const rad = ((idx * 10 - 90) * Math.PI) / 180;
-                    const x1 = 130 + 95 * Math.cos(rad);
-                    const y1 = 130 + 95 * Math.sin(rad);
-                    const x2 = 130 + 104 * Math.cos(rad);
-                    const y2 = 130 + 104 * Math.sin(rad);
-                    return (
-                      <line
-                        key={idx}
-                        x1={x1}
-                        y1={y1}
-                        x2={x2}
-                        y2={y2}
-                        stroke={idx === 0 ? "#38bdf8" : idx % 3 === 0 ? "#94a3b8" : "#475569"}
-                        strokeWidth={idx === 0 ? 3 : idx % 3 === 0 ? 1.5 : 0.9}
-                        strokeLinecap="round"
-                      />
-                    );
-                  })}
-                  <circle cx={130} cy={38} r={4.2} fill={simHoldDown ? "#fbbf24" : "#38bdf8"} />
-                </g>
-
-                {/* 中央 GC9A01 240x240 圆形屏幕（单击模拟短按，按住拖动同样支持 1:1 伺服旋转） */}
-                <circle
-                  cx={130}
-                  cy={130}
-                  r={76}
-                  fill="#050811"
-                  stroke="#1e293b"
-                  strokeWidth={2}
-                  className="cursor-grab active:cursor-grabbing"
-                  onPointerDown={handleWheelPointerDown}
-                  onPointerMove={handleWheelPointerMove}
-                  onPointerUp={handleWheelPointerUp}
-                  onPointerCancel={handleWheelPointerUp}
-                />
-                <circle
-                  cx={130}
-                  cy={130}
-                  r={69}
-                  fill="none"
-                  stroke={simHoldDown ? "#fbbf24" : "#38bdf8"}
-                  strokeOpacity={0.32}
-                  strokeWidth={3}
-                  className="pointer-events-none"
-                />
-
-                {/* 圆屏实时信息 */}
-                <text
-                  x={130}
-                  y={96}
-                  textAnchor="middle"
-                  fill={simHoldDown ? "#fbbf24" : "#38bdf8"}
-                  fontSize={10}
-                  fontWeight={700}
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  className="pointer-events-none"
-                >
-                  {simHoldDown
-                    ? `HOLD LAYER #${activeRunPresetIdx + 1}`
-                    : snapshot?.config.customModeEnabled
-                      ? `CUSTOM #${activeRunPresetIdx + 1}`
-                      : `MENU · #${activeRunPresetIdx + 1}`}
-                </text>
-                <text
-                  x={130}
-                  y={118}
-                  textAnchor="middle"
-                  fill="#f8fafc"
-                  fontSize={15}
-                  fontWeight={700}
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  className="pointer-events-none"
-                >
-                  {activeRunPresetName}
-                </text>
-                <text
-                  x={130}
-                  y={146}
-                  textAnchor="middle"
-                  fill="#e2e8f0"
-                  fontSize={22}
-                  fontWeight={700}
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  className="pointer-events-none"
-                >
-                  {(snapshot?.stepCounter ?? 0) >= 0
-                    ? `+${snapshot?.stepCounter ?? 0}`
-                    : snapshot?.stepCounter ?? 0}
-                </text>
-                <text
-                  x={130}
-                  y={168}
-                  textAnchor="middle"
-                  fill="#64748b"
-                  fontSize={9.5}
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  className="pointer-events-none"
-                >
-                  {normalizedDeg.toFixed(1)}° · {liveProfileMeta.shortLabel}
-                </text>
-              </svg>
-            </div>
-
-            {/* 步进旋转与短按按钮组 */}
-            <div className="grid grid-cols-5 gap-1.5">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  void runKnobAction({
-                    kind: "rotateSteps",
-                    steps: -5,
-                    triggerAction: true,
-                    holdDown: simHoldDown,
-                  })
-                }
-              >
-                -5格
-              </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() =>
-                  void runKnobAction({
-                    kind: "rotateSteps",
-                    steps: -1,
-                    triggerAction: true,
-                    holdDown: simHoldDown,
-                  })
-                }
-              >
-                <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                左转
-              </Button>
-              <Button
-                type="button"
-                variant="default"
-                size="sm"
-                onClick={() =>
-                  void runKnobAction({ kind: "virtualPress", longPress: false })
-                }
-              >
-                短按
-              </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() =>
-                  void runKnobAction({
-                    kind: "rotateSteps",
-                    steps: 1,
-                    triggerAction: true,
-                    holdDown: simHoldDown,
-                  })
-                }
-              >
-                右转
-                <RotateCw className="ml-1 h-3.5 w-3.5" />
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  void runKnobAction({
-                    kind: "rotateSteps",
-                    steps: 5,
-                    triggerAction: true,
-                    holdDown: simHoldDown,
-                  })
-                }
-              >
-                +5格
-              </Button>
-            </div>
+            <VirtualKnobMirror
+              snapshot={snapshot}
+              draft={draft}
+              liveProfileShortLabel={liveProfileMeta.shortLabel}
+              liveStepDeg={liveProfileMeta.stepDeg}
+              simHoldDown={simHoldDown}
+              onToggleSimHoldDown={() => setSimHoldDown((v) => !v)}
+              onRunAction={runKnobAction}
+              onPlayTick={(accent) => playDetentTick(audioCtxRef, accent)}
+              onLiveAngleDrag={handleMirrorAngleDrag}
+              onDraggingChange={setDraggingWheel}
+            />
 
             {/* 精确角度伺服与触觉脉冲控制 */}
             <div className="space-y-2 rounded-xl border border-border/75 bg-muted/25 p-3">
@@ -1321,6 +1012,28 @@ export function KnobPage() {
                   }
                   aria-label="上位机旋转同步触发电脑快捷键"
                 />
+              </div>
+
+              <div className="border-t border-border/60 pt-2.5">
+                <FormField
+                  label="旋钮离座电池保持策略（反向 ESP-NOW 无线键支持）"
+                  hint="首次在底座进入自定义模式自动完成无感配对并记忆信道，随后拔下旋钮即可拿在手上无线按压/旋转触发"
+                >
+                  <SelectMenu
+                    fullWidth
+                    size="sm"
+                    searchable={false}
+                    ariaLabel="选择旋钮离座电池保持策略"
+                    value={String(snapshot?.batteryHoldMode ?? 3)}
+                    options={BATTERY_HOLD_OPTIONS}
+                    onValueChange={(val) =>
+                      void runKnobAction(
+                        { kind: "setBatteryHoldMode", holdMode: Number(val) },
+                        false
+                      )
+                    }
+                  />
+                </FormField>
               </div>
             </div>
 
@@ -1558,9 +1271,41 @@ export function KnobPage() {
           </CardHeader>
 
           <CardContent className="space-y-5">
-            {/* 4 组预设槽位切换条 */}
+            {/* 4 组预设槽位切换条 + 触发交互模式 */}
             {draft && (
               <>
+                <div className="space-y-2 rounded-xl border border-primary/30 bg-primary/[0.04] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-foreground">
+                      自定义按键触发模式（支持离座单手轮盘盲操）
+                    </span>
+                    <Badge variant="secondary" className="text-[10px]">
+                      {(draft.triggerMode ?? "standard") === "standard"
+                        ? "5 触发器独立映射"
+                        : (draft.triggerMode ?? "standard") === "wheel_click"
+                          ? "旋转选功能 · 按压触发"
+                          : "右旋循环选组 · 左旋/按压触发"}
+                    </Badge>
+                  </div>
+                  <SegmentedControl
+                    fullWidth
+                    size="sm"
+                    ariaLabel="旋钮触发模式"
+                    value={draft.triggerMode ?? "standard"}
+                    options={TRIGGER_MODE_OPTIONS}
+                    onValueChange={(mode) =>
+                      setDraft((prev) => (prev ? { ...prev, triggerMode: mode } : prev))
+                    }
+                  />
+                  {(draft.triggerMode ?? "standard") !== "standard" && (
+                    <div className="text-[11px] leading-relaxed text-muted-foreground">
+                      {(draft.triggerMode ?? "standard") === "wheel_click"
+                        ? "轮盘按压模式：顺/逆时针旋转在下方预设 #1~#4 间循环切换（旋钮圆屏同步实时显示预设名），垂直按压旋钮触发当前预设的「短按旋钮 (Click)」主动作！"
+                        : "右旋选组 + 左旋触发模式：顺时针右旋在预设 #1~#4 间循环选择，逆时针左旋或垂直按压立即触发当前预设的「短按旋钮 (Click)」主动作！"}
+                    </div>
+                  )}
+                </div>
+
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {draft.presets.map((pr, idx) => {
                     const isEditing = idx === editingPresetIdx;
@@ -1599,7 +1344,9 @@ export function KnobPage() {
                           {pr.name || `PRESET${idx + 1}`}
                         </div>
                         <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                          ↻ {formatHidBindingSummary(pr.cw)}
+                          {(draft.triggerMode ?? "standard") === "standard"
+                            ? `↻ ${formatHidBindingSummary(pr.cw)}`
+                            : `● ${formatHidBindingSummary(pr.click)}`}
                         </div>
                       </button>
                     );
@@ -1682,10 +1429,23 @@ export function KnobPage() {
                   </div>
                 )}
 
-                {/* 5 大物理动作触发器详细配置列表 */}
+                {/* 5 大物理动作触发器详细配置列表（轮盘模式下将「短按主触发动作」置顶高亮） */}
                 {activePresetObj && (
                   <div className="space-y-3">
-                    {TRIGGER_META.map((meta) => {
+                    {((draft.triggerMode ?? "standard") !== "standard"
+                      ? [
+                          TRIGGER_META[2],
+                          TRIGGER_META[0],
+                          TRIGGER_META[1],
+                          TRIGGER_META[3],
+                          TRIGGER_META[4],
+                        ]
+                      : TRIGGER_META
+                    ).map((meta) => {
+                      const isWheelMode = (draft.triggerMode ?? "standard") !== "standard";
+                      const isPrimaryWheelClick = isWheelMode && meta.key === "click";
+                      const isOverriddenByWheel =
+                        isWheelMode && (meta.key === "cw" || meta.key === "ccw");
                       const binding = activePresetObj[meta.key];
                       const isCapturing = capturingTrigger === meta.key;
 
@@ -1699,16 +1459,34 @@ export function KnobPage() {
                       return (
                         <div
                           key={meta.key}
-                          className="space-y-2.5 rounded-xl border border-border/80 bg-background/65 p-3.5"
+                          className={`space-y-2.5 rounded-xl border p-3.5 ${
+                            isPrimaryWheelClick
+                              ? "border-primary bg-primary/[0.06] shadow-sm"
+                              : isOverriddenByWheel
+                                ? "border-border/60 bg-background/40 opacity-75"
+                                : "border-border/80 bg-background/65"
+                          }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
-                              <Badge variant="outline" className="font-mono">
-                                {meta.badge}
+                              <Badge
+                                variant={isPrimaryWheelClick ? "default" : "outline"}
+                                className="font-mono"
+                              >
+                                {isPrimaryWheelClick ? "★ 主触发" : meta.badge}
                               </Badge>
-                              <span className="text-sm font-semibold">{meta.title}</span>
+                              <span className="text-sm font-semibold">
+                                {isPrimaryWheelClick
+                                  ? (draft.triggerMode === "wheel_ccw_fire"
+                                      ? "左旋 / 按压触发的主自定义按键"
+                                      : "按压触发的主自定义按键")
+                                  : meta.title}
+                              </span>
                               <span className="hidden text-xs text-muted-foreground sm:inline">
-                                · {meta.hint}
+                                ·{" "}
+                                {isOverriddenByWheel
+                                  ? "当前轮盘模式下该方向由系统接管（切回标准模式时生效）"
+                                  : meta.hint}
                               </span>
                             </div>
                             <Badge variant="secondary" className="font-mono text-[11px]">
@@ -1892,22 +1670,81 @@ export function KnobPage() {
 
                           {/* 4. 键盘内置硬件联动编辑器 */}
                           {binding.kind === "builtin" && (
-                            <div className="flex items-center gap-2 pt-1">
-                              <Music2 className="h-4 w-4 shrink-0 text-primary" />
-                              <SelectMenu
-                                fullWidth
-                                size="sm"
-                                searchable={false}
-                                ariaLabel="选择键盘内置联动功能"
-                                value={String(binding.builtinOp || 7)}
-                                options={BUILTIN_OPTIONS.map((b) => ({
-                                  value: String(b.op),
-                                  label: b.label,
-                                }))}
-                                onValueChange={(val) =>
-                                  setBinding({ ...binding, builtinOp: Number(val) })
-                                }
-                              />
+                            <div className="grid grid-cols-1 items-center gap-2 pt-1 sm:grid-cols-12">
+                              <div
+                                className={`flex items-center gap-2 ${
+                                  binding.builtinOp === 10 ? "sm:col-span-8" : "sm:col-span-12"
+                                }`}
+                              >
+                                <Music2 className="h-4 w-4 shrink-0 text-primary" />
+                                <SelectMenu
+                                  fullWidth
+                                  size="sm"
+                                  searchable={false}
+                                  ariaLabel="选择键盘内置联动功能"
+                                  value={String(binding.builtinOp || 7)}
+                                  options={BUILTIN_OPTIONS.map((b) => ({
+                                    value: String(b.op),
+                                    label: b.label,
+                                  }))}
+                                  onValueChange={(val) =>
+                                    setBinding({
+                                      ...binding,
+                                      builtinOp: Number(val),
+                                      builtinParam: binding.builtinParam ?? 0,
+                                    })
+                                  }
+                                />
+                              </div>
+                              {binding.builtinOp === 10 && (
+                                <div className="sm:col-span-4">
+                                  <SelectMenu
+                                    fullWidth
+                                    size="sm"
+                                    searchable={false}
+                                    ariaLabel="选择 VIA 宏槽位"
+                                    value={String(binding.builtinParam ?? 0)}
+                                    options={MACRO_SLOT_OPTIONS}
+                                    onValueChange={(val) =>
+                                      setBinding({ ...binding, builtinParam: Number(val) })
+                                    }
+                                  />
+                                </div>
+                              )}
+                              {binding.builtinOp === 11 && (
+                                <div className="grid grid-cols-2 gap-2 sm:col-span-12">
+                                  <SelectMenu
+                                    fullWidth
+                                    size="sm"
+                                    searchable={false}
+                                    ariaLabel="MQTT 智能家居通道"
+                                    value={String((binding.builtinParam ?? 0) & 0x0f)}
+                                    options={MQTT_SMART_CH_OPTIONS}
+                                    onValueChange={(val) => {
+                                      const act = ((binding.builtinParam ?? 0) >> 4) & 0x03;
+                                      setBinding({
+                                        ...binding,
+                                        builtinParam: (Number(val) & 0x0f) | (act << 4),
+                                      });
+                                    }}
+                                  />
+                                  <SelectMenu
+                                    fullWidth
+                                    size="sm"
+                                    searchable={false}
+                                    ariaLabel="MQTT 智能家居动作"
+                                    value={String(((binding.builtinParam ?? 0) >> 4) & 0x03)}
+                                    options={MQTT_SMART_ACT_OPTIONS}
+                                    onValueChange={(val) => {
+                                      const ch = (binding.builtinParam ?? 0) & 0x0f;
+                                      setBinding({
+                                        ...binding,
+                                        builtinParam: ch | ((Number(val) & 0x03) << 4),
+                                      });
+                                    }}
+                                  />
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1949,6 +1786,12 @@ export function KnobPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* 前台应用自动切换旋钮预设 */}
+      <AutoPresetCard
+        target={resolvedTarget}
+        presetNames={(draft?.presets ?? []).map((p) => p.name)}
+      />
     </div>
   );
 }

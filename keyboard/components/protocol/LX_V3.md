@@ -44,6 +44,16 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
 | `0x4E` | `0x4D` | `KNOB_SET`：原子保存智能电机旋钮 4 组自定义按键预设并同步给旋钮 | USB CDC、BLE v3 | 写 NVS 立即生效 |
 | `0x50` | `0x51` | `KNOB_ACTION`：上位机驱动 FOC 电机步进/角度旋转、触觉脉冲、虚拟按压、预设切换与应变片按压阈值/防抖/去皮调参 | USB CDC、BLE v3 | 预设切换与应变片 `save_nvs=1` 写 NVS |
 | `0x52` | `0x53` | `KNOB_TELEM_GET`：读取旋钮实时 `0.1°` 磁编码器轴角、档位计数、在线状态与应变片实时压力遥测 | USB CDC、BLE v3 | 否 |
+| `0x54` | `0x55` | `SCAN_DIAG_GET`：读取 14 字节原始扫描寄存器（含 6 格触摸条） | USB CDC、BLE v3 | 否 |
+| `0x56` | `0x57` | `DIAG_LOG_GET`：分页读取 PSRAM 环形诊断日志、电量放电历史与清空 | USB CDC、BLE v3 | 否 |
+| `0x58` | `0x59` | `TYPING_STATS_GET`：读取实时 WPM、峰值 WPM、敲击总数与 88 键打字热力图计数 | USB CDC、BLE v3 | 否（支持清零） |
+| `0x5A` / `0x5C` | `0x5B` | `INPUT_CFG_GET/SET`：读写非对称防抖（Eager-Press）与 USB 真 NKRO 开关 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x5E` | `0x5F` | `KEYMAP_OP`：4 层 80 键动态改键与 16 组板载文字宏 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x60` / `0x62` | `0x61` | `TOUCH_CFG_GET/SET`：读写前缘 6 格电容触摸条横滑模式与灵敏度 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x64` | `0x65` | `RESET_MODULE`：分模块恢复出厂配置（保留配对与校准） | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x66` / `0x67` | `0x68` | `WIFI_GET/SET`：读取 Wi-Fi 状态（IP/SSID/信道/RSSI/端口）与在线配网/重连/断开 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x69` / `0x6A` | `0x6B` | `NOTIFY_CFG_GET/SET`：读写局域网 Web 控制台与 MQTT 配置、触发光波+旋钮震动通知 | USB CDC、BLE v3 | 写 NVS 立即生效 |
+| `0x6C` | `0x6D` | `OTA_CTRL`：统一无线 OTA 状态查询、开始、分块写入（最大 224B）、校验完成并重启、取消 | USB CDC、BLE v3 | 写 `ota_1`/`ota_0` 并安全重启（支持回滚） |
 | 任意未知 | `0x7F` | `ERROR_REPLY`：`[status=3(UNSUPPORTED), orig_type]` | USB CDC、BLE v3 | 否 |
 
 既有 v2 接口继续保留：配网（`14/15`）、小智激活（`16/17`）、自定义键（`18/19`）、灯光（`20/21`）、电源策略（`22/23`）、电脑负载/音乐/频谱（`9`、`12/13` op33/34/35）。
@@ -71,6 +81,15 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
     - `bit8 (0x0100)`：`CAP_POWER_POLICY` 支持 v2 POWER 22/23
     - `bit9 (0x0200)`：`CAP_CUSTOM_KEYS` 支持 v2 CUSTOM_KEYS 18/19
     - `bit10 (0x0400)`：`CAP_KNOB_CTRL` 支持 v3 智能电机旋钮远程旋转与自定义按键映射（`0x4C..0x51`）
+    - `bit11 (0x0800)`：`CAP_HOT_SWITCH` 支持 `Pure` 发行版常驻 `TinyUSB Device` 与五模零重启热切换（`MODE_SET` 直接返回 `OK`）
+    - `bit12 (0x1000)`：`CAP_DIAG_LOG` 支持 PSRAM 环形诊断日志与电量历史查询（`0x56/0x57`）
+    - `bit13 (0x2000)`：`CAP_NKRO_EAGER` 支持非对称极速防抖（Eager-Press + Defer-Release）与 USB 真 NKRO（`0x5A..0x5C`）
+    - `bit14 (0x4000)`：`CAP_VIA_RAW` 支持内置 VIA Raw HID 接口（`0xFF60:0x61`）与 4 层动态键位映射/板载宏
+    - `bit15 (0x8000)`：`CAP_TYPING_HUD` 支持 88 键打字热力图、实时 WPM 统计（`0x58/0x59`）与旋钮圆屏实时手速/KVM HUD（`0x88`）
+    - `bit16 (0x10000)`：`CAP_TOUCH_BAR` 支持 V1 前缘 6 格电容触摸条手势配置（`0x60..0x62`）
+    - `bit17 (0x20000)`：`CAP_KEYMAP_V3` 支持原生 4 层改键与 16 组宏桥接（`0x5E/0x5F`）
+    - `bit18 (0x40000)`：`CAP_WIFI_NET` 支持 Wi-Fi 在线配网/状态查询、内置 HTTP+WS 轻网页控制台、mDNS（`lx-keyboard.local`）与 MQTT 通知联动（`0x66..0x6B`）
+    - `bit19 (0x80000)`：`CAP_OTA_WIRELESS` 支持统一无线 OTA（Wi-Fi `POST /api/ota` 秒刷 + BLE/CDC `0x6C/0x6D` 分块兜底，SHA-256 校验与异常自动回滚）
   - `[10..15]` `device_mac`（6 字节 Wi-Fi STA MAC）
   - `[16..17]` `max_payload`（`uint16 LE`，`234`）
   - `[18]` `fw_ver_len`（UTF-8 版本字符串字节数）
@@ -158,9 +177,56 @@ LX v3 是面向蓝星键盘的轻量级管理控制协议，采用独立线版�
   - `op=6` 实时阻尼手感预览（`a0=0..10`）
   - `op=7` 应变片灵敏度与空载去皮调参（`a0=press_pct` `0` 保持或 `15..160`%，`a1=debounce_ms` `0` 保持或 `40..240` ms，`a2=bit0:save_nvs | bit1:tare_zero`）
   - `op=8` 1:1 实时绝对角度伺服跟随（`a0..a1=uint16 LE decideg 0..3599` 即 `0.0°..359.9°`，`a2=bit0:emit_detents | bit1:release`）
+  - `op=9` 设置旋钮离座电池保持策略（`a0=0..3`：`0=仅蓝牙拨盘`、`1=常开10分`、`2=随键盘关`、`3=拨盘+离座无线键`）
 - `0x53 KNOB_TELEM_REPLY` 响应（15 字节，前 10 字节向下兼容）：
-  - `[0]` `status`、`[1]` `uart_online`、`[2]` `knob_mode`、`[3]` `pressed`、`[4]` `active_preset`、`[5]` `custom_enabled`、`[6..7]` `angle_decideg` (`int16 LE`)、`[8..9]` `position` (`int16 LE`)
+  - `[0]` `status`、`[1]` `link_flags`（`bit0=UART 在线`，`bit1=反向 ESP-NOW 离座无线活跃`）、`[2]` `knob_mode`、`[3]` `pressed`、`[4]` `active_preset`、`[5]` `custom_enabled`、`[6..7]` `angle_decideg` (`int16 LE`)、`[8..9]` `position` (`int16 LE`)
   - `[10]` `strain_press_pct` (`15..160`, 旧固件为 `0`)、`[11]` `strain_debounce_ms` (`40..240`)、`[12]` `strain_live_load_pct` (`0..250`)、`[13..14]` `strain_span_div16` (`uint16 LE`, 原始 HX711 跨度 `/ 16`)
+
+### 4.8 `0x5E KEYMAP_OP` -> `0x5F KEYMAP_REPLY`（原生 4 层改键与 16 组宏桥接，`CAP_KEYMAP_V3 = bit17`）
+
+- 直接读写底层 `via_keymap.c` NVS 键表与宏，USB CDC 与 BLE v3 双通道通用并与 `usevia.app` 实时同步：
+  - `op=0` `GET_LAYER`：`[0, layer(0..3)]` -> `[status, 0, layer, rows(6), cols(16), customized(0/1), 96*u16LE]`
+  - `op=1` `SET_KEY`：`[1, layer, row, col, kc_lo, kc_hi]` -> `[status, 1, layer, row, col, kc_lo, kc_hi]`
+  - `op=2` `SET_LAYER_BATCH`：`[2, layer, 96*u16LE]` -> `[status, 2, layer]`
+  - `op=3` `GET_MACRO`：`[3, macro_id(0..15)]` -> `[status, 3, macro_id, used_u16LE, cap_u16LE(512), text_len, text...]`
+  - `op=4` `SET_MACRO`：`[4, macro_id(0..15), text_len(<=128), ascii_bytes...]` -> `[status, 4, macro_id, used_u16LE, cap_u16LE, text_len]`
+  - `op=5` `RESET_KEYMAP`：`[5, reset_macros(0/1)]` -> `[status, 5, reset_macros]`
+
+### 4.9 `0x60 TOUCH_CFG_GET` / `0x62 TOUCH_CFG_SET` -> `0x61 TOUCH_CFG_REPLY`（`CAP_TOUCH_BAR = bit16`）
+
+- `GET` 空载荷；`SET` 载荷 3 字节：`[mode(0..3), flags(bit0=反转方向, bit1=1..6数字键联动灯效), sensitivity(1..5)]`。
+- 响应 6 字节：`[status, hw_supported(0/1), mode, flags, sensitivity, live_pad_mask]`。
+  - `mode`：`0=关闭`、`1=水平滚轮(Mouse Pan)`、`2=系统音量(Vol-/Vol+)`、`3=背光亮度(HSV-V)`。
+
+### 4.10 `0x64 RESET_MODULE` -> `0x65 RESET_MODULE_REPLY`（分模块恢复出厂）
+
+- 请求 1 字节：`[module_id]`（`1=灯光与电量条`、`2=改键与宏+自定义双键`、`3=旋钮预设`、`4=电源策略`、`5=触摸条`、`6=输入性能`、`0xFF=全部用户配置`；绝不擦除 Wi-Fi 密码、BLE 绑定与电机校准）。
+- 响应 2 字节：`[status, module_id]`。
+
+### 4.11 `0x66 WIFI_GET` / `0x67 WIFI_SET` -> `0x68 WIFI_REPLY`（`CAP_WIFI_NET = bit18`）
+
+- `WIFI_GET`（空载荷）直接返回当前 Wi-Fi 与局域网服务状态；`WIFI_SET` 请求：`[op, ...]`：
+  - `op=0` 重连路由器；`op=1` 断开路由器连接并暂停自动重连；
+  - `op=2` 保存新凭据并立即热连：`[2, ssid_len(1..32), ssid..., pass_len(0|8..63), pass...]`；
+  - `op=3` 设置 Wi-Fi 接收器 IP：`[3, ip0, ip1, ip2, ip3]`。
+- `WIFI_REPLY` 响应：`[status, flags(b0=started,b1=ready,b2=connecting,b3=power_save,b4=profile_present,b5=web_running,b6=mqtt_connected,b7=mqtt_enabled), channel, rssi_i8(127=未知), ip[4], disconnect_reason_u16LE, peer_ip[4], http_port_u16LE, ssid_len, ssid..., host_len, host...]`（密码绝不回传）。
+
+### 4.12 `0x69 NOTIFY_CFG_GET` / `0x6A NOTIFY_CFG_SET` -> `0x6B NOTIFY_CFG_REPLY`（`CAP_WIFI_NET = bit18`）
+
+- `NOTIFY_CFG_GET`（空载荷）读取配置；`NOTIFY_CFG_SET`：
+  - `op=0` 保存 Web/MQTT 配置：`[0, cfg_flags(b0=web_en,b1=mqtt_en,b2=ha_discovery,b3=knob_haptic), port_u16LE, uri_len(<=96), uri, topic_len(<=40), topic, user_len(<=32), user, pass_len(0xFF=保留原密码|0..48), pass]`；
+  - `op=1` 立即触发键盘 RGB 通知光效叠加层 + 旋钮 FOC 触觉脉冲测试：`[1, effect(0=wave,1=breath,2=top,3=split), r, g, b, duration_ds(2..100, 单位0.1s), knob_pulse(0..3)]`。
+- `NOTIFY_CFG_REPLY` 响应：`[status, op, cfg_flags, rt_flags(b0=web_running,b1=mqtt_connected,b2=has_password,b3=storage_ready,b4=coredump_present), port_u16LE, uri_len, uri, topic_len, topic, user_len, user]`（密码永不回传）。
+
+### 4.13 `0x6C OTA_CTRL` -> `0x6D OTA_REPLY`（统一无线 OTA，`CAP_OTA_WIRELESS = bit19`）
+
+- 与 Wi-Fi `POST /api/ota` 共用底层 `ota_mgr`（SHA-256 整包校验 + `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` 自动回滚）：
+  - `op=0` `STATUS`：`[0]` -> 查询当前活动槽位与目标 OTA 分区可用性；
+  - `op=1` `BEGIN`：`[1, total_size_u32LE, sha256[32]]`（37 字节；若无 SHA 可 5 字节）-> 打开下一 OTA 分区；
+  - `op=2` `DATA`：`[2, offset_u32LE, chunk(1..224B)]` -> 顺序写入分块（重传已写偏移幂等返回 `OK`）；
+  - `op=3` `FINISH`：`[3]` -> 核对 SHA-256 与 ESP32 镜像头、切换启动槽位，返回 `ACCEPTED_REBOOT (1)` 后延时 650 ms 自动重启；
+  - `op=4` `ABORT`：`[4]` -> 取消本次升级并释放句柄。
+- `OTA_REPLY` 响应（18 字节）：`[status, op, running_slot(0|1), ota_supported(0|1), state(0..3), max_chunk(224), part_size_u32LE, received_u32LE, total_size_u32LE]`。
 
 ## 5. BLE GATT 扩展
 

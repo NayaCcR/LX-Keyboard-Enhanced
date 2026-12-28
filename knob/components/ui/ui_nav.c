@@ -13,6 +13,7 @@
 #include "knob_events.h"
 #include "ui_screens.h"
 #include "ui_screens_internal.h"
+#include "ui_phase_b.h"
 
 static lv_indev_drv_t s_indev_drv;
 static lv_indev_t *s_indev;
@@ -185,6 +186,30 @@ static void ui_indev_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 
     if (ui_screens_current() == UI_SCR_VERSION && delta != 0) {
         ui_screen_sub_version_on_encoder(delta);
+        s_last_position = pos;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (ui_screens_current() == UI_SCR_INSTRUMENT && delta != 0) {
+        ui_screen_sub_instrument_on_encoder(delta);
+        s_last_position = pos;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (ui_screens_current() == UI_SCR_POMODORO && delta != 0) {
+        ui_phase_b_pomodoro_on_encoder(delta);
+        s_last_position = pos;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (ui_screens_current() == UI_SCR_CLOCK && delta != 0) {
+        ui_phase_b_clock_on_encoder(delta);
         s_last_position = pos;
         data->key = 0;
         data->state = LV_INDEV_STATE_RELEASED;

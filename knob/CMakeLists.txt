@@ -4,7 +4,7 @@ include($ENV{IDF_PATH}/tools/cmake/version.cmake)
 if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" VERSION_EQUAL "5.5.6")
     message(FATAL_ERROR "ESP-IDF 5.5.6 is required; select it with IDF_PATH")
 endif()
-set(LX_BASE_VER "1.0.5_patch1")
+set(LX_BASE_VER "1.1.0")
 if(NOT DEFINED LX_GIT_USER OR "${LX_GIT_USER}" STREQUAL "")
     execute_process(
         COMMAND git config user.name

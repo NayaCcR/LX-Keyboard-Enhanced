@@ -45,7 +45,40 @@ enum {
     LX_V3_MSG_KNOB_TELEM_REPLY = 0x53,
     LX_V3_MSG_SCAN_DIAG_GET    = 0x54,
     LX_V3_MSG_SCAN_DIAG_REPLY  = 0x55,
+    LX_V3_MSG_DIAG_LOG_GET     = 0x56,
+    LX_V3_MSG_DIAG_LOG_REPLY   = 0x57,
+    LX_V3_MSG_TYPING_STATS_GET = 0x58,
+    LX_V3_MSG_TYPING_STATS_REPLY = 0x59,
+    LX_V3_MSG_INPUT_CFG_GET    = 0x5A,
+    LX_V3_MSG_INPUT_CFG_REPLY  = 0x5B,
+    LX_V3_MSG_INPUT_CFG_SET    = 0x5C,
+    LX_V3_MSG_KEYMAP_OP        = 0x5E,
+    LX_V3_MSG_KEYMAP_REPLY     = 0x5F,
+    LX_V3_MSG_TOUCH_CFG_GET    = 0x60,
+    LX_V3_MSG_TOUCH_CFG_REPLY  = 0x61,
+    LX_V3_MSG_TOUCH_CFG_SET    = 0x62,
+    LX_V3_MSG_RESET_MODULE     = 0x64,
+    LX_V3_MSG_RESET_MODULE_REPLY = 0x65,
+    LX_V3_MSG_WIFI_GET         = 0x66,
+    LX_V3_MSG_WIFI_SET         = 0x67,
+    LX_V3_MSG_WIFI_REPLY       = 0x68,
+    LX_V3_MSG_NOTIFY_CFG_GET   = 0x69,
+    LX_V3_MSG_NOTIFY_CFG_SET   = 0x6A,
+    LX_V3_MSG_NOTIFY_CFG_REPLY = 0x6B,
+    LX_V3_MSG_OTA_CTRL         = 0x6C,
+    LX_V3_MSG_OTA_REPLY        = 0x6D,
     LX_V3_MSG_ERROR_REPLY      = 0x7F,
+};
+
+/* Modular factory reset targets for LX_V3_MSG_RESET_MODULE (0x64). */
+enum {
+    LX_RESET_MOD_LIGHTING  = 1,
+    LX_RESET_MOD_KEYMAP    = 2,
+    LX_RESET_MOD_KNOB      = 3,
+    LX_RESET_MOD_POWER     = 4,
+    LX_RESET_MOD_TOUCH_BAR = 5,
+    LX_RESET_MOD_INPUT     = 6,
+    LX_RESET_MOD_ALL       = 0xFF,
 };
 
 /* Unified LX v3 reply status codes (always reply payload byte [0]). */
@@ -84,6 +117,15 @@ enum {
     LX_V3_CAP_POWER_POLICY  = 1u << 8,
     LX_V3_CAP_CUSTOM_KEYS   = 1u << 9,
     LX_V3_CAP_KNOB_CTRL     = 1u << 10,
+    LX_V3_CAP_HOT_SWITCH    = 1u << 11,
+    LX_V3_CAP_DIAG_LOG      = 1u << 12,
+    LX_V3_CAP_NKRO_EAGER    = 1u << 13,
+    LX_V3_CAP_VIA_RAW       = 1u << 14,
+    LX_V3_CAP_TYPING_HUD    = 1u << 15,
+    LX_V3_CAP_TOUCH_BAR     = 1u << 16,
+    LX_V3_CAP_KEYMAP_V3     = 1u << 17,
+    LX_V3_CAP_WIFI_NET      = 1u << 18,
+    LX_V3_CAP_OTA_WIRELESS  = 1u << 19,
 };
 
 /* Input transport modes. */

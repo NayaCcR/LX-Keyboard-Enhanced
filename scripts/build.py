@@ -88,10 +88,12 @@ def main():
     parser.add_argument('--expect-mac',help='Optional extra device identity check')
     parser.add_argument('--backup-cache',help='Optional verified backup chunk cache directory')
     parser.add_argument('--power-port',help='Knob only: keyboard diagnostic port to keep knob power awake')
-    parser.add_argument('--no-voice',action='store_true',help='Keyboard only: build compile-time no-voice variant into build-no-voice')
+    parser.add_argument('--edition',choices=('nova','pure'),default='nova',help='Keyboard only: nova (full voice) or pure (voice-free hot-switch)')
+    parser.add_argument('--no-voice',action='store_true',help='Legacy alias for --edition pure (builds Pure edition into build-pure)')
     args=parser.parse_args()
-    if args.no_voice and args.board!='keyboard':
-        parser.error('--no-voice applies only to board keyboard')
+    is_pure=(args.edition=='pure') or args.no_voice
+    if is_pure and args.board!='keyboard':
+        parser.error('--edition pure / --no-voice applies only to board keyboard')
     if args.flash and (args.board in ('all','keypad','keypad_c6') or args.action!='build' or not args.port):
         parser.error('--flash requires one esp32s3 board (keyboard/knob/receiver), --action build and --port')
     if args.power_port and (args.board!='knob' or args.power_port==args.port):
@@ -106,12 +108,12 @@ def main():
         project=ROOT/rel_proj
         board_env=env.copy()
         board_env['IDF_TARGET']=target_chip
-        variant='-no-voice' if (board=='keyboard' and args.no_voice) else ''
+        variant='-pure' if (board=='keyboard' and is_pure) else ''
         path=logs/f'{datetime.datetime.now():%Y%m%d-%H%M%S}-{board}{variant}-{args.action}.log'
         command=[sys.executable,str(idf/'tools/idf.py'),'-C',str(project)]
-        if board=='keyboard' and args.no_voice:
-            nv_build=project/'build-no-voice'
-            command += ['-B',str(nv_build),'-DLX_NO_VOICE=1',f'-DSDKCONFIG={nv_build/"sdkconfig"}']
+        if board=='keyboard' and is_pure:
+            pure_build=project/'build-pure'
+            command += ['-B',str(pure_build),'-DLX_EDITION_PURE=1','-DLX_NO_VOICE=1',f'-DSDKCONFIG={pure_build/"sdkconfig"}']
         command.append(args.action)
         print(f'{board}{variant} ({target_chip}): ESP-IDF {VERSION}; log={path}',flush=True)
         with path.open('w',encoding='utf8') as log:

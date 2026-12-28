@@ -1,6 +1,12 @@
-# New-project settings; the original 0x9000 config area is not erased.
-otadata, data, ota, 0xd000, 0x2000,
-phy_init, data, phy, 0xf000, 0x1000,
-factory, app, factory, 0x10000, 6M,
-nvs, data, nvs, 0x610000, 0x6000,
-model, data, spiffs, 0x620000, 2M,
+# Lossless 16 MB Flash layout:
+# Keeps otadata (0xd000), phy_init (0xf000), ota_0 (0x10000), nvs (0x610000),
+# and model (0x620000) in place so upgrading partition-table.bin preserves user settings.
+# Original stock 0x9000 area remains untouched.
+otadata,  data, ota,      0xd000,   0x2000,
+phy_init, data, phy,      0xf000,   0x1000,
+ota_0,    app,  ota_0,    0x10000,  6M,
+nvs,      data, nvs,      0x610000, 0x6000,
+model,    data, spiffs,   0x620000, 1M,
+ota_1,    app,  ota_1,    0x720000, 6M,
+coredump, data, coredump, 0xd20000, 0x10000,
+storage,  data, spiffs,   0xd30000, 0x2d0000,

@@ -45,11 +45,6 @@ bool voice_audio_ready(void)
 static QueueHandle_t s_tests;
 typedef struct { unsigned duration,mode; } test_t;
 static TaskHandle_t s_task;
-/* Reserve the codec's internal stack before Wi-Fi/BLE fragment the heap.
- * BLE+Wi-Fi left 56 KB total but no contiguous block larger than 31 KB.
- * Keep this stack internal: voice setup can write NVS while flash cache is off. */
-static StackType_t s_voice_stack[40960] __attribute__((aligned(16)));
-static StaticTask_t s_voice_tcb;
 static unsigned s_codec_frames,s_encode_max,s_decode_max;
 typedef struct { uint8_t action,n;int16_t samples[80]; } replay_t;
 static QueueHandle_t s_replay;
@@ -540,10 +535,13 @@ esp_err_t voice_capture_start(void)
     s_pcm=heap_caps_malloc(MAX_SAMPLES*sizeof(*s_pcm),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     s_tests=xQueueCreate(2,sizeof(test_t));s_data=xSemaphoreCreateMutex();s_replay=xQueueCreate(8,sizeof(replay_t));
     if(!s_pcm || !s_tests || !s_data || !s_replay) return ESP_ERR_NO_MEM;
-    /* Vendor encoders require up to 40 KB including their internal scratch stack. */
-    s_task=xTaskCreateStaticPinnedToCore(voice_task,"voice_capture",sizeof(s_voice_stack),NULL,4,
-        s_voice_stack,&s_voice_tcb,0);
-    return s_task?ESP_OK:ESP_ERR_NO_MEM;
+    /* Pre-map the wake-word flash partition while on app_main's internal stack. */
+    wake_word_preload();
+    /* Vendor Opus encoders need ~40 KB stack; keep it in Octal PSRAM so internal
+     * DMA RAM stays roomy for simultaneous BLE + Wi-Fi + HTTP/WS + OTA.
+     * Rare NVS operations in chat_client bounce to a transient internal-stack task. */
+    return xTaskCreatePinnedToCoreWithCaps(voice_task,"voice_capture",40960,NULL,4,&s_task,0,
+        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;
 }
 void voice_capture_stats(void)
 {

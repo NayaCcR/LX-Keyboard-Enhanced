@@ -3,8 +3,17 @@ menu "LX Keyboard Features"
         bool "Enable voice capture, wake word, AI chat, and onboard audio cues"
         default y
         help
-            Disable to build the no-voice variant. Excludes voice capture, wake word
+            Disable to build the voice-free Pure edition. Excludes voice capture, wake word
             detection, ASR, AI chat, AEC, onboard tone/cue PCM assets, and dedicated
             audio/SR components at compile time while retaining typing, USB/BLE/Wi-Fi/
             ESP-NOW/SLE, lighting, battery, knob, PC music/spectrum, and text input.
+
+    config LX_EDITION_PURE
+        bool "Enable Pure edition (permanent TinyUSB Device + zero-reboot five-mode hot switching)"
+        default n
+        depends on !LX_VOICE_ENABLED
+        help
+            Enables the Pure edition runtime router: keeps TinyUSB Device (HID+CDC) resident
+            across all five transport modes (USB/BLE/Wi-Fi/ESP-NOW/SLE) and hot-switches
+            active transports without rebooting or disconnecting the USB CDC management port.
 endmenu

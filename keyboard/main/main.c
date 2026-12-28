@@ -34,12 +34,17 @@
 #include "knob_link.h"
 #include "knob_custom.h"
 #include "touch_bar.h"
+#include "diag_log.h"
+#include "typing_stats.h"
+#include "via_keymap.h"
 #include "keypad_link.h"
 #include "user_controls.h"
 #include "network_link.h"
 #include "device_setup.h"
 #include "link_control.h"
 #include "lx_v3.h"
+#include "net_services.h"
+#include "esp_ota_ops.h"
 #include "sdkconfig.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
@@ -49,6 +54,7 @@
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_psram.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -73,8 +79,146 @@ static RTC_NOINIT_ATTR uint32_t s_rtc_vbus_probe_magic;
 typedef struct {
     uint8_t mode;
     uint8_t usb_policy;
+    uint8_t ble_slot; /* 0..2 for KVM direct BLE slot jump, 0xFF = unchanged */
     bool already_saved;
+    uint16_t defer_ms;
 } mode_req_t;
+
+#ifdef CONFIG_LX_EDITION_PURE
+#define LX_PURE_HOT_SWITCH 1
+#else
+#define LX_PURE_HOT_SWITCH 0
+#endif
+
+static SemaphoreHandle_t s_mode_switch_lock;
+static volatile uint32_t s_mode_epoch;
+static volatile bool s_eager_press = true;
+static volatile bool s_nkro_enabled = true;
+
+static void push_knob_hud(bool kvm_toast)
+{
+    uint16_t wpm = 0, peak = 0;
+    uint32_t strokes = 0;
+    bool typing_now = false;
+    typing_stats_get_live(&wpm, &peak, &strokes, &typing_now);
+    ble_v3_status_t ble = {0};
+    ble_keys_v3_status(&ble);
+    char label[14];
+    switch (s_mode) {
+        case LX_INPUT_USB:    snprintf(label, sizeof(label), "USB PC"); break;
+        case LX_INPUT_BLE:    snprintf(label, sizeof(label), "BLE #%u", (unsigned)(ble.active_slot + 1u)); break;
+        case LX_INPUT_WIFI:   snprintf(label, sizeof(label), "Wi-Fi"); break;
+        case LX_INPUT_ESPNOW: snprintf(label, sizeof(label), "ESP-NOW"); break;
+        case LX_INPUT_SLE:    snprintf(label, sizeof(label), "SLE"); break;
+        default:              snprintf(label, sizeof(label), "MODE %u", s_mode); break;
+    }
+    uint8_t flags = (uint8_t)((typing_now ? 1u : 0u) |
+                              (kvm_toast ? 2u : 0u) |
+                              (LX_PURE_HOT_SWITCH ? 4u : 0u) |
+                              (s_nkro_enabled ? 8u : 0u) |
+                              (s_eager_press ? 16u : 0u));
+    knob_send_typing_hud(wpm, peak, strokes, s_mode, ble.active_slot, flags, label);
+}
+
+static void v3_get_input_cfg(lx_v3_input_cfg_t *out)
+{
+    if (!out) return;
+    out->eager_press = s_eager_press;
+    out->nkro_enabled = s_nkro_enabled;
+}
+
+static lx_v3_status_t v3_set_input_cfg(uint8_t eager_req, uint8_t nkro_req, lx_v3_input_cfg_t *out)
+{
+    if ((eager_req != 0 && eager_req != 1 && eager_req != 0xFF) ||
+        (nkro_req != 0 && nkro_req != 1 && nkro_req != 0xFF)) {
+        return LX_V3_ERR_INVALID_ARG;
+    }
+    bool next_eager = (eager_req == 0xFF) ? s_eager_press : (eager_req == 1);
+    bool next_nkro = (nkro_req == 0xFF) ? s_nkro_enabled : (nkro_req == 1);
+    nvs_handle_t h;
+    if (nvs_open("lx_dev", NVS_READWRITE, &h) == ESP_OK) {
+        (void)nvs_set_u8(h, "eager_db", next_eager ? 1 : 0);
+        (void)nvs_set_u8(h, "usb_nkro", next_nkro ? 1 : 0);
+        (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    s_eager_press = next_eager;
+    s_nkro_enabled = next_nkro;
+    usb_keys_set_nkro(next_nkro);
+    diag_log_add(DIAG_LVL_INFO, DIAG_CAT_SYS, "input cfg eager=%u nkro=%u", next_eager ? 1 : 0, next_nkro ? 1 : 0);
+    if (out) {
+        out->eager_press = next_eager;
+        out->nkro_enabled = next_nkro;
+    }
+    return LX_V3_OK;
+}
+
+static esp_err_t text_encoding_setting(uint8_t encoding);
+static bool text_request(const char *utf8);
+
+static void knob_play_macro(uint8_t macro_id)
+{
+    char mtxt[128];
+    if (via_keymap_get_macro_text(macro_id, mtxt, sizeof(mtxt)) > 0) {
+        (void)text_request(mtxt);
+    }
+}
+
+static lx_v3_status_t v3_reset_module(uint8_t module_id)
+{
+    if (device_setup_busy() || s_switching || power_policy_shutting_down()) {
+        return LX_V3_ERR_BUSY;
+    }
+    bool all = (module_id == LX_RESET_MOD_ALL);
+    if (!all && (module_id < LX_RESET_MOD_LIGHTING || module_id > LX_RESET_MOD_INPUT)) {
+        return LX_V3_ERR_INVALID_ARG;
+    }
+    esp_err_t rc = ESP_OK;
+    if (all || module_id == LX_RESET_MOD_LIGHTING) {
+        esp_err_t r1 = user_controls_lighting_reset();
+        esp_err_t r2 = battery_led_palette_reset_defaults();
+        battery_led_display_set(true);
+        battery_led_display_save();
+        if (rc == ESP_OK && r1 != ESP_OK) rc = r1;
+        if (rc == ESP_OK && r2 != ESP_OK) rc = r2;
+    }
+    if (all || module_id == LX_RESET_MOD_KEYMAP) {
+        esp_err_t r1 = via_keymap_reset_defaults(true);
+        const uint8_t def_custom[LX_CUSTOM_KEY_COUNT] = {0x4c, LX_CUSTOM_POWER_PREVIEW};
+        esp_err_t r2 = custom_keys_save(def_custom);
+        if (rc == ESP_OK && r1 != ESP_OK) rc = r1;
+        if (rc == ESP_OK && r2 != ESP_OK) rc = r2;
+    }
+    if (all || module_id == LX_RESET_MOD_KNOB) {
+        esp_err_t r1 = knob_custom_reset_defaults();
+        if (rc == ESP_OK && r1 != ESP_OK) rc = r1;
+    }
+    if (all || module_id == LX_RESET_MOD_POWER) {
+        const power_settings_t def_pwr = {
+            .lights_off_s = 180,
+            .standby_s = 600,
+            .shutdown_s = 1800,
+            .low_battery_percent = 0,
+        };
+        esp_err_t r1 = power_settings_set(&def_pwr);
+        if (rc == ESP_OK && r1 != ESP_OK) rc = r1;
+    }
+    if (all || module_id == LX_RESET_MOD_TOUCH_BAR) {
+        esp_err_t r1 = touch_bar_reset_defaults();
+        if (rc == ESP_OK && r1 != ESP_OK) rc = r1;
+    }
+    if (all || module_id == LX_RESET_MOD_INPUT) {
+        lx_v3_status_t st = v3_set_input_cfg(1, 1, NULL);
+        esp_err_t r2 = text_encoding_setting(LX_TEXT_GBK);
+        if (rc == ESP_OK && st != LX_V3_OK) rc = ESP_FAIL;
+        if (rc == ESP_OK && r2 != ESP_OK) rc = r2;
+    }
+    user_controls_wake();
+    power_policy_activity();
+    diag_log_add(rc == ESP_OK ? DIAG_LVL_INFO : DIAG_LVL_WARN, DIAG_CAT_SYS,
+                 "reset mod=0x%02X rc=%d", module_id, (int)rc);
+    return (rc == ESP_OK) ? LX_V3_OK : LX_V3_ERR_FAILED;
+}
 
 /* USB stays at 2 kHz; wireless idle scanning steps down to 1000/500/250 Hz, and 50 Hz in pseudo-off standby. */
 typedef enum {
@@ -123,12 +267,13 @@ static esp_err_t request_mode(uint8_t mode)
 {
     if(mode>4 && mode!=253 && mode!=254 && mode!=255) return ESP_ERR_NOT_SUPPORTED;
     if(power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
-    mode_req_t req = {.mode = mode, .usb_policy = s_usb_policy, .already_saved = false};
+    mode_req_t req = {.mode = mode, .usb_policy = s_usb_policy, .ble_slot = 0xFF, .already_saved = false, .defer_ms = 0};
     if(mode<=4) {
         uint8_t next_in = 0, next_pol = 0;
-        lx_v3_status_t st = lx_v3_resolve_mode_policy(
+        lx_v3_status_t st = lx_v3_resolve_mode_policy_ex(
             s_mode, s_usb_policy, mode, LX_USB_POLICY_KEEP,
-            board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol);
+            board_hw_version() == BOARD_HW_V1_SW6224, LX_PURE_HOT_SWITCH != 0,
+            &next_in, &next_pol);
         if (st == LX_V3_ERR_UNSUPPORTED) return ESP_ERR_NOT_SUPPORTED;
         if (st != LX_V3_OK) return ESP_ERR_INVALID_ARG;
         req.mode = next_in;
@@ -136,6 +281,26 @@ static esp_err_t request_mode(uint8_t mode)
         power_policy_activity();
     }
     return s_modes && xQueueOverwrite(s_modes,&req)==pdTRUE?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+static esp_err_t request_kvm_ble_slot(uint8_t slot)
+{
+    if (slot >= LX_V3_BLE_SLOT_COUNT) return ESP_ERR_INVALID_ARG;
+    if (power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
+    uint8_t next_in = LX_INPUT_BLE, next_pol = s_usb_policy;
+    lx_v3_status_t st = lx_v3_resolve_mode_policy_ex(
+        s_mode, s_usb_policy, LX_INPUT_BLE, LX_USB_POLICY_KEEP,
+        board_hw_version() == BOARD_HW_V1_SW6224, LX_PURE_HOT_SWITCH != 0,
+        &next_in, &next_pol);
+    if (st != LX_V3_OK) return ESP_ERR_INVALID_ARG;
+    mode_req_t req = {
+        .mode = next_in,
+        .usb_policy = next_pol,
+        .ble_slot = slot,
+        .already_saved = false,
+        .defer_ms = 0,
+    };
+    power_policy_activity();
+    return s_modes && xQueueOverwrite(s_modes, &req) == pdTRUE ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 static void v3_get_status(lx_v3_runtime_status_t *out)
 {
@@ -147,7 +312,10 @@ static void v3_get_status(lx_v3_runtime_status_t *out)
     out->usb_role = s_host ? 1 : 0;
     out->switching = s_switching;
 }
-static lx_v3_mode_result_t v3_set_mode(uint8_t req_input, uint8_t req_policy)
+#if LX_PURE_HOT_SWITCH
+static esp_err_t hot_switch_mode(uint8_t mode, uint8_t usb_policy, bool already_saved, bool show_effect);
+#endif
+static lx_v3_mode_result_t v3_set_mode(lx_v3_route_t route, uint8_t req_input, uint8_t req_policy)
 {
     lx_v3_mode_result_t res = {
         .status = LX_V3_ERR_FAILED,
@@ -161,9 +329,10 @@ static lx_v3_mode_result_t v3_set_mode(uint8_t req_input, uint8_t req_policy)
         return res;
     }
     uint8_t next_in = 0, next_pol = 0;
-    lx_v3_status_t st = lx_v3_resolve_mode_policy(
+    lx_v3_status_t st = lx_v3_resolve_mode_policy_ex(
         s_mode, s_usb_policy, req_input, req_policy,
-        board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol);
+        board_hw_version() == BOARD_HW_V1_SW6224, LX_PURE_HOT_SWITCH != 0,
+        &next_in, &next_pol);
     if (st != LX_V3_OK) {
         res.status = st;
         return res;
@@ -182,20 +351,62 @@ static lx_v3_mode_result_t v3_set_mode(uint8_t req_input, uint8_t req_policy)
     s_saved_mode = next_in;
     s_saved_usb_policy = next_pol;
     power_policy_activity();
-    mode_req_t req = {.mode = next_in, .usb_policy = next_pol, .already_saved = true};
+#if LX_PURE_HOT_SWITCH
+    /* Pure 方案 A：USB CDC 常驻不掉线，同步热切后直接返回 OK 与新状态；
+     * 若经 BLE 通道请求切离 BLE，则延后 120ms 在 mode_task 热切以确保 BLE 应答先发出。 */
+    if (route == LX_V3_ROUTE_BLE && s_mode == LX_INPUT_BLE && next_in != LX_INPUT_BLE) {
+        mode_req_t req = {.mode = next_in, .usb_policy = next_pol, .ble_slot = 0xFF, .already_saved = true, .defer_ms = 120};
+        if (!s_modes || xQueueOverwrite(s_modes, &req) != pdTRUE) {
+            res.status = LX_V3_ERR_BUSY;
+            return res;
+        }
+        res.status = LX_V3_OK;
+        return res;
+    }
+    if (hot_switch_mode(next_in, next_pol, true, true) != ESP_OK) {
+        res.status = LX_V3_ERR_FAILED;
+        return res;
+    }
+    res.active_input = s_mode;
+    res.active_usb_policy = s_usb_policy;
+    res.status = LX_V3_OK;
+    return res;
+#else
+    (void)route;
+    mode_req_t req = {.mode = next_in, .usb_policy = next_pol, .ble_slot = 0xFF, .already_saved = true, .defer_ms = 200};
     if (!s_modes || xQueueOverwrite(s_modes, &req) != pdTRUE) {
         res.status = LX_V3_ERR_BUSY;
         return res;
     }
     res.status = LX_V3_ACCEPTED_REBOOT;
     return res;
+#endif
 }
 static esp_err_t request_shutdown(void) { return request_mode(254); }
 static esp_err_t knob_command(uint8_t type,const uint8_t *p,size_t n)
 {
-    if(type==0x10 && n==3 && p[0]<=4) return request_mode(p[0]);
+    if(type==0x10 && n==3 && p[0]<=4) {
+        if(p[0]==LX_INPUT_BLE && (p[1]&0x80u) && (p[1]&0x03u)<LX_V3_BLE_SLOT_COUNT) {
+            mode_req_t req = {
+                .mode = LX_INPUT_BLE,
+                .usb_policy = LX_USB_POLICY_KEEP,
+                .ble_slot = (uint8_t)(p[1] & 0x03u),
+                .already_saved = false,
+                .defer_ms = 0,
+            };
+            return (s_modes && xQueueOverwrite(s_modes, &req) == pdTRUE) ? ESP_OK : ESP_ERR_INVALID_STATE;
+        }
+        if(p[0]==s_mode && s_mode==s_saved_mode) return ESP_OK;
+        return request_mode(p[0]);
+    }
     if(type==0x12) return knob_custom_on_uart_input(p,n);
     if(type==0x13) return knob_custom_on_uart_telemetry(p,n);
+    if(type==0x14 && n>=1) {
+        uint8_t mins = p[0];
+        user_controls_trigger_notify(LX_NOTIFY_FX_WAVE, 0, 229, 160, 2600, 0);
+        diag_log_add(DIAG_LVL_INFO, DIAG_CAT_KNOB, "pomodoro done %um", (unsigned)mins);
+        return ESP_OK;
+    }
     return user_controls_command(type,p,n);
 }
 static volatile bool s_load_stop;
@@ -264,13 +475,28 @@ static struct {
     uint8_t latest[BOARD_SCAN_BYTES];
 } s_stats;
 
-static void keyboard_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us)
+static void keyboard_submit_ex(const lx_key_report_t *report,const lx_nkro_report_t *nkro,uint32_t sequence,int64_t event_us)
 {
     if(s_mode==1) ble_keys_submit(report,sequence,event_us);
     else if(s_mode==2) wifi_keys_submit(report,sequence,event_us);
     else if(s_mode==3) radio_keys_submit(report,sequence,event_us);
     else if(s_mode==4) sle_keys_submit(report,sequence,event_us);
+    else if(nkro) usb_keys_submit_nkro(report,nkro,sequence,event_us);
     else usb_keys_submit(report,sequence,event_us);
+}
+static void keyboard_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us)
+{
+    keyboard_submit_ex(report,NULL,sequence,event_us);
+}
+static void merge_nkro_report(lx_nkro_report_t *dst, const lx_key_report_t *kp)
+{
+    dst->modifiers |= kp->modifiers;
+    for (unsigned k = 0; k < 6; k++) {
+        uint8_t code = kp->keys[k];
+        if (code && code < (LX_NKRO_BITS_BYTES * 8u)) {
+            dst->bits[code / 8u] |= (uint8_t)(1u << (code % 8u));
+        }
+    }
 }
 static lx_key_report_t s_keypad_report;
 static bool s_keypad_edge;
@@ -371,16 +597,24 @@ static void scan_task(void *arg)
         board_scan(raw);
         vTaskDelay(pdMS_TO_TICKS(2));
     }
+    const bool is_v1_hw = (board_hw_version() == BOARD_HW_V1_SW6224);
     lx_input_init(&input,true); /* FPC9: six switches at raw bits 82..87. */
-    lx_input_set_v1_top_row(&input, board_hw_version()==BOARD_HW_V1_SW6224);
+    lx_input_set_v1_top_row(&input, is_v1_hw);
+    lx_input_set_eager_press(&input, s_eager_press);
+    lx_input_set_remap(&input, via_keymap_lookup, NULL);
     bool last_power_preview=false,last_ptt_activity=false,last_battery_toggle=false;
     lx_key_report_t last={0};
+    lx_nkro_report_t last_nkro={0};
+    uint32_t seen_mode_epoch=s_mode_epoch;
     uint32_t sequence=0;
     lx_unicode_t unicode={0};
     lx_key_report_t generated={0};
     int64_t unicode_next=0;
+    int64_t last_hud_push_us=0;
+    bool hud_was_typing=false;
     bool automatic_pending=false;
-    uint16_t last_consumer=0;
+    uint16_t last_consumer=0,last_keymap_consumer=0,touch_vol_usage=0;
+    int64_t touch_vol_until_us=0;
     bool rocker_active=false;
     while(1) {
         const int64_t begin=esp_timer_get_time();
@@ -390,8 +624,32 @@ static void scan_task(void *arg)
         /* Inspect raw edges before lx_input_scan updates the debounce candidate.
          * Failed scans must never inspect stale or partially written raw data. */
         bool raw_active=result==ESP_OK && !s_switching && scan_raw_activity(&input,raw);
+        bool kb_awake=!power_policy_dark() && !power_policy_standby() && !power_policy_shutting_down();
+        int8_t touch_swipe=0;
         bool touch_edge=result==ESP_OK && !s_switching &&
-                        touch_bar_scan(raw,begin,board_hw_version()==BOARD_HW_V1_SW6224);
+                        touch_bar_scan(raw,begin,is_v1_hw,kb_awake,&touch_swipe);
+        if(touch_vol_usage && begin>=touch_vol_until_us) {
+            touch_vol_usage=0;
+            touch_vol_until_us=0;
+            consumer_input(0);
+        }
+        if(touch_swipe!=0 && kb_awake) {
+            touch_bar_cfg_t tcfg={0};
+            touch_bar_cfg_get(&tcfg);
+            power_policy_activity();
+            if(tcfg.mode==TOUCH_BAR_MODE_HSCROLL) {
+                int8_t gain=(int8_t)(tcfg.sensitivity<=2?1:(tcfg.sensitivity<=4?2:3));
+                lx_mouse_sample_t ms={.pan=(int8_t)(touch_swipe*gain)};
+                mouse_input(&ms);
+            } else if(tcfg.mode==TOUCH_BAR_MODE_VOLUME) {
+                touch_vol_usage=(touch_swipe>0)?0x00E9u:0x00EAu;
+                touch_vol_until_us=begin+26000LL;
+                consumer_input(touch_vol_usage);
+            } else if(tcfg.mode==TOUCH_BAR_MODE_BRIGHTNESS) {
+                int step=(int)touch_swipe*(8+(int)tcfg.sensitivity*4);
+                user_controls_step_brightness(step);
+            }
+        }
         bool keypad_edge=false,keypad_active=false,knob_edge=false,knob_active=false;
         lx_key_report_t keypad_snapshot={0},knob_snapshot={0};
         portENTER_CRITICAL(&s_lock);
@@ -402,8 +660,14 @@ static void scan_task(void *arg)
         s_knob_edge=false;
         knob_snapshot=s_knob_report;
         portEXIT_CRITICAL(&s_lock);
-        if(keypad_edge || knob_edge || touch_edge) raw_active=true;
-        if(touch_edge) { power_policy_activity();user_controls_wake(); }
+        if(keypad_edge || knob_edge) raw_active=true;
+        if(touch_edge && kb_awake) {
+            user_controls_wake();
+            if(touch_bar_pad_mask()) {
+                raw_active=true;
+                power_policy_activity();
+            }
+        }
         if(raw_active && (power_policy_standby() || power_policy_dark())) power_policy_activity();
         if(s_mode==0 || raw_active) {
             last_activity_us=begin;
@@ -426,10 +690,30 @@ static void scan_task(void *arg)
              * The schematic's separate GPIO9 connection is absent on this PCB. */
             power_policy_button((raw[69/8] & (0x80u>>(69%8)))==0);
             uint8_t custom[2];custom_keys_get(custom);lx_input_set_custom(&input,custom);
+            lx_input_set_eager_press(&input, s_eager_press);
             bool key_changed=lx_input_scan(&input,raw,(uint32_t)begin);
+            via_keymap_note_matrix(input.stable, is_v1_hw);
+            /* Trigger reactive typing RGB + typing heatmap/WPM on rising key edges */
+            for (unsigned b = 0; b < LX_KEY_COUNT; b++) {
+                if (input.pressed_edges[b / 8u] & (0x80u >> (b % 8u))) {
+                    user_controls_notify_key((uint8_t)b, is_v1_hw);
+                    uint8_t led = user_controls_bit_to_led((uint8_t)b, is_v1_hw);
+                    if (led < LX_HEATMAP_KEY_COUNT) typing_stats_note_key(led);
+                }
+            }
+            if (input.macro_request < LX_VIA_MACRO_COUNT) {
+                char mtxt[128];
+                if (via_keymap_get_macro_text(input.macro_request, mtxt, sizeof(mtxt)) > 0) {
+                    (void)text_request(mtxt);
+                }
+            }
+            if (input.consumer_request != last_keymap_consumer) {
+                last_keymap_consumer = input.consumer_request;
+                consumer_input(last_keymap_consumer);
+            }
             /* V1 硬件：按住右自定义键(bit 84)让旋钮进入下载模式(GPIO45 拉低)，
              * 用于串口烧录旋钮；松开回到键盘控制模式。 */
-            if (board_hw_version() == BOARD_HW_V1_SW6224) {
+            if (is_v1_hw) {
                 board_knob_comm_ctrl((raw[10] & 0x08) ? 1 : 0);
             }
             /* 只按变化沿计活动：一直按着的键（含卡键）不应无限刷新空闲计时。 */
@@ -443,9 +727,13 @@ static void scan_task(void *arg)
                 last_power_preview=input.power_preview;
                 knob_power_preview(input.power_preview);
             }
-            if(input.mode_request<4 && input.mode_request!=s_mode) {
+            if(input.mode_request<=4 && input.mode_request!=s_mode) {
                 printf("LX_MODE_KEY mode=%u\n",input.mode_request);
                 request_mode(input.mode_request);
+            }
+            if(input.ble_slot_request<LX_V3_BLE_SLOT_COUNT) {
+                printf("LX_KVM_BLE_SLOT slot=%u\n",input.ble_slot_request);
+                (void)request_kvm_ble_slot(input.ble_slot_request);
             }
             if(input.battery_toggle!=last_battery_toggle) {
                 last_battery_toggle=input.battery_toggle;
@@ -455,9 +743,18 @@ static void scan_task(void *arg)
                     printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled());
                 }
             }
+            if(input.touch_mode_delta!=0) {
+                uint8_t new_tm=touch_bar_cycle_mode(input.touch_mode_delta);
+                user_controls_wake();
+                power_policy_activity();
+                printf("LX_TOUCH_MODE mode=%u\n",new_tm);
+            }
             lx_key_report_t report=input.report;
+            lx_nkro_report_t nkro_report=input.nkro_report;
             keypad_active=merge_keypad_report(&report,&keypad_snapshot);
             knob_active=merge_keypad_report(&report,&knob_snapshot);
+            if(keypad_active) merge_nkro_report(&nkro_report,&keypad_snapshot);
+            if(knob_active) merge_nkro_report(&nkro_report,&knob_snapshot);
 #if ROCKER_ENABLED
             if (board_hw_version() == BOARD_HW_V1_SW6224) {
                 uint8_t rocker_key = rocker_usage(bsp_rocker_read());
@@ -543,10 +840,30 @@ static void scan_task(void *arg)
                 else usb_keys_cancel_pending();
             }
             if(cancel_ime) ime_cancel(begin);
-            if(cancel_output || memcmp(&report,&last,sizeof(report))) {
+            if(seen_mode_epoch!=s_mode_epoch) {
+                seen_mode_epoch=s_mode_epoch;
+                memset(&last,0,sizeof(last));
+                memset(&last_nkro,0,sizeof(last_nkro));
+            }
+            bool use_nkro_now = (s_mode == 0 && s_nkro_enabled && !power_text_active && !physical_fixture && begin >= s_test_until);
+            bool diff = cancel_output || memcmp(&report,&last,sizeof(report))!=0 ||
+                        (use_nkro_now && memcmp(&nkro_report,&last_nkro,sizeof(nkro_report))!=0);
+            if(diff) {
                 last=report;
+                last_nkro=nkro_report;
                 uint32_t seq=test_sequence?test_sequence:++sequence;
-                keyboard_submit(&report,seq,begin);
+                keyboard_submit_ex(&report, use_nkro_now ? &nkro_report : NULL, seq, begin);
+            }
+            /* Push live WPM telemetry to Knob screen at ~4 Hz while typing (and once on decay to 0). */
+            if(begin - last_hud_push_us >= 250000LL) {
+                uint16_t cur_wpm = 0;
+                bool typing_now = false;
+                typing_stats_get_live(&cur_wpm, NULL, NULL, &typing_now);
+                if(typing_now || hud_was_typing) {
+                    last_hud_push_us = begin;
+                    hud_was_typing = typing_now;
+                    push_knob_hud(false);
+                }
             }
         }
         portENTER_CRITICAL(&s_lock);
@@ -807,6 +1124,97 @@ static void usb_auto_task(void *arg)
     }
     vTaskSuspend(NULL);
 }
+#if LX_PURE_HOT_SWITCH
+static esp_err_t hot_switch_mode(uint8_t mode, uint8_t usb_policy, bool already_saved, bool show_effect)
+{
+    if (mode > 4) return ESP_ERR_INVALID_ARG;
+    if (s_mode_switch_lock && xSemaphoreTake(s_mode_switch_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    uint8_t resolved_policy = (mode == LX_INPUT_USB) ? LX_USB_POLICY_HID_CDC : LX_USB_POLICY_CDC_ONLY;
+    (void)usb_policy;
+    if (mode == s_mode && resolved_policy == s_usb_policy &&
+        (already_saved || (mode == s_saved_mode && resolved_policy == s_saved_usb_policy))) {
+        if (s_mode_switch_lock) xSemaphoreGive(s_mode_switch_lock);
+        return ESP_OK;
+    }
+
+    esp_err_t rc = already_saved ? ESP_OK : save_mode_policy_nvs(mode, resolved_policy);
+    if (rc != ESP_OK) {
+        if (s_mode_switch_lock) xSemaphoreGive(s_mode_switch_lock);
+        return rc;
+    }
+    s_saved_mode = mode;
+    s_saved_usb_policy = resolved_policy;
+
+    uint8_t prev_mode = s_mode;
+    s_switching = true;
+
+    bool output_pending = false;
+    text_output_room(&output_pending);
+    portENTER_CRITICAL(&s_lock);
+    bool composing = s_pinyin_pending && (lx_text_busy(&s_text) || output_pending);
+    s_pinyin_pending = false;
+    lx_text_cancel(&s_text);
+    s_unicode_request = 0;
+    s_test_until = 0;
+    portEXIT_CRITICAL(&s_lock);
+    if (composing && prev_mode <= 4) ime_cancel(esp_timer_get_time());
+
+    /* 1. 干净停用旧传输通道（先发全键/鼠标/消费类释放防卡键，不卸载常驻 TinyUSB Device）。 */
+    if (prev_mode == LX_INPUT_USB) {
+        usb_keys_set_active(false);
+        bringup_usb_set_hid_enabled(false);
+    } else if (prev_mode == LX_INPUT_BLE) {
+        (void)ble_keys_set_active(false);
+    } else if (prev_mode == LX_INPUT_WIFI) {
+        wifi_keys_set_active(false);
+        if (mode == LX_INPUT_ESPNOW) network_set_join_enabled(false);
+    } else if (prev_mode == LX_INPUT_ESPNOW) {
+        radio_keys_set_active(false);
+    } else if (prev_mode == LX_INPUT_SLE) {
+        sle_keys_shutdown();
+    }
+
+    /* 2. 原子更新全局运行态与各子系统模式标识。 */
+    s_mode = mode;
+    s_usb_policy = resolved_policy;
+    s_host = false;
+    s_text_interval_us = (mode == LX_INPUT_WIFI) ? 12000 : 2000;
+    s_text_gap_us = (mode == LX_INPUT_WIFI) ? 0 : 60000;
+    board_set_usb_mux(false, mode == LX_INPUT_USB);
+    status_led_set_mode(mode);
+    link_control_set_mode(mode);
+    power_policy_set_mode(mode);
+
+    /* 3. 秒级激活目标传输通道。 */
+    esp_err_t act_rc = ESP_OK;
+    if (mode == LX_INPUT_USB) {
+        bringup_usb_set_hid_enabled(true);
+        usb_keys_set_active(true);
+    } else if (mode == LX_INPUT_BLE) {
+        act_rc = ble_keys_set_active(true);
+    } else if (mode == LX_INPUT_WIFI) {
+        wifi_keys_set_active(true);
+    } else if (mode == LX_INPUT_ESPNOW) {
+        radio_keys_set_active(true);
+    } else if (mode == LX_INPUT_SLE) {
+        act_rc = sle_keys_start();
+    }
+
+    s_mode_epoch++;
+    s_switching = false;
+    keyboard_timer_wake_scan();
+    if (show_effect) user_controls_flash_mode(mode);
+    push_knob_hud(true);
+    diag_log_add(DIAG_LVL_INFO, DIAG_CAT_MODE, "hot_switch %u->%u rc=%s", prev_mode, s_mode, esp_err_to_name(act_rc));
+    printf("LX_M0 hot_switch=%s prev=%u mode=%u usb_policy=%u\n",
+           esp_err_to_name(act_rc), prev_mode, s_mode, s_usb_policy);
+    fflush(stdout);
+    if (s_mode_switch_lock) xSemaphoreGive(s_mode_switch_lock);
+    return act_rc;
+}
+#endif
 static void change_mode_policy_ex(uint8_t mode,uint8_t usb_policy,bool already_saved,bool show_effect)
 {
     if(mode>4) return;
@@ -849,16 +1257,22 @@ static void change_mode_policy(uint8_t mode,uint8_t usb_policy,bool already_save
 static void change_mode(uint8_t mode)
 {
     uint8_t next_in = mode, next_pol = s_usb_policy;
-    if (lx_v3_resolve_mode_policy(s_mode, s_usb_policy, mode, LX_USB_POLICY_KEEP,
-            board_hw_version() == BOARD_HW_V1_SW6224, &next_in, &next_pol) != LX_V3_OK)
+    if (lx_v3_resolve_mode_policy_ex(s_mode, s_usb_policy, mode, LX_USB_POLICY_KEEP,
+            board_hw_version() == BOARD_HW_V1_SW6224, LX_PURE_HOT_SWITCH != 0,
+            &next_in, &next_pol) != LX_V3_OK)
         return;
+#if LX_PURE_HOT_SWITCH
+    (void)hot_switch_mode(next_in, next_pol, false, true);
+#else
     change_mode_policy(next_in, next_pol, false);
+#endif
 }
 static void mode_task(void *arg)
 {
     (void)arg;mode_req_t req;
     while(xQueueReceive(s_modes,&req,portMAX_DELAY)==pdTRUE) {
-        vTaskDelay(pdMS_TO_TICKS(200)); /* Let the configuration ACK leave USB/TCP/BLE. */
+        uint16_t wait_ms = req.defer_ms ? req.defer_ms : (LX_PURE_HOT_SWITCH ? 0 : 200);
+        if (wait_ms) vTaskDelay(pdMS_TO_TICKS(wait_ms)); /* Let configuration ACK leave USB/TCP/BLE when needed. */
         if(req.mode==254) {
             if(!power_policy_commit_shutdown()) continue;
             s_switching=true;s_load_stop=true;
@@ -875,7 +1289,10 @@ static void mode_task(void *arg)
             for(unsigned i=0;i<500 && !voice_audio_stopped();i++) vTaskDelay(pdMS_TO_TICKS(10));
             board_lights_off();vTaskDelay(pdMS_TO_TICKS(100));
             if(s_mode==1) ble_keys_shutdown();
+            if(s_mode==2) wifi_keys_set_active(false);
+            if(s_mode==3) radio_keys_set_active(false);
             if(s_mode==4) sle_keys_shutdown();
+            net_services_stop();
             esp_wifi_stop();
             if(s_usb_role_lock) xSemaphoreTake(s_usb_role_lock, portMAX_DELAY);
             if(!s_host) usb_device_detach_and_stop();
@@ -884,13 +1301,40 @@ static void mode_task(void *arg)
             fflush(stdout);uart_wait_tx_done(UART_NUM_0,pdMS_TO_TICKS(200));
             board_power_off();
             vTaskDelay(pdMS_TO_TICKS(1000));
-            puts("LX_POWER external_supply_or_held_button_keeps_mcu_alive physical_off=not_confirmed");
-            vTaskSuspend(NULL);
+            puts("LX_POWER external_supply_or_held_button_keeps_mcu_alive entering_deep_sleep=1");
+            fflush(stdout);uart_wait_tx_done(UART_NUM_0,pdMS_TO_TICKS(200));
+            gpio_hold_en(PIN_RGB_POWER);
+            gpio_hold_en(PIN_KNOB_POWER);
+            gpio_hold_en(PIN_POWER);
+            gpio_deep_sleep_hold_en();
+            esp_deep_sleep_start();
         }
         s_load_stop=true;while(s_load_task) vTaskDelay(pdMS_TO_TICKS(10));
         if(req.mode==253) change_mode_policy_ex(s_mode, s_usb_policy, true, false);
         else if(req.mode==255) change_mode_policy(s_mode, s_usb_policy, true);
+        else if(req.ble_slot < LX_V3_BLE_SLOT_COUNT) {
+            uint8_t act_slot = 0, bond_cnt = 0;
+            (void)ble_keys_v3_action(LX_V3_BLE_OP_SELECT_SLOT, &req.ble_slot, 1, &act_slot, &bond_cnt);
+            if (s_mode == LX_INPUT_BLE) {
+                /* Already on BLE: instant zero-reboot KVM slot switch on BOTH Pure & Nova! */
+                ble_keys_v3_apply_pending();
+                user_controls_flash_mode(LX_INPUT_BLE);
+                push_knob_hud(true);
+                diag_log_add(DIAG_LVL_INFO, DIAG_CAT_MODE, "kvm ble slot->#%u", (unsigned)(req.ble_slot + 1u));
+            } else {
+                diag_log_add(DIAG_LVL_INFO, DIAG_CAT_MODE, "kvm mode->BLE#%u", (unsigned)(req.ble_slot + 1u));
+#if LX_PURE_HOT_SWITCH
+                (void)hot_switch_mode(req.mode, req.usb_policy, req.already_saved, true);
+#else
+                change_mode_policy(req.mode, req.usb_policy, req.already_saved);
+#endif
+            }
+        }
+#if LX_PURE_HOT_SWITCH
+        else (void)hot_switch_mode(req.mode, req.usb_policy, req.already_saved, true);
+#else
         else change_mode_policy(req.mode, req.usb_policy, req.already_saved);
+#endif
     }
 }
 static void load_task(void *arg)
@@ -903,6 +1347,11 @@ static void load_task(void *arg)
 }
 void app_main(void)
 {
+    /* Release any GPIO holds preserved across a USB-powered deep-sleep shutdown. */
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(PIN_RGB_POWER);
+    gpio_hold_dis(PIN_KNOB_POWER);
+    gpio_hold_dis(PIN_POWER);
     /* Hold board power before optional peripherals or USB initialization. */
     gpio_set_level(PIN_POWER,1); gpio_set_direction(PIN_POWER,GPIO_MODE_OUTPUT);
     /* Keep SD disabled and ESP32-S3 USB isolated from FE1.1s Hub until TinyUSB is ready. */
@@ -928,20 +1377,31 @@ void app_main(void)
         }
         nvs_get_u8(handle,"text_encoding",&encoding);
         if(encoding<=LX_TEXT_PINYIN) s_text_encoding=encoding;
+        uint8_t eager_v = 1, nkro_v = 1;
+        if(nvs_get_u8(handle,"eager_db",&eager_v)==ESP_OK && eager_v<=1) s_eager_press=(eager_v==1);
+        if(nvs_get_u8(handle,"usb_nkro",&nkro_v)==ESP_OK && nkro_v<=1) s_nkro_enabled=(nkro_v==1);
         nvs_close(handle);
     }
+    diag_log_init();
+    typing_stats_init();
     device_setup_init(false);
     custom_keys_init();
+    touch_bar_init();
     lighting_settings_init();
     battery_led_display_init();
     battery_led_palette_init();
     ble_keys_config_init();
     if(s_mode>4) s_mode=0;
+#if LX_PURE_HOT_SWITCH
+    s_usb_policy = (s_mode == 0) ? LX_USB_POLICY_HID_CDC : LX_USB_POLICY_CDC_ONLY;
+    (void)have_usb_policy;
+#else
     if(s_mode==0) {
         s_usb_policy=LX_USB_POLICY_HID_CDC;
     } else if(!have_usb_policy || s_usb_policy==LX_USB_POLICY_HID_CDC) {
         s_usb_policy=LX_USB_POLICY_AUTO;
     }
+#endif
     s_saved_mode=s_mode;
     s_saved_usb_policy=s_usb_policy;
     link_control_set_palette_handlers(battery_led_palette_set,battery_led_palette_get);
@@ -974,16 +1434,40 @@ void app_main(void)
         .submit_key_report = knob_key_submit,
         .submit_consumer = consumer_input,
         .submit_mouse = mouse_input,
+        .play_macro = knob_play_macro,
     };
     ESP_ERROR_CHECK(knob_custom_init(&knob_cbs));
     link_control_set_stats_handler(knob_host_stats);
     radio_set_stats_handler(knob_host_stats);
     wifi_set_stats_handler(knob_host_stats);
     s_usb_role_lock = xSemaphoreCreateMutex();
-    if (!s_usb_role_lock) abort();
+    s_mode_switch_lock = xSemaphoreCreateMutex();
+    if (!s_usb_role_lock || !s_mode_switch_lock) abort();
     lx_v3_set_handlers(v3_get_status,v3_set_mode);
+    lx_v3_set_input_cfg_handlers(v3_get_input_cfg,v3_set_input_cfg);
+    lx_v3_set_reset_handler(v3_reset_module);
     ESP_ERROR_CHECK(lx_v3_start());
+    via_keymap_init(board_hw_version() == BOARD_HW_V1_SW6224);
     bringup_usb_set_handler(host_packet,NULL);
+    bringup_usb_set_raw_hid_handler(via_keymap_on_raw_hid);
+    usb_keys_set_nkro(s_nkro_enabled);
+    diag_log_add(DIAG_LVL_INFO, DIAG_CAT_SYS, "boot %s mode=%u eager=%u nkro=%u",
+                 esp_app_get_description()->version, s_mode, s_eager_press ? 1 : 0, s_nkro_enabled ? 1 : 0);
+#if LX_PURE_HOT_SWITCH
+    /* Pure 方案 A：常驻 TinyUSB Device（统一 HID+CDC 描述符），全程不卸载 USB；
+     * 非 USB 模式通过 usb_keys_set_active(false) 静默 USB HID 输出，同时保留 CDC 管理口。 */
+    ESP_ERROR_CHECK(usb_device_attach(s_mode != 0, s_mode == 0));
+    ESP_ERROR_CHECK(usb_keys_start());
+    usb_keys_set_active(s_mode == 0);
+    if(s_mode==3) ESP_ERROR_CHECK(radio_keys_start(false));
+    if(s_mode==1) ESP_ERROR_CHECK(ble_keys_start());
+    if(s_mode==2) ESP_ERROR_CHECK(wifi_keys_start(false));
+    if(s_mode==4) ESP_ERROR_CHECK(sle_keys_start());
+    if((s_mode==0 || s_mode==1) && network_profile_present()) {
+        network_auto_retry(true);
+        ESP_ERROR_CHECK(network_start(true));
+    }
+#else
     if (s_usb_policy == LX_USB_POLICY_HOST) {
         board_set_usb_mux(true, false);
         ESP_ERROR_CHECK(usb_host_base_start(s_mode == 4 ? NULL : mouse_input));
@@ -1005,6 +1489,13 @@ void app_main(void)
         network_auto_retry(true);
         ESP_ERROR_CHECK(network_start(network_profile_present()));
     }
+#endif
+    const net_services_hooks_t net_hooks = {
+        .get_status = v3_get_status,
+        .request_mode = request_mode,
+        .request_ble_slot = request_kvm_ble_slot,
+    };
+    ESP_ERROR_CHECK(net_services_init(&net_hooks));
     voice_set_text_handler(voice_text_request,text_busy,voice_text_cancel);
     ESP_ERROR_CHECK(voice_capture_start());
     ESP_ERROR_CHECK(keypad_link_start(keypad_submit));
@@ -1013,6 +1504,7 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,512,0,0,NULL,0));
     uart_vfs_dev_use_driver(UART_NUM_0);
     info(); board_print_i2c();
+    (void)esp_ota_mark_app_valid_cancel_rollback();
     char line[512];
     while(1) {
         if(fgets(line,sizeof(line),stdin)==NULL) {
@@ -1021,12 +1513,24 @@ void app_main(void)
         line[strcspn(line,"\r\n")]=0;
         if(!strcmp(line,"scan")) print_scan();
         else if(!strcmp(line,"touch")) touch_bar_print();
+        else if(!strcmp(line,"log")) diag_log_print_cli();
+        else if(!strcmp(line,"log clear")) { diag_log_clear(); puts("LX_LOG_CLEARED"); }
+        else if(!strcmp(line,"wpm")) {
+            uint16_t wpm=0, peak=0; uint32_t strokes=0; bool act=false;
+            typing_stats_get_live(&wpm,&peak,&strokes,&act);
+            printf("LX_WPM live=%u peak=%u strokes=%lu active=%u\n", wpm, peak, (unsigned long)strokes, act?1:0);
+        }
+        else if(!strcmp(line,"nkro on")) { (void)v3_set_input_cfg(0xFF, 1, NULL); puts("LX_NKRO enabled=1"); }
+        else if(!strcmp(line,"nkro off")) { (void)v3_set_input_cfg(0xFF, 0, NULL); puts("LX_NKRO enabled=0"); }
+        else if(!strcmp(line,"eager on")) { (void)v3_set_input_cfg(1, 0xFF, NULL); puts("LX_EAGER enabled=1"); }
+        else if(!strcmp(line,"eager off")) { (void)v3_set_input_cfg(0, 0xFF, NULL); puts("LX_EAGER enabled=0"); }
         else if(!strcmp(line,"power")) power_policy_stats();
         else if(!strcmp(line,"customkeys")) { custom_keys_print();printf("LX_BATTERY_DISPLAY enabled=%u\n",battery_led_display_enabled()); }
         else if(!strcmp(line,"power test")) printf("LX_POWER_TEST failures=%u hardware_cut=0\n",power_policy_selftest());
         else if(!strcmp(line,"power lights test")) { power_policy_lights_test();puts("LX_POWER_TEST lights_off_lease_ms=10000 hardware_cut=0"); }
         else if(!strcmp(line,"power standby test")) { power_policy_standby_test();puts("LX_POWER_TEST standby_lease_ms=15000 hardware_cut=0"); }
         else if(!strcmp(line,"power wake")) { power_policy_activity();puts("LX_POWER_TEST activity=1"); }
+        else if(!strcmp(line,"power off") || !strcmp(line,"shutdown")) { puts("LX_POWER remote_shutdown=1"); power_policy_request_shutdown(); }
         else if(!strcmp(line,"serial test")) {
             for(unsigned i=0;i<1024;i++) printf("LX_SERIAL %04u 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n",i);
             puts("LX_SERIAL_END 1024");
@@ -1211,6 +1715,7 @@ void app_main(void)
             unsigned rate=0;printf("LX_RADIO_RATE %s\n",esp_err_to_name(sscanf(line+11,"%u",&rate)==1?radio_keys_rate(rate):ESP_ERR_INVALID_ARG));
         }
         else if(!strcmp(line,"network")) network_print();
+        else if(!strcmp(line,"net")) net_services_print();
         else if(!strcmp(line,"wifi disconnect")) printf("LX_NETWORK disconnect_test=%s\n",esp_err_to_name(network_disconnect_test()));
         else if(!strcmp(line,"wifi retry")) printf("LX_NETWORK retry=%s\n",esp_err_to_name(network_retry()));
         else if(!strncmp(line,"wifi ",5)) {

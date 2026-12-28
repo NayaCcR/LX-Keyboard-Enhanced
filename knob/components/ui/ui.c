@@ -19,6 +19,7 @@
 #include "ui_nav.h"
 #include "ui_screens.h"
 #include "ui_screens_internal.h"
+#include "ui_phase_b.h"
 
 #include <sys/param.h>
 
@@ -110,10 +111,17 @@ void ui_on_event(const knob_event_t *event)
         if (ui_screens_boot_splash_active()) {
             break;
         }
+        if (ui_phase_b_dismiss_notify()) {
+            break;
+        }
         if (ui_screens_current() == UI_SCR_STRAIN_CAL) {
             break;
         }
-        if (ui_screens_current() == UI_SCR_LED_HSV) {
+        if (ui_screens_current() == UI_SCR_POMODORO) {
+            ui_phase_b_pomodoro_on_press();
+        } else if (ui_screens_current() == UI_SCR_CLOCK) {
+            ui_phase_b_clock_on_press();
+        } else if (ui_screens_current() == UI_SCR_LED_HSV) {
             ui_screen_sub_hsv_on_press();
         } else if (ui_screens_current() == UI_SCR_AUDIO) {
             ui_screen_sub_audio_on_press();

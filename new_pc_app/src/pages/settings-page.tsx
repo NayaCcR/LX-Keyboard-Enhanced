@@ -13,16 +13,21 @@ import {
   Input,
   PageHeader,
   SelectMenu,
+  Switch,
   useToast,
   type SelectMenuOption,
 } from "@nayaccr/ui";
 import {
+  AlertTriangle,
+  Download,
+  Hand,
   Keyboard,
   Moon,
   Power,
   RefreshCw,
   RotateCcw,
   Save,
+  Upload,
   Zap,
 } from "lucide-react";
 import { BatteryPaletteCard } from "@/components/settings/battery-palette-card";
@@ -36,8 +41,17 @@ import {
 } from "@/lib/queries";
 import {
   CUSTOM_KEY_ACTION_OPTIONS,
+  FIRMWARE_RESET_MODULES,
+  TOUCH_BAR_MODE_OPTIONS,
+  exportConfigJson,
+  importConfigJson,
+  readV3InputCfg,
+  readV3TouchBarCfg,
+  resetV3FirmwareModule,
   saveCustomKeys,
   savePowerSettings,
+  saveV3InputCfg,
+  saveV3TouchBarCfg,
   type CustomKeysState,
   type PowerSettingsState,
 } from "@/lib/tauri";
@@ -86,6 +100,173 @@ export function SettingsPage() {
     useDeviceConnection();
 
   const usbReady = Boolean(desktopReady && usbConfigPort);
+  const v3Ready = Boolean(desktopReady && resolvedTarget && overview?.v3Supported);
+  const [confirmResetMod, setConfirmResetMod] = useState<number | null>(null);
+  const [tbMode, setTbMode] = useState<number>(1);
+  const [tbInvert, setTbInvert] = useState<boolean>(false);
+  const [tbLedOverlay, setTbLedOverlay] = useState<boolean>(true);
+  const [tbSens, setTbSens] = useState<number>(3);
+
+  const touchBarQueryKey = [
+    "v3-touch-bar",
+    `${resolvedTarget?.transport ?? "none"}:${resolvedTarget?.id ?? "none"}`,
+  ];
+  const touchBarQuery = useQuery({
+    queryKey: touchBarQueryKey,
+    queryFn: () => readV3TouchBarCfg(resolvedTarget),
+    enabled: v3Ready,
+    refetchOnWindowFocus: false,
+  });
+
+  useEffect(() => {
+    if (touchBarQuery.data) {
+      setTbMode(touchBarQuery.data.mode);
+      setTbInvert(touchBarQuery.data.invertDir);
+      setTbLedOverlay(touchBarQuery.data.ledOverlay);
+      setTbSens(touchBarQuery.data.sensitivity);
+    }
+  }, [touchBarQuery.data]);
+
+  const saveTouchBarMutation = useMutation({
+    mutationFn: () =>
+      saveV3TouchBarCfg({
+        target: resolvedTarget,
+        mode: tbMode,
+        invertDir: tbInvert,
+        ledOverlay: tbLedOverlay,
+        sensitivity: tbSens,
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(touchBarQueryKey, updated);
+      const label =
+        TOUCH_BAR_MODE_OPTIONS.find((m) => m.mode === updated.mode)?.shortLabel ?? "已更新";
+      toast({
+        title: `触摸条横滑模式已保存：${label}`,
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "保存触摸条设置失败",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    },
+  });
+
+  const exportJsonMutation = useMutation({
+    mutationFn: () => exportConfigJson(resolvedTarget),
+    onSuccess: (res) => {
+      if (!res) return;
+      toast({
+        title: "配置 JSON 备份已导出",
+        description: `已保存 ${res.sections.join("、")} 至 ${res.path}`,
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "导出配置 JSON 失败",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    },
+  });
+
+  const importJsonMutation = useMutation({
+    mutationFn: () => importConfigJson(resolvedTarget),
+    onSuccess: (res) => {
+      if (!res) return;
+      if (usbReady) {
+        void keysQuery.refetch();
+        void powerQuery.refetch();
+        void queryClient.invalidateQueries({ queryKey: batteryPaletteQueryKey(usbConfigPort) });
+      }
+      if (v3Ready) {
+        void inputCfgQuery.refetch();
+        void touchBarQuery.refetch();
+      }
+      toast({
+        title: "配置 JSON 已一键导入并写回键盘",
+        description: `已恢复：${res.sections.join("、")}${res.warnings.length ? `（提示：${res.warnings[0]}）` : ""}`,
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "导入配置 JSON 失败",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    },
+  });
+
+  const resetModuleMutation = useMutation({
+    mutationFn: (moduleId: number) =>
+      resetV3FirmwareModule({ target: resolvedTarget, moduleId }),
+    onSuccess: (_data, moduleId) => {
+      setConfirmResetMod(null);
+      if (usbReady) {
+        void keysQuery.refetch();
+        void powerQuery.refetch();
+        void queryClient.invalidateQueries({ queryKey: batteryPaletteQueryKey(usbConfigPort) });
+      }
+      if (v3Ready) {
+        void inputCfgQuery.refetch();
+        void touchBarQuery.refetch();
+      }
+      const modName =
+        FIRMWARE_RESET_MODULES.find((m) => m.id === moduleId)?.label ?? "指定模块";
+      toast({
+        title: `已恢复出厂：${modName}`,
+        description: "已保留 Wi-Fi 密码、蓝牙配对槽位与电机/应变片校准数据。",
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "恢复出厂模块失败",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    },
+  });
+
+  // 0. 输入性能（非对称极速防抖 / USB 真 NKRO）与内置 VIA 状态
+  const inputCfgEnabled = Boolean(desktopReady && resolvedTarget && overview?.v3Supported && capabilities.nkroEager);
+  const inputCfgQuery = useQuery({
+    queryKey: ["v3-input-cfg", resolvedTarget?.transport ?? "none", resolvedTarget?.id ?? "none"],
+    queryFn: () => readV3InputCfg(resolvedTarget),
+    enabled: inputCfgEnabled,
+    refetchOnWindowFocus: false,
+  });
+
+  const inputCfgMutation = useMutation({
+    mutationFn: (patch: { eagerPress?: boolean; nkroEnabled?: boolean }) =>
+      saveV3InputCfg({
+        target: resolvedTarget,
+        eagerPress: patch.eagerPress ?? null,
+        nkroEnabled: patch.nkroEnabled ?? null,
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(
+        ["v3-input-cfg", resolvedTarget?.transport ?? "none", resolvedTarget?.id ?? "none"],
+        updated
+      );
+      toast({
+        title: "输入性能设置已保存并立即生效",
+        description: `非对称极速防抖：${updated.eagerPress ? "开启" : "关闭"} · USB 真 NKRO：${updated.nkroEnabled ? "开启" : "关闭"}`,
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "保存输入性能设置失败",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "error",
+      });
+    },
+  });
 
   // 1. 自定义双键
   const keysEnabled = usbReady && capabilities.customKeys;
@@ -754,6 +935,76 @@ export function SettingsPage() {
               </CardContent>
             </Card>
           )}
+          {/* 0. 输入性能（非对称极速防抖 / USB 真 NKRO）+ 内置 VIA + KVM 快捷键速查 */}
+          {inputCfgEnabled && (
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Zap className="h-4 w-4 text-primary" />
+                    <CardTitle className="text-base">输入性能、内置 VIA 与 KVM 快捷键</CardTitle>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {inputCfgQuery.data?.viaRawHid && (
+                      <Badge variant="success">VIA v11 Raw HID 在线</Badge>
+                    )}
+                    {capabilities.hotSwitch && (
+                      <Badge variant="secondary">Pure 五模零重启 KVM</Badge>
+                    )}
+                  </div>
+                </div>
+                <CardDescription>
+                  全版本（Pure / Nova）通用：低延迟非对称防抖、USB 全键无冲、4 层 VIA 网页改键与一键 KVM 主机切换。
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <label className="flex items-center justify-between gap-3 rounded-xl border border-border/75 bg-muted/25 p-3.5">
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold">非对称极速防抖（Eager-Press + Defer-Release）</div>
+                      <p className="text-xs text-muted-foreground">
+                        按下 0 ms 瞬时触发并锁定 5 ms 屏蔽弹跳，松开持续稳定 5 ms 释放防双击；关闭则回退经典双边 5 ms 延迟防抖。
+                      </p>
+                    </div>
+                    <Switch
+                      checked={inputCfgQuery.data?.eagerPress ?? true}
+                      disabled={inputCfgQuery.isLoading || inputCfgMutation.isPending}
+                      onCheckedChange={(checked) => inputCfgMutation.mutate({ eagerPress: checked })}
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 rounded-xl border border-border/75 bg-muted/25 p-3.5">
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold">USB 真 NKRO 全键无冲（Report ID 4）</div>
+                      <p className="text-xs text-muted-foreground">
+                        有线模式启用 120-bit 位图报文彻底消除 6 键冲突；如需在老旧 BIOS 界面操作可临时关闭回退 6KRO。
+                      </p>
+                    </div>
+                    <Switch
+                      checked={inputCfgQuery.data?.nkroEnabled ?? true}
+                      disabled={inputCfgQuery.isLoading || inputCfgMutation.isPending}
+                      onCheckedChange={(checked) => inputCfgMutation.mutate({ nkroEnabled: checked })}
+                    />
+                  </label>
+                </div>
+
+                <div className="rounded-xl border border-border/75 bg-muted/20 p-3.5 text-xs leading-5 text-muted-foreground">
+                  <div className="font-semibold text-foreground">内置 VIA v11 与硬件级 KVM 快捷键速查</div>
+                  <div className="mt-1 space-y-1">
+                    <div>
+                      • <strong>内置 VIA 改键</strong>：浏览器打开 <code>usevia.app</code> → Design 载入仓库内{" "}
+                      <code>docs/via/lx_keyboard_via.json</code>，即可可视化配置 4 层 80 键、16 组宏与 RGB 灯效（自动写 NVS 持久保存）。
+                    </div>
+                    <div>
+                      • <strong>KVM 秒切快捷键</strong>：<code>Fn + 1 / 2 / 3 / 4 / 5</code> 分别切换 USB / BLE / Wi-Fi / ESP-NOW / 星闪 SLE；
+                      <code>Fn + Q / W / E</code> 一键直达蓝牙主机槽位 #1 / #2 / #3，旋钮圆屏同步弹显当前主机 HUD。
+                    </div>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
           {/* 环形电量条 7 色可定制调色板卡片 */}
           <BatteryPaletteCard
             usbConfigPort={usbConfigPort}
@@ -761,6 +1012,188 @@ export function SettingsPage() {
             liveBatteryPercent={overview?.battery?.percent ?? null}
             liveCharging={overview?.battery?.charging ?? null}
           />
+        </>
+      )}
+
+      {/* 前额触摸条横滑手势 + 一键 JSON 备份导入导出 + 固件分模块恢复出厂（USB 与 BLE v3 均支持） */}
+      {v3Ready && (
+        <>
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Hand className="h-4 w-4 text-primary" />
+                  <CardTitle className="text-base">前额金属触摸条 · 横滑手势 (123 ↔ 456)</CardTitle>
+                </div>
+                <Badge variant={touchBarQuery.data?.hwSupported ? "success" : "outline"}>
+                  {touchBarQuery.data?.hwSupported ? "V1 触摸条在线" : "仅 V1 硬件"}
+                </Badge>
+              </div>
+              <CardDescription>
+                检测手指在 123 与 456 区域之间左右横滑，触发水平滚轮、系统音量或键盘背光亮度；也可绑定自定义键或宏按键循环切换。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+                {TOUCH_BAR_MODE_OPTIONS.map((opt) => (
+                  <Button
+                    key={opt.mode}
+                    type="button"
+                    size="sm"
+                    variant={tbMode === opt.mode ? "default" : "outline"}
+                    onClick={() => setTbMode(opt.mode)}
+                  >
+                    {opt.shortLabel}
+                  </Button>
+                ))}
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="rounded-xl border border-border/75 bg-muted/25 p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">横滑灵敏度</span>
+                    <span className="font-mono font-bold text-primary">档位 {tbSens} / 5</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={5}
+                    step={1}
+                    value={tbSens}
+                    onChange={(e) => setTbSens(Number(e.target.value))}
+                    className="mt-2 h-1.5 w-full cursor-pointer accent-primary"
+                  />
+                </div>
+                <label className="flex items-center justify-between gap-2 rounded-xl border border-border/75 bg-muted/25 p-3 text-xs">
+                  <span className="font-semibold">反转滑动方向</span>
+                  <Switch checked={tbInvert} onCheckedChange={setTbInvert} />
+                </label>
+                <label className="flex items-center justify-between gap-2 rounded-xl border border-border/75 bg-muted/25 p-3 text-xs">
+                  <span className="font-semibold">数字行 1..6 联动灯效</span>
+                  <Switch checked={tbLedOverlay} onCheckedChange={setTbLedOverlay} />
+                </label>
+              </div>
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={saveTouchBarMutation.isPending}
+                  onClick={() => saveTouchBarMutation.mutate()}
+                >
+                  <Save className="mr-1.5 h-3.5 w-3.5" />
+                  {saveTouchBarMutation.isPending ? "保存中…" : "保存触摸条手势"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Download className="h-4 w-4 text-primary" />
+                  <CardTitle className="text-base">全机配置一键 JSON 备份 / 导入</CardTitle>
+                </div>
+                <Badge variant="secondary">安全脱敏 · 不含密码与密钥</Badge>
+              </div>
+              <CardDescription>
+                一次性打包导出或恢复：灯效参数、7 色电量条、电源节能、自定义双键、输入性能、触摸条手势、智能旋钮 4 组预设、4 层改键与 16 组文本宏（绝不导出 Wi-Fi 密码、蓝牙配对密钥、AI 令牌或电机校准）。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center gap-3">
+              <Button
+                type="button"
+                size="sm"
+                disabled={exportJsonMutation.isPending}
+                onClick={() => exportJsonMutation.mutate()}
+              >
+                <Download className="mr-1.5 h-3.5 w-3.5" />
+                {exportJsonMutation.isPending ? "正在读取导出…" : "一键导出配置 JSON"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={importJsonMutation.isPending}
+                onClick={() => importJsonMutation.mutate()}
+              >
+                <Upload className="mr-1.5 h-3.5 w-3.5" />
+                {importJsonMutation.isPending ? "正在写回设备…" : "从 JSON 文件一键导入"}
+              </Button>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-500" />
+                  <CardTitle className="text-base">固件分模块恢复出厂设置</CardTitle>
+                </div>
+                <Badge variant="outline">保留 Wi-Fi / 蓝牙绑定 / 电机校准</Badge>
+              </div>
+              <CardDescription>
+                可精确恢复任意单个子模块至出厂默认参数，无需全盘擦除 NVS 或重新配对蓝牙/重新校准旋钮应变片。
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                {FIRMWARE_RESET_MODULES.map((mod) => {
+                  const confirming = confirmResetMod === mod.id;
+                  return (
+                    <div
+                      key={mod.id}
+                      className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 ${
+                        mod.danger
+                          ? "border-destructive/40 bg-destructive/[0.04] sm:col-span-2 lg:col-span-3"
+                          : "border-border/75 bg-muted/20"
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs font-bold text-foreground">{mod.label}</div>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                          {mod.description}
+                        </p>
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        {!confirming ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={mod.danger ? "destructive" : "outline"}
+                            disabled={resetModuleMutation.isPending}
+                            onClick={() => setConfirmResetMod(mod.id)}
+                          >
+                            <RotateCcw className="mr-1 h-3 w-3" />
+                            恢复此项
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="destructive"
+                              disabled={resetModuleMutation.isPending}
+                              onClick={() => resetModuleMutation.mutate(mod.id)}
+                            >
+                              {resetModuleMutation.isPending ? "执行中…" : "确认重置"}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setConfirmResetMod(null)}
+                            >
+                              取消
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </CardContent>
+          </Card>
         </>
       )}
     </div>

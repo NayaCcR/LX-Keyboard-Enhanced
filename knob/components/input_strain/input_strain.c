@@ -221,18 +221,42 @@ static bool strain_reading_still_pressed(int32_t reading, int32_t haptic_th)
     return strain_is_inverted() ? (reading <= haptic_th) : (reading >= haptic_th);
 }
 
+static int32_t s_med_buf[3];
+static uint8_t s_med_count;
+static uint8_t s_med_idx;
+
+static int32_t strain_median3(int32_t a, int32_t b, int32_t c)
+{
+    if (a > b) { int32_t t = a; a = b; b = t; }
+    if (b > c) { int32_t t = b; b = c; c = t; }
+    if (a > b) { int32_t t = a; a = b; b = t; }
+    return b;
+}
+
 static void strain_filter_reset(void)
 {
     s_reading_filter_init = false;
+    s_med_count = 0;
+    s_med_idx = 0;
 }
 
 static int32_t strain_filter_update(int32_t raw)
 {
+    /* 3 点中值滤波先剔除单点 EMI / ADC 尖峰，再进 EWMA，避免单次异常读数拖尾触发假按压 */
+    s_med_buf[s_med_idx] = raw;
+    s_med_idx = (uint8_t)((s_med_idx + 1U) % 3U);
+    if (s_med_count < 3U) {
+        s_med_count++;
+    }
+    int32_t denoised = (s_med_count == 3U)
+        ? strain_median3(s_med_buf[0], s_med_buf[1], s_med_buf[2])
+        : raw;
+
     if (!s_reading_filter_init) {
-        s_reading_filtered = raw;
+        s_reading_filtered = denoised;
         s_reading_filter_init = true;
     } else {
-        s_reading_filtered += (raw - s_reading_filtered) >> STRAIN_READING_EWMA_SHIFT;
+        s_reading_filtered += (denoised - s_reading_filtered) >> STRAIN_READING_EWMA_SHIFT;
     }
     return s_reading_filtered;
 }

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ble_keys.h"
+#include "diag_log.h"
 #include "battery_led.h"
 #include "bringup_usb.h"
 #include "lx_v3.h"
@@ -54,6 +55,7 @@ static uint16_t s_latency;
 static bool s_encrypted, s_key_sub, s_boot_sub, s_resync, s_suspended;
 static bool s_cancel_pending;
 static bool s_advertising, s_pairing_open;
+static volatile bool s_started;
 static volatile bool s_running;
 static volatile bool s_stopping;
 static volatile bool s_host_synced;
@@ -196,6 +198,7 @@ static int apply_active_slot_identity(void)
 
 void ble_consumer_submit(uint16_t usage)
 {
+    if (!s_running) return;
     portENTER_CRITICAL(&s_lock);
     lx_consumer_push(&s_consumer, usage);
     portEXIT_CRITICAL(&s_lock);
@@ -441,6 +444,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_v3_stream.length = 0;
         portEXIT_CRITICAL(&s_lock);
         apply_power_profile();
+        diag_log_add(DIAG_LVL_WARN, DIAG_CAT_BLE, "ble disconnect reason=%d slot=#%u",
+                     event->disconnect.reason, (unsigned)(s_active_slot + 1u));
         printf("LX_BLE disconnected reason=%d\n", event->disconnect.reason);
         if (!s_stopping) {
             (void)apply_active_slot_identity();
@@ -462,6 +467,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             portEXIT_CRITICAL(&s_lock);
             if (event->type == BLE_GAP_EVENT_ENC_CHANGE && desc.sec_state.encrypted && desc.sec_state.bonded) {
                 record_slot_bond(&desc.peer_id_addr);
+                diag_log_add(DIAG_LVL_INFO, DIAG_CAT_BLE, "ble encrypted slot=#%u itvl=%uus",
+                             (unsigned)(s_active_slot + 1u), s_interval * 1250u);
             }
             printf("LX_BLE encrypted=%u interval_us=%u latency=%u\n",
                    s_encrypted, s_interval * 1250, s_latency);
@@ -701,6 +708,7 @@ static void output_task(void *arg)
 
 void ble_mouse_submit(const lx_mouse_sample_t *sample)
 {
+    if (!s_running) return;
     portENTER_CRITICAL(&s_lock);
     lx_mouse_queue_push(&s_mouse, sample);
     portEXIT_CRITICAL(&s_lock);
@@ -709,6 +717,7 @@ void ble_mouse_submit(const lx_mouse_sample_t *sample)
 
 void ble_keys_submit(const lx_key_report_t *report, uint32_t sequence, int64_t event_us)
 {
+    if (!s_running) return;
     item_t item = {.report = *report, .sequence = sequence, .event_us = event_us};
     portENTER_CRITICAL(&s_lock);
     s_latest = item;
@@ -1019,6 +1028,9 @@ lx_v3_status_t ble_keys_v3_action(uint8_t op, const uint8_t *args, size_t arg_le
 
 esp_err_t ble_keys_start(void)
 {
+    if (s_started) {
+        return ble_keys_set_active(true);
+    }
     ble_keys_config_init();
     ESP_ERROR_CHECK(nimble_port_init());
     esp_power_level_t init_pwr = (s_power_mode == LX_V3_BLE_PWR_LOW) ? ESP_PWR_LVL_P9 : ESP_PWR_LVL_P20;
@@ -1041,8 +1053,83 @@ esp_err_t ble_keys_start(void)
     if (ble_gatts_count_cfg(services) || ble_gatts_add_svcs(services)) return ESP_FAIL;
     if (xTaskCreatePinnedToCore(output_task, "ble_keys", 4096, NULL, 11, &s_task, 1) != pdPASS)
         return ESP_ERR_NO_MEM;
+    s_stopping = false;
     s_running = true;
+    s_started = true;
     nimble_port_freertos_init(host_task);
+    return ESP_OK;
+}
+
+esp_err_t ble_keys_set_active(bool active)
+{
+    if (active) {
+        if (!s_started) {
+            return ble_keys_start();
+        }
+        if (s_running) {
+            return ESP_OK;
+        }
+        portENTER_CRITICAL(&s_lock);
+        s_head = 0;
+        s_count = 0;
+        s_latest = (item_t){0};
+        s_resync = true;
+        s_cancel_pending = false;
+        s_pairing_open = false;
+        lx_mouse_queue_resync(&s_mouse);
+        lx_consumer_resync(&s_consumer);
+        s_stopping = false;
+        s_running = true;
+        portEXIT_CRITICAL(&s_lock);
+        if (s_host_synced) {
+            apply_pending_wipes_on_sync();
+            apply_power_profile();
+            (void)ble_svc_gap_device_name_set(s_ble_name);
+            if (!apply_active_slot_identity()) {
+                advertise();
+            }
+        }
+        if (s_task) xTaskNotifyGive(s_task);
+        return ESP_OK;
+    }
+
+    if (!s_started || !s_running) {
+        return ESP_OK;
+    }
+    if (ready()) {
+        release_all_inputs();
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    uint16_t conn;
+    portENTER_CRITICAL(&s_lock);
+    s_stopping = true;
+    s_running = false;
+    s_advertising = false;
+    s_pairing_open = false;
+    conn = s_conn;
+    portEXIT_CRITICAL(&s_lock);
+
+    (void)ble_gap_adv_stop();
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
+        (void)ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+        for (unsigned i = 0; i < 25; i++) {
+            portENTER_CRITICAL(&s_lock);
+            bool done = (s_conn == BLE_HS_CONN_HANDLE_NONE);
+            portEXIT_CRITICAL(&s_lock);
+            if (done) break;
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_head = 0;
+    s_count = 0;
+    s_latest = (item_t){0};
+    s_resync = false;
+    s_cancel_pending = false;
+    s_mouse.count = 0;
+    s_consumer.count = 0;
+    portEXIT_CRITICAL(&s_lock);
+    if (s_task) xTaskNotifyGive(s_task);
     return ESP_OK;
 }
 

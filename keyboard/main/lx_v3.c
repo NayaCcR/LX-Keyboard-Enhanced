@@ -11,6 +11,12 @@
 #include "knob_custom.h"
 #include "keypad_link.h"
 #include "touch_bar.h"
+#include "user_controls.h"
+#include "via_keymap.h"
+#include "ota_mgr.h"
+#include "net_services.h"
+#include "diag_log.h"
+#include "typing_stats.h"
 #include "power_policy.h"
 #include "voice_capture.h"
 #include "esp_app_desc.h"
@@ -29,6 +35,12 @@
 #define LX_V3_VOICE_COMPILED 0
 #endif
 
+#ifdef CONFIG_LX_EDITION_PURE
+#define LX_V3_PURE_EDITION 1
+#else
+#define LX_V3_PURE_EDITION 0
+#endif
+
 typedef struct {
     lx_v3_route_t route;
     uint8_t type;
@@ -39,8 +51,12 @@ typedef struct {
 } v3_request_t;
 
 static QueueHandle_t s_queue;
+static uint8_t s_v3_reply_buf[LX_PAYLOAD_MAX];
 static lx_v3_status_fn_t s_get_status;
 static lx_v3_mode_set_fn_t s_set_mode;
+static lx_v3_input_cfg_get_fn_t s_get_input_cfg;
+static lx_v3_input_cfg_set_fn_t s_set_input_cfg;
+static lx_v3_reset_fn_t s_reset_module;
 
 static void put16(uint8_t *p, uint16_t v)
 {
@@ -62,10 +78,21 @@ void lx_v3_set_handlers(lx_v3_status_fn_t get_status, lx_v3_mode_set_fn_t set_mo
     s_set_mode = set_mode;
 }
 
-lx_v3_status_t lx_v3_resolve_mode_policy(uint8_t cur_input, uint8_t cur_policy,
-                                         uint8_t req_input, uint8_t req_policy,
-                                         bool sle_supported,
-                                         uint8_t *out_input, uint8_t *out_policy)
+void lx_v3_set_input_cfg_handlers(lx_v3_input_cfg_get_fn_t get_cfg, lx_v3_input_cfg_set_fn_t set_cfg)
+{
+    s_get_input_cfg = get_cfg;
+    s_set_input_cfg = set_cfg;
+}
+
+void lx_v3_set_reset_handler(lx_v3_reset_fn_t reset_fn)
+{
+    s_reset_module = reset_fn;
+}
+
+lx_v3_status_t lx_v3_resolve_mode_policy_ex(uint8_t cur_input, uint8_t cur_policy,
+                                            uint8_t req_input, uint8_t req_policy,
+                                            bool sle_supported, bool pure_device_only,
+                                            uint8_t *out_input, uint8_t *out_policy)
 {
     if (!out_input || !out_policy) return LX_V3_ERR_INVALID_ARG;
     if (req_input != LX_INPUT_KEEP && req_input > LX_INPUT_SLE) return LX_V3_ERR_INVALID_ARG;
@@ -80,6 +107,11 @@ lx_v3_status_t lx_v3_resolve_mode_policy(uint8_t cur_input, uint8_t cur_policy,
         if (req_policy != LX_USB_POLICY_KEEP && req_policy != LX_USB_POLICY_HID_CDC)
             return LX_V3_ERR_INVALID_ARG;
         target_policy = LX_USB_POLICY_HID_CDC;
+    } else if (pure_device_only) {
+        /* Pure 方案 A：常驻 TinyUSB Device，无线模式固定 CDC_ONLY（自动兼容 AUTO/KEEP 请求，显式 HOST 返回不支持）。 */
+        if (req_policy == LX_USB_POLICY_HID_CDC) return LX_V3_ERR_INVALID_ARG;
+        if (req_policy == LX_USB_POLICY_HOST) return LX_V3_ERR_UNSUPPORTED;
+        target_policy = LX_USB_POLICY_CDC_ONLY;
     } else {
         if (req_policy == LX_USB_POLICY_HID_CDC) return LX_V3_ERR_INVALID_ARG;
         if (req_policy == LX_USB_POLICY_KEEP) {
@@ -96,6 +128,15 @@ lx_v3_status_t lx_v3_resolve_mode_policy(uint8_t cur_input, uint8_t cur_policy,
     *out_input = target_input;
     *out_policy = target_policy;
     return LX_V3_OK;
+}
+
+lx_v3_status_t lx_v3_resolve_mode_policy(uint8_t cur_input, uint8_t cur_policy,
+                                         uint8_t req_input, uint8_t req_policy,
+                                         bool sle_supported,
+                                         uint8_t *out_input, uint8_t *out_policy)
+{
+    return lx_v3_resolve_mode_policy_ex(cur_input, cur_policy, req_input, req_policy,
+                                        sle_supported, false, out_input, out_policy);
 }
 
 static size_t encode_battery_reply(const battery_snapshot_t *snap, uint8_t out[15])
@@ -146,12 +187,24 @@ static void handle_info_get(const v3_request_t *req)
                     LX_V3_CAP_LIGHTING |
                     LX_V3_CAP_POWER_POLICY |
                     LX_V3_CAP_CUSTOM_KEYS |
-                    LX_V3_CAP_KNOB_CTRL;
+                    LX_V3_CAP_KNOB_CTRL |
+                    LX_V3_CAP_DIAG_LOG |
+                    LX_V3_CAP_NKRO_EAGER |
+                    LX_V3_CAP_TYPING_HUD |
+                    LX_V3_CAP_KEYMAP_V3 |
+                    LX_V3_CAP_WIFI_NET |
+                    LX_V3_CAP_OTA_WIRELESS;
+#if defined(CONFIG_TINYUSB_HID_COUNT) && (CONFIG_TINYUSB_HID_COUNT >= 2)
+    caps |= LX_V3_CAP_VIA_RAW;
+#endif
     if (hw == BOARD_HW_V1_SW6224) {
-        caps |= LX_V3_CAP_BATTERY_EXACT | LX_V3_CAP_SLE;
+        caps |= LX_V3_CAP_BATTERY_EXACT | LX_V3_CAP_SLE | LX_V3_CAP_TOUCH_BAR;
     }
 #if LX_V3_VOICE_COMPILED
     caps |= LX_V3_CAP_VOICE;
+#endif
+#if LX_V3_PURE_EDITION
+    caps |= LX_V3_CAP_HOT_SWITCH;
 #endif
 
     uint8_t mac[6] = {0};
@@ -262,7 +315,7 @@ static void handle_mode_set(const v3_request_t *req)
         send_reply(req->route, LX_V3_MSG_MODE_REPLY, req->sequence, req->session, reply, sizeof(reply));
         return;
     }
-    lx_v3_mode_result_t res = s_set_mode(req->payload[0], req->payload[1]);
+    lx_v3_mode_result_t res = s_set_mode(req->route, req->payload[0], req->payload[1]);
     reply[0] = (uint8_t)res.status;
     reply[1] = res.target_input;
     reply[2] = res.target_usb_policy;
@@ -394,6 +447,157 @@ static void handle_scan_diag_get(const v3_request_t *req)
     send_reply(req->route, LX_V3_MSG_SCAN_DIAG_REPLY, req->sequence, req->session, reply, (uint16_t)n);
 }
 
+static void handle_diag_log_get(const v3_request_t *req)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    size_t n = diag_log_handle_v3(req->payload, req->length, reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_DIAG_LOG_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_typing_stats_get(const v3_request_t *req)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    lx_v3_runtime_status_t st = {0};
+    if (s_get_status) s_get_status(&st);
+    ble_v3_status_t ble = {0};
+    ble_keys_v3_status(&ble);
+    lx_v3_input_cfg_t cfg = {0};
+    if (s_get_input_cfg) s_get_input_cfg(&cfg);
+    uint8_t flags = (uint8_t)((LX_V3_PURE_EDITION ? 4u : 0u) |
+                              (cfg.nkro_enabled ? 8u : 0u) |
+                              (cfg.eager_press ? 16u : 0u));
+    size_t n = typing_stats_handle_v3(req->payload, req->length, st.active_input, ble.active_slot,
+                                      flags, reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_TYPING_STATS_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_input_cfg(const v3_request_t *req, bool is_set)
+{
+    uint8_t reply[4] = {LX_V3_ERR_UNSUPPORTED, 0, 0, 0};
+    lx_v3_input_cfg_t cfg = {0};
+    if (is_set) {
+        if (req->length < 2 || !s_set_input_cfg) {
+            reply[0] = s_set_input_cfg ? LX_V3_ERR_INVALID_ARG : LX_V3_ERR_UNSUPPORTED;
+            send_reply(req->route, LX_V3_MSG_INPUT_CFG_REPLY, req->sequence, req->session, reply, sizeof(reply));
+            return;
+        }
+        reply[0] = (uint8_t)s_set_input_cfg(req->payload[0], req->payload[1], &cfg);
+    } else {
+        if (!s_get_input_cfg) {
+            send_reply(req->route, LX_V3_MSG_INPUT_CFG_REPLY, req->sequence, req->session, reply, sizeof(reply));
+            return;
+        }
+        s_get_input_cfg(&cfg);
+        reply[0] = LX_V3_OK;
+    }
+    reply[1] = cfg.eager_press ? 1u : 0u;
+    reply[2] = cfg.nkro_enabled ? 1u : 0u;
+    reply[3] = bringup_usb_raw_hid_supported() ? 1u : 0u;
+    send_reply(req->route, LX_V3_MSG_INPUT_CFG_REPLY, req->sequence, req->session, reply, sizeof(reply));
+}
+
+static void handle_keymap_op(const v3_request_t *req)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    size_t n = via_keymap_handle_v3(req->payload, req->length, reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_KEYMAP_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_touch_cfg(const v3_request_t *req, bool is_set)
+{
+    uint8_t reply[6] = {LX_V3_OK, 0, 0, 0, 3, 0};
+    bool hw_ok = (board_hw_version() == BOARD_HW_V1_SW6224);
+    if (is_set) {
+        if (req->length < 3) {
+            reply[0] = LX_V3_ERR_INVALID_ARG;
+        } else {
+            touch_bar_cfg_t cfg = {
+                .mode = req->payload[0],
+                .flags = req->payload[1],
+                .sensitivity = req->payload[2],
+            };
+            esp_err_t rc = touch_bar_cfg_set(&cfg);
+            if (rc == ESP_ERR_INVALID_ARG) reply[0] = LX_V3_ERR_INVALID_ARG;
+            else if (rc != ESP_OK) reply[0] = LX_V3_ERR_FAILED;
+            else user_controls_wake();
+        }
+    } else if (req->length != 0) {
+        reply[0] = LX_V3_ERR_INVALID_ARG;
+    }
+    touch_bar_cfg_t cur = {0};
+    touch_bar_cfg_get(&cur);
+    reply[1] = hw_ok ? 1u : 0u;
+    reply[2] = cur.mode;
+    reply[3] = cur.flags;
+    reply[4] = cur.sensitivity;
+    reply[5] = touch_bar_pad_mask();
+    send_reply(req->route, LX_V3_MSG_TOUCH_CFG_REPLY, req->sequence, req->session, reply, sizeof(reply));
+}
+
+static void handle_reset_module(const v3_request_t *req)
+{
+    uint8_t reply[2] = {LX_V3_ERR_INVALID_ARG, 0};
+    if (req->length != 1) {
+        send_reply(req->route, LX_V3_MSG_RESET_MODULE_REPLY, req->sequence, req->session, reply, sizeof(reply));
+        return;
+    }
+    uint8_t mod = req->payload[0];
+    reply[1] = mod;
+    if (!s_reset_module) {
+        reply[0] = LX_V3_ERR_UNSUPPORTED;
+    } else {
+        reply[0] = (uint8_t)s_reset_module(mod);
+    }
+    send_reply(req->route, LX_V3_MSG_RESET_MODULE_REPLY, req->sequence, req->session, reply, sizeof(reply));
+}
+
+static void handle_wifi_op(const v3_request_t *req, bool is_set)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    size_t n = net_services_handle_wifi_v3(is_set, req->payload, req->length,
+                                           reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_WIFI_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_notify_cfg_op(const v3_request_t *req, bool is_set)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    size_t n = net_services_handle_notify_v3(is_set, req->payload, req->length,
+                                             reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_NOTIFY_CFG_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
+static void handle_ota_ctrl(const v3_request_t *req)
+{
+    uint8_t *reply = s_v3_reply_buf;
+    size_t n = ota_mgr_handle_v3(req->payload, req->length, reply, sizeof(s_v3_reply_buf));
+    if (!n) {
+        reply[0] = LX_V3_ERR_FAILED;
+        n = 1;
+    }
+    send_reply(req->route, LX_V3_MSG_OTA_REPLY, req->sequence, req->session, reply, (uint16_t)n);
+}
+
 static void v3_task(void *arg)
 {
     (void)arg;
@@ -411,6 +615,19 @@ static void v3_task(void *arg)
             case LX_V3_MSG_KNOB_ACTION:    handle_knob_action(&req); break;
             case LX_V3_MSG_KNOB_TELEM_GET: handle_knob_telem_get(&req); break;
             case LX_V3_MSG_SCAN_DIAG_GET:  handle_scan_diag_get(&req); break;
+            case LX_V3_MSG_DIAG_LOG_GET:   handle_diag_log_get(&req); break;
+            case LX_V3_MSG_TYPING_STATS_GET: handle_typing_stats_get(&req); break;
+            case LX_V3_MSG_INPUT_CFG_GET:  handle_input_cfg(&req, false); break;
+            case LX_V3_MSG_INPUT_CFG_SET:  handle_input_cfg(&req, true); break;
+            case LX_V3_MSG_KEYMAP_OP:      handle_keymap_op(&req); break;
+            case LX_V3_MSG_TOUCH_CFG_GET:  handle_touch_cfg(&req, false); break;
+            case LX_V3_MSG_TOUCH_CFG_SET:  handle_touch_cfg(&req, true); break;
+            case LX_V3_MSG_RESET_MODULE:   handle_reset_module(&req); break;
+            case LX_V3_MSG_WIFI_GET:       handle_wifi_op(&req, false); break;
+            case LX_V3_MSG_WIFI_SET:       handle_wifi_op(&req, true); break;
+            case LX_V3_MSG_NOTIFY_CFG_GET: handle_notify_cfg_op(&req, false); break;
+            case LX_V3_MSG_NOTIFY_CFG_SET: handle_notify_cfg_op(&req, true); break;
+            case LX_V3_MSG_OTA_CTRL:       handle_ota_ctrl(&req); break;
             default: {
                 uint8_t err_payload[2] = {LX_V3_ERR_UNSUPPORTED, req.type};
                 send_reply(req.route, LX_V3_MSG_ERROR_REPLY, req.sequence, req.session,
@@ -426,8 +643,8 @@ esp_err_t lx_v3_start(void)
     if (s_queue) return ESP_OK;
     s_queue = xQueueCreate(4, sizeof(v3_request_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
-    /* Internal RAM stack so NVS writes during MODE_SET / BLE_ACTION stay cache-safe. */
-    if (xTaskCreatePinnedToCoreWithCaps(v3_task, "lx_v3", 4096, NULL, 3, NULL, 0,
+    /* Internal RAM stack so NVS writes during MODE_SET / BLE_ACTION / KEYMAP stay cache-safe. */
+    if (xTaskCreatePinnedToCoreWithCaps(v3_task, "lx_v3", 5120, NULL, 3, NULL, 0,
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         vQueueDelete(s_queue);
         s_queue = NULL;
@@ -491,6 +708,16 @@ unsigned lx_v3_selftest(void)
         errors++;
     if (lx_v3_resolve_mode_policy(0, 0, LX_INPUT_SLE, LX_USB_POLICY_AUTO, true, &in, &pol) != LX_V3_OK ||
         in != LX_INPUT_SLE || pol != LX_USB_POLICY_AUTO) errors++;
+
+    /* Pure Scheme A: permanent TinyUSB Device (wireless maps AUTO/KEEP -> CDC_ONLY, rejects HOST). */
+    if (lx_v3_resolve_mode_policy_ex(0, 0, LX_INPUT_BLE, LX_USB_POLICY_AUTO, true, true, &in, &pol) != LX_V3_OK ||
+        in != LX_INPUT_BLE || pol != LX_USB_POLICY_CDC_ONLY) errors++;
+    if (lx_v3_resolve_mode_policy_ex(0, 0, LX_INPUT_ESPNOW, LX_USB_POLICY_KEEP, true, true, &in, &pol) != LX_V3_OK ||
+        in != LX_INPUT_ESPNOW || pol != LX_USB_POLICY_CDC_ONLY) errors++;
+    if (lx_v3_resolve_mode_policy_ex(0, 0, LX_INPUT_BLE, LX_USB_POLICY_HOST, true, true, &in, &pol) != LX_V3_ERR_UNSUPPORTED)
+        errors++;
+    if (lx_v3_resolve_mode_policy_ex(LX_INPUT_BLE, LX_USB_POLICY_CDC_ONLY, LX_INPUT_USB, LX_USB_POLICY_KEEP, true, true, &in, &pol) != LX_V3_OK ||
+        in != LX_INPUT_USB || pol != LX_USB_POLICY_HID_CDC) errors++;
 
     /* Out-of-range checks. */
     if (lx_v3_resolve_mode_policy(0, 0, 5, LX_USB_POLICY_KEEP, true, &in, &pol) != LX_V3_ERR_INVALID_ARG) errors++;

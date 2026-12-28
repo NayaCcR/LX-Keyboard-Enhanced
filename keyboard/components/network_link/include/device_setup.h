@@ -13,6 +13,7 @@ void device_setup_receive(const lx_packet_t *packet);
 void device_setup_poll(void);
 bool device_setup_busy(void);
 bool device_setup_profile(char ssid[33], char password[64]);
+esp_err_t device_setup_update_wifi(const char *ssid, const char *password);
 bool device_setup_peer(uint8_t mac[6], uint8_t key[16], bool *encrypted);
 bool device_setup_pc(uint8_t id[16], uint8_t key[32]);
 bool device_setup_bound(void);

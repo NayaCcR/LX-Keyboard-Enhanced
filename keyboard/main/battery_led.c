@@ -98,6 +98,26 @@ bool battery_led_palette_get(unsigned slot,uint8_t rgb[3])
     portENTER_CRITICAL(&s_lock);memcpy(rgb,s_palette[slot],3);portEXIT_CRITICAL(&s_lock);
     return true;
 }
+esp_err_t battery_led_palette_reset_defaults(void)
+{
+    static const uint8_t def[BATTERY_PALETTE_SLOTS][3]={
+        {0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},{0x00,0x29,0x00},
+        {0x29,0x00,0x00},{0x00,0x29,0x00}
+    };
+    portENTER_CRITICAL(&s_lock);
+    memcpy(s_palette,def,sizeof(s_palette));
+    s_palette_dirty=false;
+    s.palette_serial++;
+    portEXIT_CRITICAL(&s_lock);
+    nvs_handle_t h;
+    esp_err_t rc=nvs_open("lx_dev",NVS_READWRITE,&h);
+    if(rc==ESP_OK) {
+        rc=nvs_set_blob(h,"batt_pal",def,sizeof(def));
+        if(rc==ESP_OK) rc=nvs_commit(h);
+        nvs_close(h);
+    }
+    return rc;
+}
 bool battery_led_protection_enabled(void)
 {
     portENTER_CRITICAL(&s_lock);bool enabled=!s_policy.disabled;portEXIT_CRITICAL(&s_lock);return enabled;

@@ -32,6 +32,7 @@ typedef struct {
 
 void ble_keys_config_init(void);
 esp_err_t ble_keys_start(void);
+esp_err_t ble_keys_set_active(bool active);
 void ble_keys_submit(const lx_key_report_t *report, uint32_t sequence, int64_t event_us);
 bool ble_keys_text_room(bool *pending);
 void ble_keys_cancel_pending(void);

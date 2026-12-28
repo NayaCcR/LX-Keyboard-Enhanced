@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   AppShell,
@@ -8,6 +8,8 @@ import {
   ThemePopover,
   type AppShellLayoutMode,
   type AppShellNavGroup,
+  type AppShellPaneRenderProps,
+  type DeckWorkspaceLabels,
   type SelectMenuOption,
   type ThemePopoverLabels,
 } from "@nayaccr/ui";
@@ -17,6 +19,7 @@ import {
   Cable,
   Disc3,
   HardDriveDownload,
+  Keyboard,
   Magnet,
   RefreshCw,
   Settings2,
@@ -25,6 +28,7 @@ import {
 } from "lucide-react";
 import { MagneticSnapOverlay } from "@/components/keypad/magnetic-snap-overlay";
 import { SettingsSheet } from "@/components/layout/settings-sheet";
+import { SiteFooter } from "@/components/layout/site-footer";
 import { useDeviceConnection } from "@/components/providers/device-provider";
 import { useKeypadHub } from "@/components/providers/keypad-provider";
 import { useAppPreferences } from "@/components/providers/preferences-provider";
@@ -46,7 +50,44 @@ const THEME_LABELS: ThemePopoverLabels = {
   },
 };
 
-export function DesktopShell({ children }: { children: React.ReactNode }) {
+const DECK_LABELS: DeckWorkspaceLabels = {
+  defaultSpaceName: (index) => `工作区 ${index}`,
+  newSpace: "新建工作区",
+  renameSpace: "重命名工作区",
+  closeSpace: "关闭工作区",
+  windowManager: "窗口管理",
+  windowManagerEmpty: "暂无已打开窗口",
+  tileWindows: "平铺窗口",
+  minimizeAll: "全部最小化",
+  closeAllWindows: "关闭全部窗口",
+  newTab: "新建标签页",
+  closeTab: "关闭标签页",
+  splitSideBySide: "左右分屏",
+  exitSplit: "退出分屏",
+  detachTabToWindow: "拆分为独立窗口",
+  closeSplitPane: "关闭分栏",
+  moveToSpace: "移动到工作区",
+  focusWindow: "置顶窗口",
+  minimizeWindow: "最小化",
+  restoreWindow: "还原窗口",
+  maximizeWindow: "最大化",
+  unmaximizeWindow: "退出最大化",
+  closeWindow: "关闭窗口",
+  backHistory: "后退",
+  forwardHistory: "前进",
+  switchRoute: "切换功能页",
+  openInNewWindow: "在新窗口打开",
+  openInWindowTab: "在当前窗口新建标签页",
+  blankCanvasHint: "从下方 Dock 或目录选择任意工作台页面即可开启多窗口协同视图。",
+};
+
+export function DesktopShell({
+  children,
+  renderPane,
+}: {
+  children: React.ReactNode;
+  renderPane?: (props: AppShellPaneRenderProps) => React.ReactNode;
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const {
@@ -62,6 +103,80 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
   } = useDeviceConnection();
   const { developerMode, openSettings } = useAppPreferences();
   const { hardwareAttached, effectiveModule } = useKeypadHub();
+
+  // Footer-aware Dock elevation (matching NyaGallery):
+  // Footer stays flush at the very bottom; Dock floats at 22px while scrolling
+  // and rises cleanly to rest 16px above the footer's top border whenever the footer enters view.
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const baseBottom = 22;
+    let raf = 0;
+
+    const update = () => {
+      raf = 0;
+      const shellEl = document.querySelector<HTMLElement>(".nya-dock-shell");
+      if (!shellEl) return;
+
+      const bar = shellEl.querySelector<HTMLElement>(".nya-shell-dock-bar");
+      const footerWrap = shellEl.querySelector<HTMLElement>(".nya-dock-footer");
+      const dockH = bar ? Math.round(bar.getBoundingClientRect().height) : 54;
+      shellEl.style.setProperty("--lx-dock-height", `${dockH}px`);
+
+      if (!footerWrap) {
+        shellEl.style.setProperty("--lx-dock-bottom", `${baseBottom}px`);
+        return;
+      }
+
+      const vh = window.innerHeight;
+      const footerRect = footerWrap.getBoundingClientRect();
+      const footerIntrusion = Math.max(0, vh - footerRect.top);
+      const liftedBottom =
+        footerIntrusion > 0
+          ? Math.max(baseBottom, Math.ceil(footerIntrusion + 16))
+          : baseBottom;
+      shellEl.style.setProperty("--lx-dock-bottom", `${liftedBottom}px`);
+    };
+
+    const schedule = () => {
+      if (!raf) raf = window.requestAnimationFrame(update);
+    };
+
+    update();
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+
+    let ro: ResizeObserver | null = null;
+    const observeTargets = () => {
+      if (typeof ResizeObserver === "undefined") return;
+      ro?.disconnect();
+      ro = new ResizeObserver(schedule);
+      const shellEl = document.querySelector<HTMLElement>(".nya-dock-shell");
+      const bar = shellEl?.querySelector<HTMLElement>(".nya-shell-dock-bar");
+      const footerWrap = shellEl?.querySelector<HTMLElement>(".nya-dock-footer");
+      if (bar) ro.observe(bar);
+      if (footerWrap) ro.observe(footerWrap);
+      if (document.body) ro.observe(document.body);
+    };
+    observeTargets();
+
+    let mo: MutationObserver | null = null;
+    const shellRoot = document.querySelector<HTMLElement>(".nya-dock-shell");
+    if (typeof MutationObserver !== "undefined" && shellRoot) {
+      mo = new MutationObserver(() => {
+        observeTargets();
+        schedule();
+      });
+      mo.observe(shellRoot, { childList: true, attributes: true, attributeFilter: ["data-nya-dock-rows", "data-nya-dock-overflow", "class"] });
+    }
+
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [location.pathname, overview?.info?.fwVersion, hardwareAttached, resolvedTarget?.id]);
 
   const navGroups = useMemo<AppShellNavGroup[]>(
     () => [
@@ -91,6 +206,14 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
             dock: true,
           },
           {
+            href: "/keymap",
+            label: "可视化改键",
+            description:
+              "1:1 全键盘 80 键 4 层实时可视化改键、16 组文本宏、自定义双键与前额触摸条横滑手势配置",
+            icon: <Keyboard className="h-4 w-4" />,
+            dock: true,
+          },
+          {
             href: "/knob",
             label: "智能旋钮",
             description:
@@ -100,15 +223,12 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
           },
           {
             href: "/keypad",
-            label: "磁吸副屏",
+            label: hardwareAttached
+              ? `磁吸${effectiveModule === "matrix" ? "轴座" : "副屏"}`
+              : "磁吸副屏",
             description:
               "管理 ESP32-P4 + C6 模块化磁吸小键盘：5 寸触控副屏 / 机械轴座热更换、RGB565 壁纸、可视化宏与无线 USB HUB",
             icon: <Magnet className="h-4 w-4" />,
-            badge: hardwareAttached ? (
-              <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-500">
-                {effectiveModule === "matrix" ? "轴座" : "副屏"}
-              </span>
-            ) : undefined,
             dock: true,
           },
           {
@@ -219,6 +339,8 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
       defaultLayout="dock"
       allowedLayouts={ALLOWED_LAYOUTS}
       dockCompactMode="two-row"
+      renderPane={renderPane}
+      deckLabels={DECK_LABELS}
       cursorAura={false}
       onNavigate={(href) => void navigate({ to: href as "/" })}
       renderLink={({ href, children: linkChildren, ...rest }) => (
@@ -270,16 +392,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       }
-      footer={
-        <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 px-6 text-xs text-muted-foreground">
-          <span>LX Keyboard Desktop v1.0.5_patch1 · LX v3 控制中心 + 纯 Rust 内置烧录</span>
-          <span>
-            {overview?.info
-              ? `${overview.info.hwLabel} · ${overview.info.flavorLabel} · FW ${overview.info.fwVersion}`
-              : "支持 USB CDC（含仅 CDC 管理模式）与 Windows 已连接蓝牙 GATT"}
-          </span>
-        </div>
-      }
+      footer={<SiteFooter />}
       labels={{
         workspace: "键盘工作台",
         openNavigation: "打开导航",

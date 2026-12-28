@@ -38,6 +38,9 @@ typedef enum {
     KNOB_EVT_CUSTOM_CFG,        /**< host→device 0x85：自定义按键模式配置同步 */
     KNOB_EVT_REMOTE_MOTOR,      /**< host→device 0x86：上位机驱动 FOC 电机旋转/脉冲/按键 */
     KNOB_EVT_KEYBOARD_FW,       /**< host→device 0x87：键盘硬件类型与固件版本号同步 */
+    KNOB_EVT_TYPING_HUD,        /**< host→device 0x88：实时 WPM 手速表与 KVM 目标主机 HUD */
+    KNOB_EVT_NOTIFY_CARD,       /**< host→device 0x89：物理通知中心圆屏弹卡 + 触觉震动 */
+    KNOB_EVT_CLOCK_SYNC,        /**< host→device 0x8A：SNTP 网络时钟 + 双电量 + 今日敲击数 */
 } knob_event_type_t;
 
 /** 应用 UI/触觉 模式（与菜单项、子屏对应） */
@@ -66,6 +69,9 @@ typedef enum {
     REMOTE_AUDIO_MUTE,
     REMOTE_AUDIO_UNMUTE,
     REMOTE_LED_HSV_COMMIT,      /**< HSV 停旋后写 NVS */
+    REMOTE_LINK_SLE,            /**< 切换星闪 SLE（mode=4） */
+    REMOTE_LINK_BLE_SLOT,       /**< 直切蓝牙槽位 arg0=0..2（0x10 [1, 0x80|slot, 0]） */
+    REMOTE_LED_MODE_EX,         /**< 全量灯效切换 arg0=0..18（0x21 [0x10, mode, 0]） */
 } remote_cmd_t;
 
 /** 统一事件结构：type + 按类型解释的 data 联合体 */
@@ -115,6 +121,33 @@ typedef struct {
             uint8_t hw_version;
             char version[32];
         } keyboard_fw;
+        struct {
+            uint16_t wpm;
+            uint16_t peak_wpm;
+            uint32_t strokes;
+            uint8_t active_mode;
+            uint8_t ble_slot;
+            uint8_t flags;
+            char kvm_label[16];
+        } typing_hud;
+        struct {
+            uint8_t icon_id;
+            uint8_t r;
+            uint8_t g;
+            uint8_t b;
+            uint8_t pulse_lvl;
+            uint8_t flags;
+            uint8_t dur_s;
+            char title[20];
+            char body[26];
+        } notify_card;
+        struct {
+            uint32_t epoch;
+            int16_t tz_min;
+            uint8_t kb_batt_pct;
+            uint8_t kb_charging;
+            uint32_t strokes;
+        } clock_sync;
     } data;
 } knob_event_t;
 

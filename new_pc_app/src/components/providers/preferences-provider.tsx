@@ -11,22 +11,25 @@ const LEGACY_REPO_STORAGE_KEY = "lx_firmware_channel_repos_v1";
 
 export const RELEASE_CHANNEL_META: Record<
   ReleaseChannel,
-  { label: string; shortLabel: string; placeholder: string }
+  { label: string; shortLabel: string; placeholder: string; defaultUrl: string }
 > = {
   github: {
     label: "GitHub（官方主仓）",
     shortLabel: "GitHub",
     placeholder: "NayaCcR/LX-Keyboard-Enhanced",
+    defaultUrl: "https://github.com/NayaCcR/LX-Keyboard-Enhanced",
   },
   gitee: {
     label: "Gitee（国内镜像）",
     shortLabel: "Gitee",
-    placeholder: "填入 owner/repo 或 https://gitee.com/owner/repo",
+    placeholder: "liu-xueyang/LX-Keyboard-Enhanced",
+    defaultUrl: "https://gitee.com/liu-xueyang/LX-Keyboard-Enhanced",
   },
   cnb: {
     label: "CNB（云原生镜像）",
     shortLabel: "CNB",
-    placeholder: "填入 group/repo 或 https://cnb.cool/group/repo",
+    placeholder: "NayaCcR/LX-Keyboard-Enhanced",
+    defaultUrl: "https://cnb.cool/NayaCcR/LX-Keyboard-Enhanced",
   },
 };
 
@@ -62,16 +65,16 @@ function loadInitialPreferences(): StoredPreferences {
         firmwareChannel: ch,
         channelRepos: {
           github:
-            parsed.channelRepos?.github ??
-            legacyRepos.github ??
+            parsed.channelRepos?.github?.trim() ||
+            legacyRepos.github?.trim() ||
             DEFAULT_CHANNEL_REPOS.github,
           gitee:
-            parsed.channelRepos?.gitee ??
-            legacyRepos.gitee ??
+            parsed.channelRepos?.gitee?.trim() ||
+            legacyRepos.gitee?.trim() ||
             DEFAULT_CHANNEL_REPOS.gitee,
           cnb:
-            parsed.channelRepos?.cnb ??
-            legacyRepos.cnb ??
+            parsed.channelRepos?.cnb?.trim() ||
+            legacyRepos.cnb?.trim() ||
             DEFAULT_CHANNEL_REPOS.cnb,
         },
       };
@@ -84,9 +87,9 @@ function loadInitialPreferences(): StoredPreferences {
     developerMode: false,
     firmwareChannel: "github",
     channelRepos: {
-      github: legacyRepos.github ?? DEFAULT_CHANNEL_REPOS.github,
-      gitee: legacyRepos.gitee ?? DEFAULT_CHANNEL_REPOS.gitee,
-      cnb: legacyRepos.cnb ?? DEFAULT_CHANNEL_REPOS.cnb,
+      github: legacyRepos.github?.trim() || DEFAULT_CHANNEL_REPOS.github,
+      gitee: legacyRepos.gitee?.trim() || DEFAULT_CHANNEL_REPOS.gitee,
+      cnb: legacyRepos.cnb?.trim() || DEFAULT_CHANNEL_REPOS.cnb,
     },
   };
 }
@@ -107,6 +110,7 @@ export interface AppPreferencesContextValue {
   setFirmwareChannel: (channel: ReleaseChannel) => void;
   channelRepos: Record<ReleaseChannel, string>;
   updateChannelRepo: (channel: ReleaseChannel, repo: string) => void;
+  resetDefaultChannelRepo: (channel: ReleaseChannel) => void;
   resetDefaultGithubRepo: () => void;
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
@@ -155,16 +159,20 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     });
   }, []);
 
-  const resetDefaultGithubRepo = useCallback(() => {
+  const resetDefaultChannelRepo = useCallback((channel: ReleaseChannel) => {
     setPrefs((prev) => {
       const next = {
         ...prev,
-        channelRepos: { ...prev.channelRepos, github: DEFAULT_CHANNEL_REPOS.github },
+        channelRepos: { ...prev.channelRepos, [channel]: DEFAULT_CHANNEL_REPOS[channel] },
       };
       persistPreferences(next);
       return next;
     });
   }, []);
+
+  const resetDefaultGithubRepo = useCallback(() => {
+    resetDefaultChannelRepo("github");
+  }, [resetDefaultChannelRepo]);
 
   const openSettings = useCallback(() => setSettingsOpen(true), []);
 
@@ -177,6 +185,7 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       setFirmwareChannel,
       channelRepos: prefs.channelRepos,
       updateChannelRepo,
+      resetDefaultChannelRepo,
       resetDefaultGithubRepo,
       settingsOpen,
       setSettingsOpen,
@@ -188,6 +197,7 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       prefs.channelRepos,
       prefs.developerMode,
       prefs.firmwareChannel,
+      resetDefaultChannelRepo,
       resetDefaultGithubRepo,
       setDeveloperMode,
       setFirmwareChannel,

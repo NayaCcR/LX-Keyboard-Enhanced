@@ -3,6 +3,7 @@
 //! 25 Hz music reactive RGB engine (protocol & AGC model contributed by 清秋 / 来自清秋).
 
 use std::f32::consts::PI;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +21,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::Foundation::FILETIME;
 
 use crate::ble_v3::{resolve_ble_device, BleControlV2Session};
 use crate::device::{resolve_keyboard_usb, resolve_receiver_usb, UsbDevice};
@@ -43,6 +47,7 @@ pub enum MusicRouteChoice {
     Ble,
     Wifi,
     Espnow,
+    Lan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +56,9 @@ pub struct MusicReactiveParams {
     /// Empty string or `None` means track Windows default speaker output.
     pub device_id: Option<String>,
     pub route: MusicRouteChoice,
+    /// Optional keyboard LAN IP or mDNS hostname (defaults to `"lx-keyboard.local"`) for `Lan` route.
+    #[serde(default)]
+    pub lan_host: Option<String>,
     /// `0.25 ..= 4.0`
     pub gain: f32,
     /// `0 ..= 40` (%)
@@ -70,6 +78,7 @@ impl Default for MusicReactiveParams {
         Self {
             device_id: None,
             route: MusicRouteChoice::Auto,
+            lan_host: None,
             gain: 1.0,
             base_pct: 12,
             radius_half_key: 10,
@@ -84,6 +93,10 @@ impl MusicReactiveParams {
     pub fn sanitized(mut self) -> Self {
         self.device_id = self
             .device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.lan_host = self
+            .lan_host
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self.gain = if self.gain.is_finite() {
@@ -631,10 +644,76 @@ impl Drop for WasapiCaptureStream {
 
 // --- Multi-Route Hardware Streamer ---
 
+const LAN_STREAM_PORT: u16 = 39572;
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+struct LanCpuSampler {
+    prev_idle: u64,
+    prev_total: u64,
+}
+
+impl LanCpuSampler {
+    fn new() -> Self {
+        let (idle, total) = Self::read_raw();
+        Self {
+            prev_idle: idle,
+            prev_total: total,
+        }
+    }
+
+    fn read_raw() -> (u64, u64) {
+        unsafe {
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let i = filetime_to_u64(idle);
+                let total = filetime_to_u64(kernel).saturating_add(filetime_to_u64(user));
+                return (i, total);
+            }
+        }
+        (0, 0)
+    }
+
+    fn sample_cpu_ram(&mut self) -> (u8, u8) {
+        let (idle, total) = Self::read_raw();
+        let d_idle = idle.saturating_sub(self.prev_idle);
+        let d_total = total.saturating_sub(self.prev_total);
+        self.prev_idle = idle;
+        self.prev_total = total;
+        let cpu = if d_total > 0 {
+            (((d_total.saturating_sub(d_idle)) * 100) / d_total).min(100) as u8
+        } else {
+            0
+        };
+        let mut ram = 0u8;
+        unsafe {
+            let mut mem = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut mem).is_ok() {
+                ram = (mem.dwMemoryLoad.min(100)) as u8;
+            }
+        }
+        (cpu, ram)
+    }
+}
+
 enum ActiveMusicTransport {
     KeyboardUsb(UsbDevice),
     ReceiverUsb(UsbDevice),
     Ble(BleControlV2Session, String),
+    Lan {
+        sock: UdpSocket,
+        addr: SocketAddr,
+        host_label: String,
+        last_stats: Instant,
+        cpu: LanCpuSampler,
+    },
 }
 
 impl ActiveMusicTransport {
@@ -643,30 +722,65 @@ impl ActiveMusicTransport {
             Self::KeyboardUsb(dev) => format!("USB 直连 ({})", dev.info.port),
             Self::ReceiverUsb(dev) => format!("无线接收器 ({})", dev.info.port),
             Self::Ble(_, name) => format!("蓝牙 BLE ({name})"),
+            Self::Lan { host_label, .. } => format!("局域网 Wi-Fi ({host_label})"),
         }
     }
 
-    fn open(choice: MusicRouteChoice) -> Result<Self, String> {
+    fn open(choice: MusicRouteChoice, lan_host: Option<&str>) -> Result<Self, String> {
         match choice {
             MusicRouteChoice::Usb => Self::open_keyboard_usb(),
             MusicRouteChoice::Ble => Self::open_ble(),
             MusicRouteChoice::Wifi => Self::open_receiver(Some(2)),
             MusicRouteChoice::Espnow => Self::open_receiver(Some(3)),
+            MusicRouteChoice::Lan => Self::open_lan(lan_host),
             MusicRouteChoice::Auto => {
                 let mut errs = Vec::new();
-                for attempt in [
-                    Self::open_keyboard_usb,
-                    Self::open_ble,
-                    || Self::open_receiver(None),
-                ] {
-                    match attempt() {
-                        Ok(t) => return Ok(t),
-                        Err(e) => errs.push(e),
+                if let Ok(t) = Self::open_keyboard_usb() {
+                    return Ok(t);
+                } else {
+                    errs.push("USB 未连接".to_string());
+                }
+                if let Ok(t) = Self::open_ble() {
+                    return Ok(t);
+                } else {
+                    errs.push("BLE 未连接".to_string());
+                }
+                if let Ok(t) = Self::open_receiver(None) {
+                    return Ok(t);
+                } else {
+                    errs.push("接收器未连接".to_string());
+                }
+                match Self::open_lan(lan_host) {
+                    Ok(t) => Ok(t),
+                    Err(e) => {
+                        errs.push(e);
+                        Err(format!("未找到可用的音乐推送通道：{}", errs.join(" / ")))
                     }
                 }
-                Err(format!("未找到可用的音乐推送通道：{}", errs.join(" / ")))
             }
         }
+    }
+
+    fn open_lan(lan_host: Option<&str>) -> Result<Self, String> {
+        let host = lan_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("lx-keyboard.local");
+        let addr = format!("{host}:{LAN_STREAM_PORT}")
+            .to_socket_addrs()
+            .map_err(|e| format!("无法解析局域网键盘地址 ({host})：{e}"))?
+            .find(|a| a.is_ipv4())
+            .ok_or_else(|| format!("未解析到 {host} 的 IPv4 地址"))?;
+        let sock = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| format!("创建局域网 UDP 发送套接字失败：{e}"))?;
+        let _ = sock.set_nonblocking(true);
+        Ok(Self::Lan {
+            sock,
+            addr,
+            host_label: format!("{}", addr.ip()),
+            last_stats: Instant::now() - Duration::from_secs(2),
+            cpu: LanCpuSampler::new(),
+        })
     }
 
     fn open_keyboard_usb() -> Result<Self, String> {
@@ -757,6 +871,31 @@ impl ActiveMusicTransport {
             Self::Ble(ble, _) => {
                 ble.write_raw(&op34)?;
                 ble.write_raw(&op35)?;
+                Ok(())
+            }
+            Self::Lan {
+                sock,
+                addr,
+                last_stats,
+                cpu,
+                ..
+            } => {
+                let mut p34 = [0u8; 4 + 6];
+                p34[0..4].copy_from_slice(b"LXS1");
+                p34[4..10].copy_from_slice(&op34);
+                let mut p35 = [0u8; 4 + 9];
+                p35[0..4].copy_from_slice(b"LXS1");
+                p35[4..13].copy_from_slice(&op35);
+                sock.send_to(&p34, *addr)
+                    .map_err(|e| format!("局域网 UDP 音频电平发送失败：{e}"))?;
+                sock.send_to(&p35, *addr)
+                    .map_err(|e| format!("局域网 UDP 频谱发送失败：{e}"))?;
+                if last_stats.elapsed() >= Duration::from_secs(1) {
+                    *last_stats = Instant::now();
+                    let (cpu_pct, ram_pct) = cpu.sample_cpu_ram();
+                    let stats = [b'L', b'X', b'S', b'1', 33, cpu_pct, 0xFF, ram_pct];
+                    let _ = sock.send_to(&stats, *addr);
+                }
                 Ok(())
             }
         }
@@ -1029,7 +1168,7 @@ fn run_music_worker(
                     cvar.notify_all();
                 }
             }
-            match ActiveMusicTransport::open(params.route) {
+            match ActiveMusicTransport::open(params.route, params.lan_host.as_deref()) {
                 Ok(t) => {
                     active_route_choice = Some(params.route);
                     let (lock, _) = &*shared;
@@ -1199,6 +1338,7 @@ mod tests {
         let p = MusicReactiveParams {
             device_id: Some("   ".to_string()),
             route: MusicRouteChoice::Auto,
+            lan_host: None,
             gain: 99.0,
             base_pct: 80,
             radius_half_key: 1,

@@ -51,6 +51,24 @@ bool device_setup_profile(char ssid[33],char password[64])
     if(!(s_record.current.flags&1)) return false;
     memcpy(ssid,s_record.current.ssid,33);memcpy(password,s_record.current.password,64);return true;
 }
+esp_err_t device_setup_update_wifi(const char *ssid,const char *password)
+{
+    if(s_session) return ESP_ERR_INVALID_STATE;
+    if(!(s_record.current.flags&1)) return ESP_OK;
+    if(!ssid || !password) return ESP_ERR_INVALID_ARG;
+    size_t slen=strlen(ssid), plen=strlen(password);
+    if(slen==0 || slen>32 || (plen!=0 && (plen<8 || plen>63))) return ESP_ERR_INVALID_ARG;
+    record_t next=s_record;
+    memset(next.current.ssid,0,sizeof(next.current.ssid));
+    memset(next.current.password,0,sizeof(next.current.password));
+    memcpy(next.current.ssid,ssid,slen);
+    memcpy(next.current.password,password,plen);
+    next.current.flags|=1;
+    next.pending=0;
+    esp_err_t rc=save_record(&next);
+    if(rc==ESP_OK) s_record=next;
+    return rc;
+}
 bool device_setup_peer(uint8_t mac[6],uint8_t key[16],bool *encrypted)
 {
     *encrypted=(s_record.current.flags&2)!=0;

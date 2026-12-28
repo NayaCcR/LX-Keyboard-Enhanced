@@ -9,6 +9,8 @@
 #include "activation_ui.h"
 #include "keypad_link.h"
 #include "touch_bar.h"
+#include "via_keymap.h"
+#include "knob_link.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -25,15 +27,61 @@ static TaskHandle_t s_controls_task;
 static uint8_t s_speed=60;
 static uint32_t s_applied,s_saved,s_errors;
 static int64_t s_last_audio;
+static int64_t s_ext_dirty_at;
+/* 非阻塞模式切换双闪动画（Pure 零重启热切换提示，不阻塞打字与 USB CDC）。 */
+static portMUX_TYPE s_flash_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_flash_mode;
+static int64_t s_flash_start_us;
+static uint32_t s_flash_epoch;
+/* 非阻塞局域网/MQTT 通知光效叠加层（结束自动无缝恢复原灯效）。 */
+static struct {
+    uint8_t effect;
+    uint8_t r, g, b;
+    int64_t start_us;
+    int64_t dur_us;
+    uint32_t epoch;
+} s_notify;
 /* 上次已同步给磁吸小键盘的灯效状态（来自清秋）。 */
 static struct { uint8_t mode,h,s,v,speed; bool valid; } s_keypad_synced;
 bool user_controls_sound_on(void) { return !s_p.mute; }
 void user_controls_wake(void) { if(s_controls_task) xTaskNotifyGive(s_controls_task); }
+void user_controls_flash_mode(uint8_t mode)
+{
+    if(mode>4) return;
+    portENTER_CRITICAL(&s_flash_lock);
+    s_flash_mode=mode;
+    s_flash_start_us=esp_timer_get_time();
+    s_flash_epoch++;
+    portEXIT_CRITICAL(&s_flash_lock);
+    user_controls_wake();
+}
+void user_controls_trigger_notify(uint8_t effect, uint8_t r, uint8_t g, uint8_t b,
+                                  uint16_t duration_ms, uint8_t knob_pulse)
+{
+    if (effect > LX_NOTIFY_FX_DUAL_SPLIT) effect = LX_NOTIFY_FX_WAVE;
+    if (duration_ms < 200) duration_ms = 200;
+    if (duration_ms > 10000) duration_ms = 10000;
+    if (r == 0 && g == 0 && b == 0) { r = 0; g = 210; b = 150; }
+    portENTER_CRITICAL(&s_flash_lock);
+    s_notify.effect = effect;
+    s_notify.r = (uint8_t)((unsigned)r * 80u / 255u);
+    s_notify.g = (uint8_t)((unsigned)g * 80u / 255u);
+    s_notify.b = (uint8_t)((unsigned)b * 80u / 255u);
+    s_notify.start_us = esp_timer_get_time();
+    s_notify.dur_us = (int64_t)duration_ms * 1000LL;
+    s_notify.epoch++;
+    portEXIT_CRITICAL(&s_flash_lock);
+    power_policy_activity();
+    user_controls_wake();
+    if (knob_pulse >= 1 && knob_pulse <= 3) {
+        (void)knob_send_motor_cmd(3, knob_pulse, 0, 0);
+    }
+}
 esp_err_t user_controls_command(uint8_t type,const uint8_t *p,size_t n)
 {
     if(power_policy_shutting_down()) return ESP_ERR_INVALID_STATE;
     if(!((type==0x20 && n==4 && (p[0]==4 || p[0]==9)) ||
-         (type==0x21 && n==3 && (p[0]==5 || p[0]==6)) ||
+         (type==0x21 && n==3 && (p[0]==5 || p[0]==6 || (p[0]==0x10 && p[1]<=LX_LIGHTING_MODE_MAX))) ||
          (type==0x30 && n==3 && (p[0]==7 || p[0]==8)))) return ESP_ERR_INVALID_ARG;
     command_t command={.type=type};memcpy(command.p,p,n);
     if(xQueueSend(s_commands,&command,0)!=pdTRUE) return ESP_ERR_TIMEOUT;
@@ -60,7 +108,7 @@ esp_err_t user_controls_lighting_get(user_lighting_t *out)
 }
 esp_err_t user_controls_lighting_set(const user_lighting_t *value)
 {
-    if(!value || value->mode>14 || value->speed<1 || value->speed>100)return ESP_ERR_INVALID_ARG;
+    if(!value || value->mode>LX_LIGHTING_MODE_MAX || value->speed<1 || value->speed>100)return ESP_ERR_INVALID_ARG;
     if(power_policy_shutting_down() || !s_lock || xSemaphoreTake(s_lock,pdMS_TO_TICKS(1000))!=pdTRUE)return ESP_ERR_INVALID_STATE;
     preferences_t next=s_p;
     next.mode=value->mode;next.h=value->h;next.s=value->s;next.v=value->v;
@@ -75,6 +123,27 @@ esp_err_t user_controls_lighting_set(const user_lighting_t *value)
         if(s_controls_task) xTaskNotifyGive(s_controls_task);
     }
     return rc;
+}
+esp_err_t user_controls_step_brightness(int delta)
+{
+    if(power_policy_shutting_down() || !s_lock || xSemaphoreTake(s_lock,pdMS_TO_TICKS(100))!=pdTRUE)return ESP_ERR_INVALID_STATE;
+    int nv=(int)s_p.v+delta;
+    if(nv<0) nv=0;
+    if(nv>255) nv=255;
+    if((uint8_t)nv!=s_p.v) {
+        s_p.v=(uint8_t)nv;
+        s_applied++;
+        s_ext_dirty_at=esp_timer_get_time()+600000LL;
+    }
+    xSemaphoreGive(s_lock);
+    power_policy_activity();
+    if(s_controls_task) xTaskNotifyGive(s_controls_task);
+    return ESP_OK;
+}
+esp_err_t user_controls_lighting_reset(void)
+{
+    const user_lighting_t def={.mode=6,.h=0,.s=255,.v=128,.speed=60};
+    return user_controls_lighting_set(&def);
 }
 static void rgb(unsigned h,unsigned s,unsigned v,uint8_t out[3])
 {
@@ -264,6 +333,175 @@ static void spectrum_pixels(unsigned h,unsigned s,unsigned base,unsigned top,int
     }
 }
 
+/* 交互式打字灯效状态（模式 15..18）：按真实物理坐标 s_key_xy[80][2] 触发单键余晖、2D 涟漪、十字激光与糖果烟花。 */
+#define TYPE_WAVE_MAX 10u
+typedef struct {
+    int8_t x, y;
+    uint8_t hue;
+    int64_t start_us;
+} type_wave_t;
+static portMUX_TYPE s_react_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_key_hit_us[80];
+static uint8_t s_key_hit_hue[80];
+static type_wave_t s_type_waves[TYPE_WAVE_MAX];
+static unsigned s_type_wave_next;
+static uint8_t s_splash_hue = 24;
+static uint32_t s_react_epoch;
+
+uint8_t user_controls_bit_to_led(uint8_t raw_bit, bool v1_top_row)
+{
+    if (raw_bit < 74u) {
+        if (v1_top_row && raw_bit >= 8u && raw_bit <= 11u) return (uint8_t)(19u - raw_bit);
+        return raw_bit;
+    }
+    switch (raw_bit) {
+        case 82: return 74;
+        case 83: return 76;
+        case 84: return 75;
+        case 85: return 77;
+        case 86: return 78;
+        case 87: return 79;
+        default: return 0xFFu;
+    }
+}
+
+void user_controls_notify_key(uint8_t raw_bit, bool v1_top_row)
+{
+    uint8_t led = user_controls_bit_to_led(raw_bit, v1_top_row);
+    if (led >= 80u) return;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_react_lock);
+    s_splash_hue = (uint8_t)(s_splash_hue + 47u);
+    s_key_hit_us[led] = now;
+    s_key_hit_hue[led] = s_splash_hue;
+    type_wave_t *w = &s_type_waves[s_type_wave_next];
+    w->x = s_key_xy[led][0];
+    w->y = s_key_xy[led][1];
+    w->hue = s_splash_hue;
+    w->start_us = now;
+    s_type_wave_next = (s_type_wave_next + 1u) % TYPE_WAVE_MAX;
+    s_react_epoch++;
+    portEXIT_CRITICAL(&s_react_lock);
+    if (s_p.mode >= 15u && s_p.mode <= LX_LIGHTING_MODE_MAX) {
+        user_controls_wake();
+    }
+}
+
+static void reactive_typing_pixels(uint8_t mode, unsigned h, unsigned s, unsigned top_v,
+                                   unsigned speed, int64_t now, bool *still_active)
+{
+    if (top_v > RIPPLE_TOP) top_v = RIPPLE_TOP;
+    /* speed 1..100 -> decay 1400ms..260ms */
+    int64_t life_us = (int64_t)(1400 - (int)speed * 11) * 1000LL;
+    if (life_us < 260000LL) life_us = 260000LL;
+    unsigned base_v = (mode == 15 || mode == 18) ? (top_v / 6u) : (top_v / 7u);
+    unsigned accent_h = (h + 72u) & 0xFFu;
+    bool active = false;
+
+    static int64_t hit_us[80];
+    static uint8_t hit_hue[80];
+    static type_wave_t waves[TYPE_WAVE_MAX];
+    portENTER_CRITICAL(&s_react_lock);
+    memcpy(hit_us, s_key_hit_us, sizeof(hit_us));
+    memcpy(hit_hue, s_key_hit_hue, sizeof(hit_hue));
+    memcpy(waves, s_type_waves, sizeof(waves));
+    portEXIT_CRITICAL(&s_react_lock);
+
+    for (unsigned i = 0; i < BOARD_LED_COUNT; i++) {
+        unsigned val = base_v;
+        unsigned hue = h;
+        unsigned sat = s;
+        if (i < 80u) {
+            if (mode == 15u || mode == 18u) {
+                /* 15: 按键余晖（固定主/撞色）；18: 糖果霓虹余晖（每键独立色相） */
+                int64_t age = hit_us[i] ? (now - hit_us[i]) : life_us;
+                if (age >= 0 && age < life_us) {
+                    active = true;
+                    unsigned rem = (unsigned)((life_us - age) * 255LL / life_us);
+                    unsigned boost = (top_v - base_v) * rem * rem / (255u * 255u);
+                    val = base_v + boost;
+                    if (mode == 18u) {
+                        hue = hit_hue[i];
+                        sat = 255u;
+                    } else if (rem > 128u) {
+                        hue = accent_h;
+                    }
+                }
+            } else if (mode == 16u) {
+                /* 16: 按键物理 2D 涟漪（多波纹叠加） */
+                unsigned best_add = 0;
+                unsigned best_h = accent_h;
+                int kx = s_key_xy[i][0], ky = s_key_xy[i][1];
+                for (unsigned k = 0; k < TYPE_WAVE_MAX; k++) {
+                    if (!waves[k].start_us) continue;
+                    int64_t age = now - waves[k].start_us;
+                    if (age < 0 || age >= life_us) continue;
+                    active = true;
+                    long dx = (long)kx - waves[k].x;
+                    long dy = (long)ky - waves[k].y;
+                    /* 半径按半键单位线性扩散 0..22，用近似整数距离避免浮点 */
+                    unsigned adx = (unsigned)(dx < 0 ? -dx : dx);
+                    unsigned ady = (unsigned)(dy < 0 ? -dy : dy);
+                    unsigned dist10 = (adx > ady) ? (adx * 10u + ady * 4u) : (ady * 10u + adx * 4u);
+                    unsigned front10 = (unsigned)(age * 220LL / life_us);
+                    unsigned diff10 = dist10 > front10 ? (dist10 - front10) : (front10 - dist10);
+                    if (diff10 < 36u) {
+                        unsigned ring = 36u - diff10;
+                        unsigned env = (unsigned)((life_us - age) * 255LL / life_us);
+                        unsigned add = (unsigned)((uint64_t)(top_v - base_v) * ring * env / (36u * 255u));
+                        if (add > best_add) {
+                            best_add = add;
+                            best_h = (uint8_t)(waves[k].hue + (front10 / 4u));
+                        }
+                        val += add;
+                    }
+                }
+                if (best_add > 10u) {
+                    hue = best_h;
+                    sat = 255u;
+                }
+            } else if (mode == 17u) {
+                /* 17: 按键十字激光（横行 + 竖列双向光束） */
+                unsigned best_add = 0;
+                unsigned best_h = accent_h;
+                int kx = s_key_xy[i][0], ky = s_key_xy[i][1];
+                for (unsigned k = 0; k < TYPE_WAVE_MAX; k++) {
+                    if (!waves[k].start_us) continue;
+                    int64_t age = now - waves[k].start_us;
+                    if (age < 0 || age >= life_us) continue;
+                    active = true;
+                    int dx = kx - waves[k].x;
+                    int dy = ky - waves[k].y;
+                    int adx = dx < 0 ? -dx : dx;
+                    int ady = dy < 0 ? -dy : dy;
+                    int dist = -1;
+                    if (ady <= 1) dist = adx;
+                    else if (adx <= 1) dist = ady * 2;
+                    if (dist < 0) continue;
+                    int front = (int)(age * 28LL / life_us);
+                    int diff = dist > front ? (dist - front) : (front - dist);
+                    if (diff <= 4) {
+                        unsigned env = (unsigned)((life_us - age) * 255LL / life_us);
+                        unsigned add = (unsigned)((uint64_t)(top_v - base_v) * (5 - diff) * env / (5u * 255u));
+                        if (add > best_add) {
+                            best_add = add;
+                            best_h = waves[k].hue;
+                        }
+                        val += add;
+                    }
+                }
+                if (best_add > 10u) {
+                    hue = best_h;
+                    sat = 255u;
+                }
+            }
+        }
+        if (val > top_v) val = top_v;
+        rgb(hue, sat, val, s_flow[i]);
+    }
+    if (still_active) *still_active = active;
+}
+
 /* 磁吸小键盘吸附瞬间：沿主键区横向扫过一道 450ms 电磁吸附光波。 */
 static void magnetic_snap_wave_pixels(unsigned base_h,unsigned base_s,unsigned base_val,int64_t age_us)
 {
@@ -290,6 +528,45 @@ static void magnetic_snap_wave_pixels(unsigned base_h,unsigned base_s,unsigned b
     }
 }
 
+static void notify_overlay_pixels(uint8_t effect, uint8_t r, uint8_t g, uint8_t b,
+                                  int64_t age_us, int64_t dur_us)
+{
+    if (dur_us < 200000LL) dur_us = 200000LL;
+    /* 1250ms per cycle for smooth pulse/wave */
+    unsigned cycle_ms = 900u;
+    unsigned phase = (unsigned)((age_us / 1000LL) % cycle_ms);
+    unsigned env = 255u;
+    if (dur_us - age_us < 220000LL) {
+        env = (unsigned)((dur_us - age_us) * 255LL / 220000LL);
+    }
+    for (unsigned i = 0; i < BOARD_LED_COUNT; i++) {
+        unsigned gain = 0;
+        if (i < 80u) {
+            int kx = s_key_xy[i][0], ky = s_key_xy[i][1];
+            if (effect == LX_NOTIFY_FX_WAVE) {
+                int front = (int)(phase * 36u / cycle_ms) - 3;
+                int dx = kx - front;
+                if (dx < 0) dx = -dx;
+                gain = (dx <= 7) ? (unsigned)((8 - dx) * 255u / 8u) : 32u;
+            } else if (effect == LX_NOTIFY_FX_BREATH) {
+                unsigned tri = (phase < cycle_ms / 2u) ? (phase * 2u) : ((cycle_ms - phase) * 2u);
+                gain = 30u + (tri * 225u / cycle_ms);
+            } else if (effect == LX_NOTIFY_FX_TOP_BAR) {
+                unsigned tri = (phase < cycle_ms / 2u) ? (phase * 2u) : ((cycle_ms - phase) * 2u);
+                gain = (ky <= 2) ? (40u + tri * 215u / cycle_ms) : 0u;
+            } else { /* LX_NOTIFY_FX_DUAL_SPLIT */
+                bool left_half = (kx < 15);
+                bool phase_left = (phase < cycle_ms / 2u);
+                gain = (left_half == phase_left) ? 245u : 28u;
+            }
+        }
+        unsigned s = (gain * env) / 255u;
+        s_flow[i][0] = (uint8_t)((unsigned)r * s / 255u);
+        s_flow[i][1] = (uint8_t)((unsigned)g * s / 255u);
+        s_flow[i][2] = (uint8_t)((unsigned)b * s / 255u);
+    }
+}
+
 static void controls_task(void *arg)
 {
     (void)arg;int64_t dirty=0;uint8_t previous[3]={255,255,255};
@@ -298,6 +575,14 @@ static void controls_task(void *arg)
     uint32_t touch_rev=0;
     uint32_t snap_epoch=keypad_link_attach_epoch();
     int64_t snap_wave_start=0;
+    uint32_t flash_seen=0;
+    int64_t flash_start=0;
+    uint8_t flash_mode=0;
+    uint32_t notify_seen=0;
+    uint8_t notify_fx=0, notify_r=0, notify_g=0, notify_b=0;
+    int64_t notify_start=0, notify_dur=0;
+    uint32_t react_seen=0;
+    bool react_tail=false;
     while(1) {
         command_t command;int64_t now=esp_timer_get_time();
         xSemaphoreTake(s_lock,portMAX_DELAY);
@@ -305,13 +590,14 @@ static void controls_task(void *arg)
             power_policy_activity();
             preferences_t before=s_p;
             if(command.type==0x20) { s_p.mode=0;s_p.h=command.p[1];s_p.s=command.p[2];s_p.v=command.p[3]; }
-            else if(command.type==0x21) s_p.mode=command.p[0]==5?1:2;
+            else if(command.type==0x21) s_p.mode=(command.p[0]==0x10)?command.p[1]:(command.p[0]==5?1:2);
             else { s_p.mute=command.p[0]==7;if(!power_policy_standby()) voice_audio_enable(!s_p.mute); }
             s_applied++;
             if(memcmp(&before,&s_p,sizeof(s_p))) dirty=now+500000;
             if(command.p[0]==9 && dirty) dirty=now;
         }
         if(dirty && now>=dirty) { save(&s_p,s_speed);dirty=0; }
+        if(s_ext_dirty_at && now>=s_ext_dirty_at) { save(&s_p,s_speed);s_ext_dirty_at=0; }
         preferences_t p=s_p;uint8_t speed=s_speed;
         xSemaphoreGive(s_lock);
         /* 灯效参数变化时同步给磁吸小键盘（I2C 主→从，来自清秋）。 */
@@ -348,6 +634,7 @@ static void controls_task(void *arg)
         battery_led_tick(!next_dark && !power_policy_shutting_down(),setting,(unsigned)peak[0]+peak[1]+peak[2]);
         battery_led_display_save();
         battery_led_palette_save();
+        via_keymap_flush_nvs();
         board_side_led_tick();
         if(power_policy_shutting_down()) {
             if(!off) { if(board_lights_off()==ESP_OK)off=true;else s_errors++; }
@@ -377,6 +664,41 @@ static void controls_task(void *arg)
             ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(dirty?20:60));continue;
         }
         if(dark) { memset(previous,255,sizeof(previous));s_last_audio=0;dark=false; }
+        uint32_t cur_flash_epoch;
+        int64_t cur_flash_start;
+        uint8_t cur_flash_mode;
+        portENTER_CRITICAL(&s_flash_lock);
+        cur_flash_epoch=s_flash_epoch;
+        cur_flash_start=s_flash_start_us;
+        cur_flash_mode=s_flash_mode;
+        portEXIT_CRITICAL(&s_flash_lock);
+        if(cur_flash_epoch!=flash_seen) {
+            flash_seen=cur_flash_epoch;
+            flash_start=cur_flash_start;
+            flash_mode=cur_flash_mode;
+        }
+        if(flash_start && now>=flash_start && now-flash_start<440000LL) {
+            static const uint8_t flash_colors[][3]={
+                {0, 192, 255},  /* USB */
+                {0, 255, 160},  /* BLE */
+                {0, 220, 64},   /* Wi-Fi */
+                {200, 64, 255}, /* ESP-NOW */
+                {255, 128, 32}, /* SLE */
+            };
+            int64_t elapsed=now-flash_start;
+            bool lit=(elapsed<120000LL) || (elapsed>=220000LL && elapsed<340000LL);
+            uint8_t fr=lit?(uint8_t)((flash_colors[flash_mode][0]*64+127)/255):0;
+            uint8_t fg=lit?(uint8_t)((flash_colors[flash_mode][1]*64+127)/255):0;
+            uint8_t fb=lit?(uint8_t)((flash_colors[flash_mode][2]*64+127)/255):0;
+            if(board_led_rgb(fr,fg,fb,64)!=ESP_OK) s_errors++;
+            memset(previous,255,sizeof(previous));
+            s_flow_at=0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        } else if(flash_start) {
+            flash_start=0;
+            memset(previous,255,sizeof(previous));
+        }
         uint32_t cur_snap_epoch=keypad_link_attach_epoch();
         if(cur_snap_epoch!=snap_epoch) {
             snap_epoch=cur_snap_epoch;
@@ -393,6 +715,30 @@ static void controls_task(void *arg)
         } else if(snap_wave_start) {
             snap_wave_start=0;
             memset(previous,255,sizeof(previous));
+        }
+        uint32_t cur_notify_epoch;
+        portENTER_CRITICAL(&s_flash_lock);
+        cur_notify_epoch = s_notify.epoch;
+        if (cur_notify_epoch != notify_seen) {
+            notify_seen = cur_notify_epoch;
+            notify_fx = s_notify.effect;
+            notify_r = s_notify.r;
+            notify_g = s_notify.g;
+            notify_b = s_notify.b;
+            notify_start = s_notify.start_us;
+            notify_dur = s_notify.dur_us;
+        }
+        portEXIT_CRITICAL(&s_flash_lock);
+        if (notify_start && now >= notify_start && (now - notify_start) < notify_dur) {
+            notify_overlay_pixels(notify_fx, notify_r, notify_g, notify_b, now - notify_start, notify_dur);
+            if (board_led_pixels(s_flow, 96) != ESP_OK) s_errors++;
+            memset(previous, 255, sizeof(previous));
+            s_flow_at = 0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        } else if (notify_start) {
+            notify_start = 0;
+            memset(previous, 255, sizeof(previous));
         }
         unsigned value=p.v*128/255,hue=p.h;
         unsigned period_ms=6000-speed*50;
@@ -463,6 +809,19 @@ static void controls_task(void *arg)
                 if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) { activation_rev=next_activation_rev;touch_rev=next_touch_rev;s_flow_at=now; }
                 else s_errors++;
             }
+        } else if(p.mode>=15 && p.mode<=LX_LIGHTING_MODE_MAX) {
+            /* 交互式打字特效（15 余晖 / 16 物理 2D 涟漪 / 17 十字激光 / 18 糖果霓虹）：活跃期 50fps 丝滑渲染。 */
+            uint32_t cur_react=s_react_epoch;
+            if(redraw || cur_react!=react_seen || (react_tail && now-s_flow_at>=20000)) {
+                bool still=false;
+                reactive_typing_pixels(p.mode,p.h,p.s,p.v*128/255,speed,now,&still);
+                if(board_led_pixels(s_flow,p.v*128/255)==ESP_OK) {
+                    memcpy(previous,color,3);
+                    activation_rev=next_activation_rev;touch_rev=next_touch_rev;
+                    react_seen=cur_react;react_tail=still;s_flow_at=now;
+                } else s_errors++;
+                s_last_audio=now;
+            }
         } else if(redraw) {
             if(board_led_rgb(color[0],color[1],color[2],p.v*128/255)==ESP_OK) { memcpy(previous,color,3);activation_rev=next_activation_rev;touch_rev=next_touch_rev; }
             else s_errors++;
@@ -476,7 +835,7 @@ esp_err_t user_controls_start(void)
     nvs_handle_t h;
     if(nvs_open("lx_ui",NVS_READONLY,&h)==ESP_OK) {
         preferences_t p;size_t n=sizeof(p);
-        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=15 && p.mute<=1) { s_p=p;if(s_p.mode>14) s_p.mode=12; }
+        if(nvs_get_blob(h,"prefs",&p,&n)==ESP_OK && n==sizeof(p) && p.mode<=LX_LIGHTING_MODE_MAX && p.mute<=1) { s_p=p; }
         uint8_t speed=60;
         if(nvs_get_u8(h,"led_speed",&speed)==ESP_OK && speed>=1 && speed<=100)s_speed=speed;
         nvs_close(h);
@@ -484,7 +843,7 @@ esp_err_t user_controls_start(void)
     voice_audio_enable(!s_p.mute);
     s_lock=xSemaphoreCreateMutex();if(!s_lock)return ESP_ERR_NO_MEM;
     s_commands=xQueueCreate(8,sizeof(command_t));if(!s_commands) return ESP_ERR_NO_MEM;
-    if(xTaskCreatePinnedToCore(controls_task,"user_controls",3072,NULL,2,&s_controls_task,0)!=pdPASS)
+    if(xTaskCreatePinnedToCore(controls_task,"user_controls",4096,NULL,2,&s_controls_task,0)!=pdPASS)
         return ESP_ERR_NO_MEM;
     power_policy_set_wake_task(s_controls_task);
     return ESP_OK;

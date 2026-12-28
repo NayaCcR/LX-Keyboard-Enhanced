@@ -12,7 +12,7 @@
 #define LX_KNOB_TRIGGER_COUNT   5u
 #define LX_KNOB_NAME_BYTES      12u
 #define LX_KNOB_WIRE_BYTES      140u
-#define LX_KNOB_TELEM_BYTES     15u
+#define LX_KNOB_TELEM_BYTES     22u
 
 typedef enum {
     LX_KNOB_TRIG_CW       = 0,
@@ -27,8 +27,19 @@ typedef enum {
     LX_KNOB_ACT_KEY      = 1, /* p0=modifiers, p1=hid_key, p2=pulses(1..4) */
     LX_KNOB_ACT_CONSUMER = 2, /* p0=usage_lo, p1=usage_hi */
     LX_KNOB_ACT_MOUSE    = 3, /* p0=0(wheel)/1(pan)/2(btn), p1=(int8_t)amount_or_mask */
-    LX_KNOB_ACT_BUILTIN  = 4, /* p0=1(val+),2(val-),3(hue+),4(hue-),5(next_mode),6(mute),7(next_preset),8(power_preview) */
+    LX_KNOB_ACT_BUILTIN  = 4, /* p0=1..8(existing), 9(cycle_touch_bar_mode), 10(via_macro: p1=0..15) */
 } lx_knob_action_kind_t;
+
+/* 旋钮自定义按键触发模式（兼容 140 字节线协议 byte[3]）：
+ *   0 = standard       : 常规独立模式（顺/逆/短按/按住旋转各自独立绑定）
+ *   1 = wheel_click    : 轮盘选择 + 按压触发（旋转切换预设 0..3 并推送圆屏名称，短按触发主自定义按键）
+ *   2 = wheel_ccw_fire : 右旋循环选择 + 左旋/按压触发（右旋切预设，左旋或短按直接触发主自定义按键） */
+typedef enum {
+    LX_KNOB_MODE_STANDARD       = 0,
+    LX_KNOB_MODE_WHEEL_CLICK    = 1,
+    LX_KNOB_MODE_WHEEL_CCW_FIRE = 2,
+    LX_KNOB_MODE_COUNT          = 3,
+} lx_knob_trigger_mode_t;
 
 typedef struct {
     uint8_t kind;
@@ -48,7 +59,7 @@ typedef struct {
     uint8_t version;
     uint8_t flags;         /* bit0 = custom_mode_enabled */
     uint8_t active_preset; /* 0..3 */
-    uint8_t reserved;
+    uint8_t trigger_mode;  /* lx_knob_trigger_mode_t: 0=standard, 1=wheel_click, 2=wheel_ccw_fire */
     lx_knob_preset_t presets[LX_KNOB_PRESET_COUNT];
 } lx_knob_config_t;
 
@@ -56,10 +67,12 @@ typedef struct {
     void (*submit_key_report)(const lx_key_report_t *report);
     void (*submit_consumer)(uint16_t usage);
     void (*submit_mouse)(const lx_mouse_sample_t *sample);
+    void (*play_macro)(uint8_t macro_id);
 } lx_knob_callbacks_t;
 
 esp_err_t knob_custom_init(const lx_knob_callbacks_t *cbs);
 void knob_custom_sync_to_knob(void);
+esp_err_t knob_custom_reset_defaults(void);
 
 /* Encode / decode exact 140-byte wire payload for LX_V3_MSG_KNOB_REPLY / KNOB_SET. */
 size_t knob_custom_encode_wire(uint8_t out[LX_KNOB_WIRE_BYTES]);

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
+void wake_word_preload(void);
 esp_err_t wake_word_start(void);
 void wake_word_reset(void);
 void wake_word_suspend(void);

@@ -12,14 +12,15 @@ import {
   SheetHeader,
   SheetTitle,
   Switch,
+  WorkspaceModeCard,
   type SegmentedOption,
 } from "@nayaccr/ui";
-import { CloudDownload, Code2, RotateCcw, Settings2 } from "lucide-react";
+import { CloudDownload, Code2, ExternalLink, Layers, RotateCcw, Settings2 } from "lucide-react";
 import {
   RELEASE_CHANNEL_META,
   useAppPreferences,
 } from "@/components/providers/preferences-provider";
-import { DEFAULT_CHANNEL_REPOS, type ReleaseChannel } from "@/lib/tauri";
+import { DEFAULT_CHANNEL_REPOS, DEFAULT_CHANNEL_WEB_URLS, type ReleaseChannel } from "@/lib/tauri";
 
 const CHANNEL_OPTIONS: ReadonlyArray<SegmentedOption<ReleaseChannel>> = [
   { value: "github", label: "GitHub" },
@@ -36,7 +37,7 @@ export function SettingsSheet() {
     setFirmwareChannel,
     channelRepos,
     updateChannelRepo,
-    resetDefaultGithubRepo,
+    resetDefaultChannelRepo,
     settingsOpen,
     setSettingsOpen,
   } = useAppPreferences();
@@ -58,12 +59,33 @@ export function SettingsSheet() {
         </SheetHeader>
 
         <SheetBody className="space-y-6">
+          {/* 0. NyaStack 0.3 工作区模式（Classic Dock ↔ Deck 多窗口） */}
+          <section className="space-y-2.5 rounded-2xl border border-border/80 bg-muted/20 p-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Layers className="h-4 w-4 text-primary" />
+              <span>工作区布局（NyaStack Deck）</span>
+            </div>
+            <p className="text-xs leading-5 text-muted-foreground">
+              支持切换经典底部工作坞与多窗口分栏 Deck 工作台（可同屏并排调试旋钮圆屏模拟器与灯光/连接页）。
+            </p>
+            <WorkspaceModeCard
+              labels={{
+                title: "多窗口 Deck 工作台",
+                classicStatus: "经典底部 Dock 单页模式",
+                deckStatus: "多窗口 / 分屏自由排布模式",
+                classicBadge: "经典",
+                deckBadge: "DECK",
+              }}
+              onAfterToggle={() => setSettingsOpen(false)}
+            />
+          </section>
+
           {/* 1. 固件下载源配置 */}
           <section className="space-y-3 rounded-2xl border border-border/80 bg-muted/20 p-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <CloudDownload className="h-4 w-4 text-primary" />
-                <span>固件下载源</span>
+                <span>固件下载源与官方仓库</span>
               </div>
               <Badge variant="secondary" className="text-[11px]">
                 {currentMeta.shortLabel}
@@ -86,17 +108,16 @@ export function SettingsSheet() {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-muted-foreground">{currentMeta.label} 仓库路径</span>
-                {firmwareChannel === "github" &&
-                  currentRepo !== DEFAULT_CHANNEL_REPOS.github && (
-                    <button
-                      type="button"
-                      onClick={resetDefaultGithubRepo}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      恢复默认主仓
-                    </button>
-                  )}
+                {currentRepo.trim() !== DEFAULT_CHANNEL_REPOS[firmwareChannel] && (
+                  <button
+                    type="button"
+                    onClick={() => resetDefaultChannelRepo(firmwareChannel)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    恢复默认仓库
+                  </button>
+                )}
               </div>
               <Input
                 value={currentRepo}
@@ -104,10 +125,22 @@ export function SettingsSheet() {
                 placeholder={currentMeta.placeholder}
               />
               <p className="text-[11px] leading-4 text-muted-foreground">
-                {firmwareChannel === "github"
-                  ? "默认指向官方主仓 NayaCcR/LX-Keyboard-Enhanced，支持填入 owner/repo 或完整仓库 URL。"
-                  : `${currentMeta.shortLabel} 镜像渠道已预留；配置好镜像仓库后填入路径即可直接在烧录页拉取发行版。`}
+                默认指向官方三远端同步仓库（{DEFAULT_CHANNEL_REPOS[firmwareChannel]}），支持填入 owner/repo 或完整仓库 URL。
               </p>
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {(["github", "gitee", "cnb"] as const).map((ch) => (
+                  <a
+                    key={ch}
+                    href={DEFAULT_CHANNEL_WEB_URLS[ch]}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/75 bg-background/70 px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                  >
+                    <span>{RELEASE_CHANNEL_META[ch].shortLabel}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                ))}
+              </div>
             </div>
           </section>
 

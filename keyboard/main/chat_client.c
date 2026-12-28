@@ -14,12 +14,14 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
+#include "esp_memory_utils.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "cJSON.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define PACKET_MAX 1536
@@ -40,29 +42,101 @@ typedef struct {
     chat_pcm_reader_t read;void *context;bool (*submit)(void *,const char *);
 } dictation_t;
 static struct { unsigned sessions,tx,rx,errors,overflows,encode_us,decode_us;esp_err_t last;bool active; } s_stats;
+
+/* NVS/SPI-Flash disables MSPI cache and asserts that SP is in internal DRAM.
+ * voice_task runs its 40 KB stack in PSRAM, so bounce rare NVS calls to a
+ * short-lived internal-stack worker whenever called from external RAM. */
+typedef struct {
+    esp_err_t (*fn)(void *);
+    void *arg;
+    esp_err_t rc;
+    SemaphoreHandle_t done;
+} nvs_bounce_t;
+
+static void nvs_bounce_task(void *param)
+{
+    nvs_bounce_t *b = (nvs_bounce_t *)param;
+    b->rc = b->fn(b->arg);
+    xSemaphoreGive(b->done);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t run_nvs_safe(esp_err_t (*fn)(void *), void *arg)
+{
+    int stack_probe = 0;
+    if (esp_ptr_in_dram(&stack_probe)) return fn(arg);
+    nvs_bounce_t b = {.fn = fn, .arg = arg, .rc = ESP_ERR_NO_MEM, .done = xSemaphoreCreateBinary()};
+    if (!b.done) return ESP_ERR_NO_MEM;
+    if (xTaskCreatePinnedToCore(nvs_bounce_task, "chat_nvs", 3072, &b, 5, NULL, 0) == pdPASS) {
+        xSemaphoreTake(b.done, portMAX_DELAY);
+    }
+    vSemaphoreDelete(b.done);
+    return b.rc;
+}
+
+typedef struct { char *uri; char *token; uint8_t *version; bool ok; } profile_ctx_t;
+static esp_err_t profile_inner(void *arg)
+{
+    profile_ctx_t *c = (profile_ctx_t *)arg;
+    c->uri[0] = c->token[0] = 0;
+    c->ok = false;
+    nvs_handle_t h;
+    if (nvs_open("lx_chat", NVS_READONLY, &h) != ESP_OK) return ESP_OK;
+    size_t n = CHAT_URI_CAP;
+    esp_err_t rc = nvs_get_str(h, "uri", c->uri, &n);
+    n = CHAT_TOKEN_CAP;
+    esp_err_t trc = nvs_get_str(h, "token", c->token, &n);
+    uint8_t v = 1;
+    esp_err_t vrc = nvs_get_u8(h, "version", &v);
+    nvs_close(h);
+    if ((vrc != ESP_OK && vrc != ESP_ERR_NVS_NOT_FOUND) || v < 1 || v > 3) return ESP_OK;
+    if (c->version) *c->version = v;
+    if (trc != ESP_OK && trc != ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    c->ok = (rc == ESP_OK && c->uri[0] != 0);
+    return ESP_OK;
+}
 static bool profile(char uri[CHAT_URI_CAP],char token[CHAT_TOKEN_CAP],uint8_t *version)
 {
-    uri[0]=token[0]=0;nvs_handle_t h;
-    if(nvs_open("lx_chat",NVS_READONLY,&h)!=ESP_OK) return false;
-    size_t n=CHAT_URI_CAP;esp_err_t rc=nvs_get_str(h,"uri",uri,&n);n=CHAT_TOKEN_CAP;
-    esp_err_t trc=nvs_get_str(h,"token",token,&n);
-    uint8_t v=1;esp_err_t vrc=nvs_get_u8(h,"version",&v);nvs_close(h);
-    if((vrc!=ESP_OK && vrc!=ESP_ERR_NVS_NOT_FOUND) || v<1 || v>3) return false;
-    if(version) *version=v;
-    if(trc!=ESP_OK && trc!=ESP_ERR_NVS_NOT_FOUND) return false;
-    return rc==ESP_OK && uri[0];
+    profile_ctx_t c = {.uri = uri, .token = token, .version = version, .ok = false};
+    if (run_nvs_safe(profile_inner, &c) != ESP_OK) return false;
+    return c.ok;
 }
 bool chat_configured(void) { char uri[CHAT_URI_CAP],token[CHAT_TOKEN_CAP];bool ok=profile(uri,token,NULL);memset(token,0,sizeof(token));return ok; }
+static esp_err_t cloud_enabled_inner(void *arg)
+{
+    uint8_t *enabled = (uint8_t *)arg;
+    *enabled = 0;
+    nvs_handle_t h;
+    if (nvs_open("lx_chat", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "enabled", enabled);
+        nvs_close(h);
+    }
+    return ESP_OK;
+}
 static bool cloud_enabled(void)
 {
-    nvs_handle_t h;uint8_t enabled=0;
-    if(nvs_open("lx_chat",NVS_READONLY,&h)==ESP_OK) { nvs_get_u8(h,"enabled",&enabled);nvs_close(h); }
-    return enabled==1;
+    uint8_t enabled = 0;
+    (void)run_nvs_safe(cloud_enabled_inner, &enabled);
+    return enabled == 1;
 }
 esp_err_t chat_cloud_enable(bool enabled)
 {
     nvs_handle_t h;esp_err_t rc=nvs_open("lx_chat",NVS_READWRITE,&h);if(rc!=ESP_OK) return rc;
     rc=nvs_set_u8(h,"enabled",enabled?1:0);if(rc==ESP_OK) rc=nvs_commit(h);nvs_close(h);return rc;
+}
+typedef struct { const char *uri; const char *token; unsigned version; } store_ctx_t;
+static esp_err_t store_profile_inner(void *arg)
+{
+    store_ctx_t *c = (store_ctx_t *)arg;
+    nvs_handle_t h;
+    esp_err_t rc = nvs_open("lx_chat", NVS_READWRITE, &h);
+    if (rc != ESP_OK) return rc;
+    rc = nvs_set_str(h, "uri", c->uri);
+    if (rc == ESP_OK) rc = nvs_set_str(h, "token", c->token);
+    if (rc == ESP_OK) rc = nvs_set_u8(h, "version", c->version);
+    if (rc == ESP_OK) rc = nvs_commit(h);
+    nvs_close(h);
+    return rc;
 }
 esp_err_t chat_store_profile(const char *uri,const char *token,unsigned version)
 {
@@ -70,13 +144,8 @@ esp_err_t chat_store_profile(const char *uri,const char *token,unsigned version)
     if(version<1 || version>3 || !uri || !token || strncmp(uri,"wss://",6) || strlen(uri)>=CHAT_URI_CAP || strlen(token)>=CHAT_TOKEN_CAP) return ESP_ERR_INVALID_ARG;
     for(const char *p=uri;*p;p++) if((unsigned char)*p<33 || (unsigned char)*p>126) return ESP_ERR_INVALID_ARG;
     for(const char *p=token;*p;p++) if((unsigned char)*p<33 || (unsigned char)*p>126) return ESP_ERR_INVALID_ARG;
-    nvs_handle_t h;esp_err_t rc=nvs_open("lx_chat",NVS_READWRITE,&h);
-    if(rc!=ESP_OK) return rc;
-    rc=nvs_set_str(h,"uri",uri);
-    if(rc==ESP_OK) rc=nvs_set_str(h,"token",token);
-    if(rc==ESP_OK) rc=nvs_set_u8(h,"version",version);
-    if(rc==ESP_OK) rc=nvs_commit(h);
-    nvs_close(h);return rc;
+    store_ctx_t c = {.uri = uri, .token = token, .version = version};
+    return run_nvs_safe(store_profile_inner, &c);
 }
 esp_err_t chat_setting(uint8_t op,const uint8_t *data,size_t n)
 {
@@ -93,17 +162,29 @@ esp_err_t chat_setting(uint8_t op,const uint8_t *data,size_t n)
     }
     memset(value,0,sizeof(value));return rc;
 }
+static esp_err_t client_id_inner(void *arg)
+{
+    char *uuid = (char *)arg;
+    nvs_handle_t h;
+    esp_err_t rc = nvs_open("lx_chat", NVS_READWRITE, &h);
+    if (rc != ESP_OK) return rc;
+    size_t n = 37;
+    if (nvs_get_str(h, "client", uuid, &n) != ESP_OK || n != 37) {
+        uint8_t b[16];
+        esp_fill_random(b, sizeof(b));
+        b[6] = (b[6] & 15) | 64;
+        b[8] = (b[8] & 63) | 128;
+        snprintf(uuid, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        rc = nvs_set_str(h, "client", uuid);
+        if (rc == ESP_OK) rc = nvs_commit(h);
+    }
+    nvs_close(h);
+    return rc;
+}
 esp_err_t chat_client_id(char uuid[37])
 {
-    nvs_handle_t h;esp_err_t rc=nvs_open("lx_chat",NVS_READWRITE,&h);if(rc!=ESP_OK) return rc;
-    size_t n=37;
-    if(nvs_get_str(h,"client",uuid,&n)!=ESP_OK || n!=37) {
-        uint8_t b[16];esp_fill_random(b,sizeof(b));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
-        snprintf(uuid,37,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-            b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
-        rc=nvs_set_str(h,"client",uuid);if(rc==ESP_OK) rc=nvs_commit(h);
-    }
-    nvs_close(h);return rc;
+    return run_nvs_safe(client_id_inner, uuid);
 }
 static void event(void *arg,esp_event_base_t base,int32_t id,void *value)
 {

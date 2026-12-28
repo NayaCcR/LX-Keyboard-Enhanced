@@ -27,6 +27,8 @@ static item_t s_queue[32],s_latest;
 static int64_t s_key_delivered_us;
 static unsigned s_head,s_count;
 static bool s_resync,s_receiver,s_connected,s_peer_seen,s_reply_hello,s_reply_ack,s_owns_input;
+static volatile bool s_active=true;
+static TaskHandle_t s_task;
 static uint32_t s_sent,s_received,s_full,s_reconnects,s_wire,s_session,s_ack_sequence;
 static volatile unsigned s_connect_phase,s_connect_attempts;
 static volatile int s_connect_error;
@@ -37,6 +39,7 @@ static lx_mouse_queue_t s_mouse;
 static lx_consumer_queue_t s_consumer;
 void wifi_consumer_submit(uint16_t usage)
 {
+    if(!s_active) return;
     portENTER_CRITICAL(&s_lock);lx_consumer_push(&s_consumer,usage);portEXIT_CRITICAL(&s_lock);
 }
 static int64_t s_last_input,s_last_peer;
@@ -59,11 +62,12 @@ bool wifi_input_active(void)
 }
 bool wifi_keys_connected(void)
 {
-    portENTER_CRITICAL(&s_lock);bool ok=s_connected && s_peer_seen;portEXIT_CRITICAL(&s_lock);
+    portENTER_CRITICAL(&s_lock);bool ok=s_active && s_connected && s_peer_seen;portEXIT_CRITICAL(&s_lock);
     return ok;
 }
 void wifi_keys_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us)
 {
+    if(!s_active) return;
     item_t item={*report,sequence,event_us};
     portENTER_CRITICAL(&s_lock);s_latest=item;
     if(s_count<32) s_queue[(s_head+s_count++)%32]=item;
@@ -72,6 +76,7 @@ void wifi_keys_submit(const lx_key_report_t *report,uint32_t sequence,int64_t ev
 }
 void wifi_mouse_submit(const lx_mouse_sample_t *sample)
 {
+    if(!s_active) return;
     portENTER_CRITICAL(&s_lock);lx_mouse_queue_push(&s_mouse,sample);portEXIT_CRITICAL(&s_lock);
 }
 bool wifi_keys_text_room(bool *pending)
@@ -189,8 +194,13 @@ static int connect_peer(uint32_t address)
     struct sockaddr_in peer={.sin_family=AF_INET,.sin_port=htons(INPUT_PORT),.sin_addr={.s_addr=address}};
     int result=connect(fd,(struct sockaddr*)&peer,sizeof(peer));
     if(result<0 && errno==EINPROGRESS) {
-        fd_set writable;FD_ZERO(&writable);FD_SET(fd,&writable);struct timeval timeout={.tv_sec=4};
-        result=select(fd+1,NULL,&writable,NULL,&timeout);
+        int64_t end=esp_timer_get_time()+4000000;
+        result=0;
+        while(s_active && esp_timer_get_time()<end) {
+            fd_set writable;FD_ZERO(&writable);FD_SET(fd,&writable);struct timeval timeout={.tv_usec=50000};
+            result=select(fd+1,NULL,&writable,NULL,&timeout);
+            if(result!=0) break;
+        }
         if(result>0) { int error=0;socklen_t size=sizeof(error);result=getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size);s_connect_error=result<0?errno:error;result=result==0 && !error?0:-1; }
         else { s_connect_error=result==0?ETIMEDOUT:errno;result=-1; }
     }
@@ -202,27 +212,29 @@ static void sender_task(void *arg)
 {
     (void)arg;
     while(1) {
+        if(!s_active) { vTaskDelay(pdMS_TO_TICKS(30));continue; }
         s_connect_phase=0;
         if(!network_ready()) { vTaskDelay(pdMS_TO_TICKS(100));continue; }
         s_connect_phase=1;
         network_set_discovered_receiver(network_find_receiver());
+        if(!s_active) continue;
         s_connect_phase=2;
         uint32_t address=network_peer_address();
-        if(!network_ready() || !address) { vTaskDelay(pdMS_TO_TICKS(1000));continue; }
+        if(!network_ready() || !address || !s_active) { vTaskDelay(pdMS_TO_TICKS(250));continue; }
         s_connect_phase=3;s_connect_attempts++;
-        int fd=connect_peer(address);if(fd<0) { vTaskDelay(pdMS_TO_TICKS(1000));continue; }
-        if(!link_auth_socket(fd,false)) { s_auth_failures++;close(fd);vTaskDelay(pdMS_TO_TICKS(1000));continue; }
+        int fd=connect_peer(address);if(fd<0) { vTaskDelay(pdMS_TO_TICKS(250));continue; }
+        if(!s_active || !link_auth_socket(fd,false)) { if(s_active) s_auth_failures++;close(fd);vTaskDelay(pdMS_TO_TICKS(250));continue; }
         s_connect_phase=4;
         lx_stream_t stream={0};s_peer_seen=false;s_reconnects++;
         bool good=send_packet(fd,LX_MSG_HELLO,++s_wire,"keyboard",8);
         int64_t handshake=esp_timer_get_time()+1000000;
-        while(good && !s_peer_seen && esp_timer_get_time()<handshake) { good=read_packets(fd,&stream);vTaskDelay(1); }
-        good=good && s_peer_seen;s_connected=good;
+        while(good && s_active && !s_peer_seen && esp_timer_get_time()<handshake) { good=read_packets(fd,&stream);vTaskDelay(1); }
+        good=good && s_active && s_peer_seen;s_connected=good;
         s_connect_phase=5;
         portENTER_CRITICAL(&s_lock);s_head=0;s_count=0;s_resync=false;lx_mouse_queue_resync(&s_mouse);lx_consumer_resync(&s_consumer);portEXIT_CRITICAL(&s_lock);
         int64_t last=0,mouse_next=0;
         lx_key_report_t delivered={0};
-        while(good && network_ready() && address==network_peer_address()) {
+        while(good && s_active && network_ready() && address==network_peer_address()) {
             good=read_packets(fd,&stream);if(!good) break;
             /* Drain queued ACKs before judging liveness. TCP retransmission or
              * bounded send-buffer waits can exceed the old 500 ms ACK grace.
@@ -265,11 +277,12 @@ static void sender_task(void *arg)
             }
             vTaskDelay(1);
         }
-        printf("LX_WIFI_RECONNECT good=%u ready=%u peer_age_ms=%lld\n",good,network_ready(),(esp_timer_get_time()-s_last_peer)/1000);
+        if(!s_active && good) (void)send_packet(fd,LX_MSG_RELEASE,++s_wire,NULL,0);
+        printf("LX_WIFI_RECONNECT good=%u active=%u ready=%u peer_age_ms=%lld\n",good,(unsigned)s_active,network_ready(),(esp_timer_get_time()-s_last_peer)/1000);
         link_control_drop(LX_CONTROL_WIFI);
-        shutdown(fd,SHUT_RDWR);close(fd);s_connected=false;
+        shutdown(fd,SHUT_RDWR);close(fd);s_connected=false;s_peer_seen=false;
         portENTER_CRITICAL(&s_lock);s_head=0;s_count=0;lx_mouse_queue_resync(&s_mouse);lx_consumer_resync(&s_consumer);portEXIT_CRITICAL(&s_lock);
-        vTaskDelay(pdMS_TO_TICKS(250));
+        if(s_active) vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 static void receiver_task(void *arg)
@@ -304,9 +317,32 @@ static void receiver_task(void *arg)
 }
 esp_err_t wifi_keys_start(bool receiver)
 {
-    s_receiver=receiver;s_session=esp_random();network_auto_retry(true);ESP_ERROR_CHECK(network_start(true));
+    if(s_task) { s_active=true;return ESP_OK; }
+    s_receiver=receiver;s_session=esp_random();s_active=true;network_auto_retry(true);ESP_ERROR_CHECK(network_start(true));
     if(receiver) ESP_ERROR_CHECK(network_discovery_start());
-    return xTaskCreatePinnedToCore(receiver?receiver_task:sender_task,"wifi_keys",6144,NULL,9,NULL,1)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;
+    return xTaskCreatePinnedToCore(receiver?receiver_task:sender_task,"wifi_keys",6144,NULL,9,&s_task,1)==pdPASS?ESP_OK:ESP_ERR_NO_MEM;
+}
+void wifi_keys_set_active(bool active)
+{
+    if(active) {
+        if(!s_task) { (void)wifi_keys_start(false); return; }
+        portENTER_CRITICAL(&s_lock);
+        s_head=0;s_count=0;s_latest=(item_t){0};s_resync=false;
+        lx_mouse_queue_resync(&s_mouse);
+        lx_consumer_resync(&s_consumer);
+        s_active=true;
+        portEXIT_CRITICAL(&s_lock);
+        network_set_join_enabled(true);
+        return;
+    }
+    if(!s_active) return;
+    s_active=false;
+    for(unsigned i=0;i<30 && s_connected;i++) vTaskDelay(pdMS_TO_TICKS(2));
+    portENTER_CRITICAL(&s_lock);
+    s_head=0;s_count=0;s_latest=(item_t){0};s_resync=false;
+    lx_mouse_queue_resync(&s_mouse);
+    lx_consumer_resync(&s_consumer);
+    portEXIT_CRITICAL(&s_lock);
 }
 void wifi_keys_stats(void)
 {

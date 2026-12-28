@@ -8,20 +8,25 @@
 #include "esp_timer.h"
 
 static const esp_wn_iface_t *s_wn;
+static srmodel_list_t *s_models;
 static model_iface_data_t *s_model;
 static int16_t *s_buffer;
 static unsigned s_chunk,s_used,s_frames,s_detected,s_max_us;
 static unsigned s_reset_max_us,s_reset_errors;
 static char s_name[64];
 bool wake_word_ready(void) { return s_buffer && s_model; }
+void wake_word_preload(void)
+{
+    /* Map the model flash partition while running on an internal DRAM stack. */
+    if(!s_models) s_models=esp_srmodel_init("model");
+}
 esp_err_t wake_word_start(void)
 {
-    static srmodel_list_t *models;
     if(wake_word_ready()) return ESP_OK;
-    if(!models) models=esp_srmodel_init("model");
-    if(!models) return ESP_ERR_NOT_FOUND;
+    if(!s_models) s_models=esp_srmodel_init("model");
+    if(!s_models) return ESP_ERR_NOT_FOUND;
     if(!s_wn) {
-        char *name=esp_srmodel_filter(models,ESP_WN_PREFIX,"nihaoxiaozhi");
+        char *name=esp_srmodel_filter(s_models,ESP_WN_PREFIX,"nihaoxiaozhi");
         if(!name) return ESP_ERR_NOT_FOUND;
         s_wn=esp_wn_handle_from_name(name);if(!s_wn) return ESP_ERR_NOT_SUPPORTED;
         snprintf(s_name,sizeof(s_name),"%s",name);

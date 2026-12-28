@@ -24,8 +24,12 @@ def package(out, keyboard_variant='standard', flavor='modded'):
     manifest={'version':(ROOT/'VERSION').read_text().strip(),'flavor':flavor,'keyboard_variant':keyboard_variant,
               'git_revision':git_rev,'idf':'5.5.6','flash_mhz':80,'purpose':'factory installation; erases configuration',
               'tool':'esptool '+esptool.__version__,'boards':{}}
+    is_pure=keyboard_variant in ('pure','no-voice')
     for board,name in APPS.items():
-        build=ROOT/board/('build-no-voice' if board=='keyboard' and keyboard_variant=='no-voice' else 'build')
+        if board=='keyboard' and is_pure:
+            build=ROOT/board/('build-pure' if (ROOT/board/'build-pure').is_dir() else 'build-no-voice')
+        else:
+            build=ROOT/board/'build'
         meta=json.loads((build/'project_description.json').read_text(encoding='utf8'))
         assert meta['git_revision']=='v5.5.6' and meta['target']=='esp32s3',board
         config=json.loads((build/'flasher_args.json').read_text(encoding='utf8'))
@@ -33,7 +37,7 @@ def package(out, keyboard_variant='standard', flavor='modded'):
         assert config['flash_settings']=={'flash_mode':'dio','flash_size':size,'flash_freq':'80m'},board
         segments=[]
         for offset,relative in sorted(config['flash_files'].items(),key=lambda p:int(p[0],0)):
-            if board=='keyboard' and keyboard_variant=='no-voice' and relative=='srmodels/srmodels.bin':
+            if board=='keyboard' and is_pure and relative=='srmodels/srmodels.bin':
                 continue
             path=(build/relative).resolve()
             assert path.is_relative_to(build.resolve()) and path.is_file()
@@ -44,7 +48,7 @@ def package(out, keyboard_variant='standard', flavor='modded'):
         assert app[0x20+48:0x20+80].split(b'\0')[0].decode()==name,board
         assert app[0x20+112:0x20+144].split(b'\0')[0]==b'v5.5.6',board
         assert app[3]&15==15,board
-        suffix=f'-{flavor}-no-voice-{git_rev}' if (board=='keyboard' and keyboard_variant=='no-voice') else f'-{flavor}-{git_rev}'
+        suffix=f'-pure-{git_rev}' if (board=='keyboard' and is_pure) else f'-{flavor}-{git_rev}'
         binary=out/f'{board}{suffix}-factory.bin'
         cmd=[sys.executable,'-m','esptool','--chip','esp32s3','merge_bin','-o',str(binary),
              '--flash_mode','dio','--flash_freq','80m','--flash_size',size]
@@ -90,7 +94,7 @@ def package(out, keyboard_variant='standard', flavor='modded'):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',type=Path,required=True,help='New output directory; ZIP written alongside it')
-    parser.add_argument('--keyboard-variant',choices=('standard','no-voice'),default='standard',help='Keyboard firmware variant to package')
-    parser.add_argument('--flavor',choices=('original','modded'),default='modded',help='Hardware/branch flavor label in artifact names')
+    parser.add_argument('--keyboard-variant',choices=('standard','nova','pure','no-voice'),default='nova',help='Keyboard edition to package (nova/standard or pure/no-voice)')
+    parser.add_argument('--flavor',choices=('original','origin','modded','nova','pure'),default='nova',help='Hardware/edition flavor label in artifact names')
     args=parser.parse_args()
     package(args.output.resolve(),keyboard_variant=args.keyboard_variant,flavor=args.flavor)

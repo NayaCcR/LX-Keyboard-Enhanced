@@ -1,0 +1,4 @@
+# Layered after sdkconfig.defaults for the Pure (voice-free, zero-reboot hot-switch) edition.
+CONFIG_LX_VOICE_ENABLED=n
+CONFIG_LX_EDITION_PURE=y
+CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=n

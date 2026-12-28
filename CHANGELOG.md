@@ -1,5 +1,61 @@
 # 发布说明
 
+## v1.1.0 · ModdedVersion (Nova / Pure)
+
+2026-12-28：完成魔改版 `v1.1.0` 全链路升级——推出 `Nova`（全功能语音）与 `Pure`（无语音五模零重启热切）双风味固件、16 MB 无损 A/B 双槽无线 OTA、内置局域网 Web/MQTT 通知与音律直连、VIA v11 + 上位机 80 键 4 层可视化改键、空格触摸条横滑手势、旋钮 Phase B 1:1 圆屏镜像/物理通知中心/FOC 番茄钟/SNTP 网络时钟与离座低功耗，以及同步 NyaStack 0.3.0 Deck 多窗口与三渠道防呆烧录的桌面端上位机。
+
+### 通用与上位机 (Desktop / Common)
+
+- **NyaStack 0.3.0 与界面体验重构**：
+  - 接入 `@nayaccr/ui@0.3.0`（`FloatingPanel` 弹层防裁切 Portal 与「经典底部工作坞 ↔ 多窗口 Deck 工作台」切换）。
+  - 修复高数量项底部 Dock 在 WebView2 下的 `50vw` 截断与 5 列双行过窄问题；重构贴底毛玻璃页脚（左侧 GitHub 仓库链接，右侧逐行展示上位机版本及实时已连接硬件），Dock 滚动遇页脚自动平滑抬升。
+- **三渠道防呆固件烧录与无线 OTA 升级**：
+  - 官方固件下载源默认补齐 **GitHub / Gitee / CNB** 三仓库；CNB 渠道切换公开免登录 `application/vnd.cnb.web+json` 接口并自动剔除 Gitee 自动生成的源码归档。
+  - 切换目标硬件端（主键盘 / 旋钮 / 接收器 / 磁吸小键盘 P4 / C6）时，远端发行版自动执行**按硬件防呆过滤**，仅展示兼容当前硬件的固件包；发行说明支持安全 Markdown 渲染及「**仅看当前硬件 / 完整说明**」分节查看。
+  - 新增无线 OTA 升级卡片（局域网 Wi-Fi `POST /api/ota` 流式秒刷 + BLE / USB CDC `LX v3 0x6C/0x6D` 224 B 幂等重传兜底）。
+- **1:1 虚拟旋钮圆屏镜像与离线交互模拟器**：
+  - 在「智能旋钮」页 1:1 复刻 GC9A01 240×240 圆屏、50 颗 RGB 外环与可拖拽 CNC 滚花转盘，支持「交互模拟器（离线调试） ↔ 实物双向镜像（90 ms 同步）」无缝切换，并反向驱动旋钮翻页、番茄钟与通知卡推送。
+- **全键盘改键、配置备份与自动化联动**：
+  - 新增「可视化改键」页：1:1 80 键 4 层实时改键、16 组文本宏、自定义双键与触摸条横滑手势配置；同步修复标准 VIA V3 键位定义（[lx_keyboard_via.json](docs/via/lx_keyboard_via.json)）。
+  - 新增配置一键 JSON 导入/导出与固件分模块恢复出厂（自动排除密码/配对密钥/AI Token/校准参数）；新增「局域网 Wi-Fi 直连」25 Hz 音乐律动通道（UDP `39572`）与「前台应用自动切换旋钮预设」监控。
+  - `LX v3` 协议扩展至 `0x52..0x6D`（详见 [LX_V3.md](keyboard/components/protocol/LX_V3.md)），覆盖旋钮镜像、诊断日志、手速热力图、防抖/NKRO、改键/宏、触摸条、分模块重置、Wi-Fi/MQTT 配置与无线 OTA。
+
+### 主键盘 (Keyboard)
+
+- **双风味体系（`Nova` / `Pure`）与五模零重启热切换**：
+  - 新增 `Pure` 纯净极速版编译目标（`--edition pure`，移除语音/模型释放约 `170 KB` 片内 RAM 与 `1.85 MB` Flash），采用常驻 `TinyUSB Device` 实现 `USB ↔ BLE ↔ Wi-Fi ↔ ESP-NOW ↔ SLE` 五模零重启热切（`CAP_HOT_SWITCH`，切换时 USB CDC 永不断连）；支持 `Fn+1..5` 五模直切与 `Fn+Q/W/E` 零重启 BLE 三主机秒切。
+  - `Nova` 全功能语音版完成片内 SRAM 深度治理（`voice_capture` 40 KB 栈与 `keypad_link` 3 KB 栈迁至 PSRAM、唤醒词预加载与 Wi-Fi 缓冲优化），支持 BLE 7.5 ms + Wi-Fi + HTTP/WS + 语音并发稳定运行；新增 `power off` / `shutdown` 串口远程安全关机命令。
+- **16 MB 无损 A/B 双槽分区表与无线 OTA 引擎**：
+  - [partitions.csv](keyboard/partitions.csv) 原位保留 `otadata / ota_0 (6 MB) / nvs / model`，无损新增 `ota_1 (6 MB)`、`coredump (64 KB)` 与 `storage (2.81 MB SPIFFS)`，启用启动回滚自检（`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`）且向下兼容未刷分区表的旧机。
+  - 新增 `ota_mgr.c`（SHA-256 校验、ESP32-S3 镜像头核验与双槽无缝切换），已在 Nova 实机完成 `ota_0 ↔ ota_1` 往返压测。
+- **内置局域网 Web / WebSocket / mDNS / MQTT 通知引擎**：
+  - 新增 `net_services.c`：提供轻量 `lx-keyboard.local` mDNS 应答、gzip 内嵌单文件轻网页控制台（遥控、80 键 4 层改键、16 组宏、通知测试台、环形日志与网页 OTA）、`/ws` 双向推送、UDP `39572` 低延迟音律/系统状态直连与可选 `esp-mqtt`（支持 Home Assistant 自动发现、4 种非阻塞叠加 RGB 通知光波与旋钮联动）。
+- **高玩输入、交互灯效与触摸条手势**：
+  - 新增非对称极速防抖（Eager-Press + Defer-Release）与 USB 真 NKRO（Report ID 4）、内置 VIA v11 协议（Raw HID `0xFF60:0x61`）及 80 键 4 层键位表与 16 组宏。
+  - 新增 4 种交互式打字特效灯（模式 15 按键余晖、16 物理 2D 涟漪、17 十字激光、18 糖果霓虹余晖）、PSRAM 环形诊断日志、80 键敲击热力图与实时 WPM 统计。
+  - 空格下方 6 格电容触摸条落地 `123 ↔ 456` 横滑手势引擎（支持水平滚轮 / 系统音量 / 背光亮度），并修复 NVS 恢复 `knob_rf` 时的启动竞态问题。
+
+### 多媒体旋钮 (Knob)
+
+- **1:1 实时圆屏镜像与远程控制协议**：
+  - 扩展 `0x13` 遥测至 18 字节（`LX v3 0x53` 22 字节）上报页面 ID、焦点项、子状态、旋钮电量、UI 标志位与番茄钟倒计时；新增 `0x50 op=10..13` 支持上位机反向导航、番茄钟控制与通知卡推送/消除。
+- **旋钮物理通知中心（`0x89 HOST_MSG_NOTIFY_CARD`）**：
+  - 同步接收主键盘 HTTP / WebSocket / MQTT 与上位机推送的通知卡片（支持有线 UART 与离座 `ESP-NOW`），圆屏全局弹出主题色倒计时光环 + 图标分类 + 标题/正文 + FOC 震动脉冲，短按旋钮一键关闭。
+- **桌面原生小应用（FOC 番茄钟 + SNTP 网络时钟）**：
+  - 新增 `UI_SCR_POMODORO`：旋转 1~60 分钟机械棘轮设定，短按开始/暂停，长按后台运行（顶部状态胶囊常驻），到点触发 FOC 三连脉冲并上报 `0x14` 联动主键盘翠绿光波。
+  - 新增 `UI_SCR_CLOCK` + `0x8A`：复用主键盘 SNTP 自动校时与 5 秒定时同步，支持「数字 60s 光弧时钟 ↔ 桌搭双电量与敲击数 HUD」旋转切换。
+- **菜单补齐、离座无线快捷键与低功耗省电**：
+  - 「连接」页补齐 7 项（`USB / BLE #1~#3 / Wi-Fi / ESP-NOW / SLE`），「灯光」页补齐 7 项（含模式 `15~18` 交互打字灯效），新增全局顶部 `RF + 电量%` 状态胶囊。
+  - 打通离座反向 `ESP-NOW` 自定义快捷键（3 种触发模式 + `BOARD_PWR_HOLD_DIAL_AND_CUSTOM` 供电策略 + `op=11` MQTT 智能家居 16 通道控制）；离座电池模式新增 **30 s 半暗护眼 → 60 s GC9A01 息屏 + FOC 刹车释放省电**（旋转/按压/来信瞬醒）。
+
+### 无线接收器 (Receiver)
+
+- 同步升级共享协议与输入组件（`keyboard/components` 与 `receiver/components` 保持逐字节一致），更新版本号标识至 `v1.1.0`；既有接收器基本功能无破坏性变更，可继续兼容使用。
+
+### 磁吸小键盘 (Keypad)
+
+- 本次 `v1.1.0` 磁吸小键盘（ESP32-P4 主控与 ESP32-C6 协处理器）固件无改动，无需重刷，继续完整兼容 `v1.0.5_patch1` 固件。
+
 ## v1.0.5_patch1 · ModdedVersion
 
 2026-12-17：桌面端新增磁吸小键盘和电机旋钮配置页，固件烧录工具也已支持小键盘的两颗芯片。

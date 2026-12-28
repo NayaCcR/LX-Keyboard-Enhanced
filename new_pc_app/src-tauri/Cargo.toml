@@ -1,13 +1,13 @@
 [package]
 name = "lx-keyboard-desktop"
-version = "1.0.5-patch1"
+version = "1.1.0"
 description = "LX Keyboard Desktop Configurator & Firmware Flasher"
 authors = ["LX Keyboard"]
 edition = "2021"
 
 [lib]
 name = "lx_keyboard_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -41,8 +41,12 @@ windows = { version = "0.62", features = [
   "Win32_System_Variant",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 codegen-units = 1

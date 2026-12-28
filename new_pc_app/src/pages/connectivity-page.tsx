@@ -30,11 +30,13 @@ import {
 } from "lucide-react";
 import { useDeviceConnection } from "@/components/providers/device-provider";
 import { useAppPreferences } from "@/components/providers/preferences-provider";
+import { WifiNotifySection } from "@/components/connectivity/wifi-notify-section";
 import { bleStatusQueryKey, bleStatusQueryOptions } from "@/lib/queries";
 import {
   BLE_POWER_MODE_OPTIONS,
   INPUT_TRANSPORT_OPTIONS,
   USB_POLICY_AUTO,
+  USB_POLICY_CDC_ONLY,
   USB_POLICY_HID_CDC,
   USB_POLICY_HOST,
   USB_POLICY_OPTIONS,
@@ -48,8 +50,9 @@ function utf8ByteLength(str: string): number {
   return new TextEncoder().encode(str).length;
 }
 
-function defaultPolicyForInput(inputMode: number): number {
-  return inputMode === 0 ? USB_POLICY_HID_CDC : USB_POLICY_AUTO;
+function defaultPolicyForInput(inputMode: number, pureHotSwitch: boolean): number {
+  if (inputMode === 0) return USB_POLICY_HID_CDC;
+  return pureHotSwitch ? USB_POLICY_CDC_ONLY : USB_POLICY_AUTO;
 }
 
 export function ConnectivityPage() {
@@ -67,10 +70,11 @@ export function ConnectivityPage() {
 
   const status = overview?.status;
   const v3Ready = Boolean(desktopReady && resolvedTarget && overview?.v3Supported);
+  const isPureHotSwitch = Boolean(capabilities.hotSwitch);
 
   const [draftInput, setDraftInput] = useState<number>(status?.activeInput ?? 0);
   const [draftUsbPolicy, setDraftUsbPolicy] = useState<number>(
-    status?.activeUsbPolicy ?? defaultPolicyForInput(status?.activeInput ?? 0)
+    status?.activeUsbPolicy ?? defaultPolicyForInput(status?.activeInput ?? 0, isPureHotSwitch)
   );
   const [rebootBanner, setRebootBanner] = useState<string | null>(null);
 
@@ -81,20 +85,24 @@ export function ConnectivityPage() {
     }
   }, [status?.activeInput, status?.activeUsbPolicy]);
 
-  // 普通模式下：选择输入模式自动匹配推荐 USB 策略（有线 -> HID+CDC，无线 -> AUTO 自动检测）
-  // 开发者模式下：从有线切无线默认选 AUTO，无线之间切换保留开发者当前选的无线 USB 策略
+  // 普通模式下：选择输入模式自动匹配推荐 USB 策略（有线 -> HID+CDC，Pure 无线 -> 常驻 CDC，Nova/Origin 无线 -> AUTO）
+  // 开发者模式下：Pure 仅支持常驻 TinyUSB Device；其余版本无线之间切换保留开发者当前选的无线 USB 策略
   const handleSelectInput = (nextInput: number) => {
     setDraftInput(nextInput);
     if (nextInput === 0) {
       setDraftUsbPolicy(USB_POLICY_HID_CDC);
+    } else if (isPureHotSwitch) {
+      setDraftUsbPolicy(USB_POLICY_CDC_ONLY);
     } else if (!developerMode || draftUsbPolicy === USB_POLICY_HID_CDC) {
       setDraftUsbPolicy(USB_POLICY_AUTO);
     }
   };
 
   const targetPolicyToApply = developerMode
-    ? draftUsbPolicy
-    : defaultPolicyForInput(draftInput);
+    ? isPureHotSwitch && draftInput !== 0 && draftUsbPolicy === USB_POLICY_HOST
+      ? USB_POLICY_CDC_ONLY
+      : draftUsbPolicy
+    : defaultPolicyForInput(draftInput, isPureHotSwitch);
 
   const modeDirty =
     Boolean(status) &&
@@ -123,12 +131,29 @@ export function ConnectivityPage() {
           });
         }, 1600);
       } else {
-        await refreshRuntimeSnapshot();
-        toast({
-          title: "连接模式已生效",
-          description: res.message,
-          variant: "success",
-        });
+        const bleLinkClosing = resolvedTarget?.transport === "ble" && res.targetInput !== 1;
+        if (bleLinkClosing) {
+          toast({
+            title: isPureHotSwitch ? "已零重启秒切连接模式" : "连接模式已生效",
+            description: "键盘已离开蓝牙模式，当前蓝牙管理链路将自动断开；如插有 USB 数据线将自动切至 USB CDC。",
+            variant: "success",
+          });
+          window.setTimeout(() => {
+            void rescanTargets();
+          }, 500);
+        } else {
+          await refreshRuntimeSnapshot();
+          if (bleEnabled) {
+            void bleQuery.refetch();
+          }
+          toast({
+            title: isPureHotSwitch ? "已零重启秒切连接模式" : "连接模式已生效",
+            description: isPureHotSwitch
+              ? "TinyUSB CDC 保持不断线，目标传输链路已即时激活。"
+              : res.message,
+            variant: "success",
+          });
+        }
       }
     },
     onError: (err) => {
@@ -212,6 +237,19 @@ export function ConnectivityPage() {
   // 当前 USB CDC 与 H1 外接鼠标的自动路由说明
   const usbAndMouseRoutingSummary = useMemo(() => {
     if (!status) return null;
+    if (isPureHotSwitch) {
+      if (status.activeInput === 0) {
+        return {
+          badge: "Pure · 零重启热切（有线）",
+          detail:
+            "常驻 TinyUSB Device（HID + CDC），在 USB / BLE / Wi-Fi / ESP-NOW / SLE 间任意切换均无需重启且不断开 USB 串口；H1 外接鼠标通过内置 USB Hub 直连插线电脑。",
+        };
+      }
+      return {
+        badge: "Pure · 零重启热切（常驻 CDC）",
+        detail: `当前正使用【${status.activeInputLabel}】无线输出，USB HID 已静默隔离，USB CDC 调参口持续在线不掉线；可零重启秒切回有线或其它无线模式（H1 鼠标插电脑时仍经内置 Hub 直连）。`,
+      };
+    }
     if (status.activeInput === 0) {
       return {
         badge: "有线直连",
@@ -239,7 +277,7 @@ export function ConnectivityPage() {
         status.usbHostMouseConnected ? "（已识别外接鼠标）" : "（等待外接鼠标接入）"
       }。插入电脑 USB 时自动优先恢复 CDC 与内置 Hub 直连。`,
     };
-  }, [status]);
+  }, [isPureHotSwitch, status]);
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6">
@@ -319,7 +357,9 @@ export function ConnectivityPage() {
                 </div>
               </div>
               <CardDescription>
-                选择键盘的目标连接方式；USB 配置口与 H1 外接鼠标通路将按插线状态自动协同切换。
+                {isPureHotSwitch
+                  ? "Pure 版常驻 TinyUSB Device，五模之间一键零重启秒切，USB 串口与上位机保持在线不断连。"
+                  : "选择键盘的目标连接方式；USB 配置口与 H1 外接鼠标通路将按插线状态自动协同切换。"}
               </CardDescription>
             </CardHeader>
 
@@ -367,6 +407,7 @@ export function ConnectivityPage() {
                     </span>
                   </div>
                   {!developerMode &&
+                    !isPureHotSwitch &&
                     status.activeInput !== 0 &&
                     status.activeUsbPolicy !== USB_POLICY_AUTO && (
                       <Button
@@ -403,28 +444,35 @@ export function ConnectivityPage() {
                       draftInput === 0 ? pol.value === 0 : pol.value !== 0
                     ).map((pol) => {
                       const selected = draftUsbPolicy === pol.value;
+                      const pureUnsupportedHost = isPureHotSwitch && pol.value === USB_POLICY_HOST;
                       return (
                         <button
                           key={pol.value}
                           type="button"
-                          disabled={modeMutation.isPending}
+                          disabled={modeMutation.isPending || pureUnsupportedHost}
                           onClick={() => setDraftUsbPolicy(pol.value)}
                           className={`flex flex-col justify-between rounded-xl border p-3 text-left transition-colors ${
                             selected
                               ? "border-primary bg-background shadow-sm"
                               : "border-border/75 bg-background/60 hover:bg-background/90"
-                          }`}
+                          } ${pureUnsupportedHost ? "cursor-not-allowed opacity-45" : ""}`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold">{pol.shortLabel}</span>
-                            {status.activeUsbPolicy === pol.value && (
+                            {pureUnsupportedHost ? (
+                              <Badge variant="outline" className="text-[10px]">
+                                Pure 不启用 Host
+                              </Badge>
+                            ) : status.activeUsbPolicy === pol.value ? (
                               <Badge variant="success" className="text-[10px]">
                                 当前生效
                               </Badge>
-                            )}
+                            ) : null}
                           </div>
                           <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                            {pol.description}
+                            {pureUnsupportedHost
+                              ? "Pure 版为保障五模零重启热切，固定常驻 TinyUSB Device（USB CDC + Hub），不切入 USB Host。"
+                              : pol.description}
                           </p>
                         </button>
                       );
@@ -469,7 +517,11 @@ export function ConnectivityPage() {
                     disabled={!modeDirty || modeMutation.isPending}
                     onClick={() => modeMutation.mutate(undefined)}
                   >
-                    {modeMutation.isPending ? "正在切换模式…" : "应用连接模式"}
+                    {modeMutation.isPending
+                      ? "正在切换模式…"
+                      : isPureHotSwitch
+                        ? "零重启切换模式"
+                        : "应用连接模式"}
                   </Button>
                 </div>
               </div>
@@ -762,6 +814,12 @@ export function ConnectivityPage() {
               </CardContent>
             </Card>
           )}
+
+          {/* Wi-Fi 状态与无线配网 + 局域网 Web / MQTT 通知联动 */}
+          <WifiNotifySection
+            target={resolvedTarget}
+            enabled={Boolean(v3Ready && capabilities.wifiNet)}
+          />
         </>
       )}
 

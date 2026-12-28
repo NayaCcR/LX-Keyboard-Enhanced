@@ -25,6 +25,7 @@ typedef struct { uint32_t sequence; int64_t event_us,sent_us,done_us; } trace_t;
 static trace_t *s_trace;
 static unsigned s_trace_count;
 static bool s_receiver;
+static volatile bool s_active=true;
 static int64_t s_last_input;
 static int64_t s_last_ack_us;
 static uint8_t s_peer_storage[6];
@@ -47,7 +48,7 @@ bool radio_input_active(void)
 }
 bool radio_keys_connected(void)
 {
-    portENTER_CRITICAL(&s_lock);int64_t ack_us=s_last_ack_us;portEXIT_CRITICAL(&s_lock);
+    portENTER_CRITICAL(&s_lock);int64_t ack_us=s_active?s_last_ack_us:0;portEXIT_CRITICAL(&s_lock);
     return ack_us && esp_timer_get_time()-ack_us<2000000;
 }
 static item_t s_queue[32],s_latest;
@@ -67,6 +68,7 @@ static lx_mouse_queue_t s_mouse;
 static lx_consumer_queue_t s_consumer;
 void radio_consumer_submit(uint16_t usage)
 {
+    if(!s_active) return;
     portENTER_CRITICAL(&s_lock);lx_consumer_push(&s_consumer,usage);portEXIT_CRITICAL(&s_lock);
     if(s_task) xTaskNotifyGive(s_task);
 }
@@ -79,7 +81,9 @@ void radio_keys_pause(unsigned milliseconds)
     portENTER_CRITICAL(&s_lock);s_pause_until=esp_timer_get_time()+milliseconds*1000LL;s_resync=true;portEXIT_CRITICAL(&s_lock);
 }
 static void (*s_stats_handler)(const uint8_t values[3]);
+static void (*s_aux_rx_cb)(const uint8_t src_mac[6], const uint8_t *data, int length);
 void radio_set_stats_handler(void (*handler)(const uint8_t values[3])) { s_stats_handler=handler; }
+void radio_keys_set_aux_rx_cb(void (*cb)(const uint8_t src_mac[6], const uint8_t *data, int length)) { s_aux_rx_cb=cb; }
 void radio_host_stats(const uint8_t values[3])
 {
     portENTER_CRITICAL(&s_lock);memcpy(s_host_stats,values,3);s_have_stats=true;portEXIT_CRITICAL(&s_lock);
@@ -107,7 +111,13 @@ static esp_err_t wire_send(const uint8_t *bytes,size_t length)
 
 static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int length)
 {
-    if(memcmp(info->src_addr,s_peer,6)) return;
+    if(s_aux_rx_cb && info && info->src_addr && data && length>=14 &&
+       data[0]=='L' && data[1]=='X' && data[2]=='E' && data[3]==0x02) {
+        s_aux_rx_cb(info->src_addr,data,length);
+        return;
+    }
+    if(!s_receiver && !s_active) return;
+    if(!s_peer || memcmp(info->src_addr,s_peer,6)) return;
     if(s_receiver && wifi_input_active()) return;
     lx_packet_t p;
     if(!lx_packet_decode(data,length,&p)) return;
@@ -139,11 +149,13 @@ static void receive(const esp_now_recv_info_t *info,const uint8_t *data,int leng
 }
 void radio_mouse_submit(const lx_mouse_sample_t *sample)
 {
+    if(!s_active) return;
     portENTER_CRITICAL(&s_lock);lx_mouse_queue_push(&s_mouse,sample);portEXIT_CRITICAL(&s_lock);
     if(s_task) xTaskNotifyGive(s_task);
 }
 void radio_keys_submit(const lx_key_report_t *report,uint32_t sequence,int64_t event_us)
 {
+    if(!s_active) return;
     item_t item={.report=*report,.sequence=sequence,.event_us=event_us};
     portENTER_CRITICAL(&s_lock);
     s_latest=item;
@@ -214,6 +226,7 @@ static void sender_task(void *arg)
     (void)arg;
     int64_t last=0,mouse_next=0;
     while(1) {
+        if(!s_active) { ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));continue; }
         portENTER_CRITICAL(&s_lock);bool paused=esp_timer_get_time()<s_pause_until;portEXIT_CRITICAL(&s_lock);
         if(paused) { ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(10));continue; }
         portENTER_CRITICAL(&s_lock);bool busy=s_tx_pending;portEXIT_CRITICAL(&s_lock);
@@ -319,17 +332,22 @@ static void receiver_task(void *arg)
 }
 esp_err_t radio_keys_start(bool receiver)
 {
-    s_receiver=receiver;s_session=esp_random();
+    if(s_task) { s_active=true;xTaskNotifyGive(s_task);return ESP_OK; }
+    s_receiver=receiver;s_session=esp_random();s_active=true;
     uint8_t key[16];bool encrypted=false;
     if(!device_setup_peer(s_peer_storage,key,&encrypted)) return ESP_OK;
     s_peer=s_peer_storage;
-    s_rx=xQueueCreate(32,sizeof(item_t));if(!s_rx) return ESP_ERR_NO_MEM;
+    if(!s_rx) { s_rx=xQueueCreate(32,sizeof(item_t));if(!s_rx) return ESP_ERR_NO_MEM; }
     ESP_ERROR_CHECK(network_start(true));
-    ESP_ERROR_CHECK(esp_now_init());
+    esp_now_peer_num_t pnum={0};
+    if(esp_now_get_peer_num(&pnum)==ESP_ERR_ESPNOW_NOT_INIT) {
+        ESP_ERROR_CHECK(esp_now_init());
+    }
     esp_now_peer_info_t peer={.channel=0,.ifidx=WIFI_IF_STA};memcpy(peer.peer_addr,s_peer,6);
     peer.encrypt=encrypted;if(encrypted) { memcpy(peer.lmk,key,16);ESP_ERROR_CHECK(esp_now_set_pmk(key)); }
     memset(key,0,sizeof(key));
-    ESP_ERROR_CHECK(esp_now_add_peer(&peer));
+    if(esp_now_is_peer_exist(s_peer)) ESP_ERROR_CHECK(esp_now_mod_peer(&peer));
+    else ESP_ERROR_CHECK(esp_now_add_peer(&peer));
     /* 6 Mbps A/B tests showed occasional application ACK loss under load.
      * Keep the stable 1 Mbps baseline for this hardware/environment. */
     ESP_ERROR_CHECK(radio_keys_rate(1));
@@ -338,6 +356,45 @@ esp_err_t radio_keys_start(bool receiver)
     if(xTaskCreatePinnedToCore(receiver?receiver_task:sender_task,"radio_keys",4096,NULL,11,&s_task,1)!=pdPASS)
         return ESP_ERR_NO_MEM;
     return ESP_OK;
+}
+void radio_keys_set_active(bool active)
+{
+    if(active) {
+        if(!s_task) { (void)radio_keys_start(false); return; }
+        portENTER_CRITICAL(&s_lock);
+        s_head=0;s_count=0;s_latest=(item_t){0};s_resync=true;
+        lx_mouse_queue_resync(&s_mouse);
+        lx_consumer_resync(&s_consumer);
+        s_active=true;
+        portEXIT_CRITICAL(&s_lock);
+        xTaskNotifyGive(s_task);
+        return;
+    }
+    if(!s_active) return;
+    if(s_task) {
+        lx_mouse_sample_t mouse_release={0};
+        radio_keys_cancel_pending();
+        portENTER_CRITICAL(&s_lock);
+        lx_mouse_queue_push(&s_mouse,&mouse_release);
+        lx_consumer_push(&s_consumer,0);
+        portEXIT_CRITICAL(&s_lock);
+        xTaskNotifyGive(s_task);
+        for(unsigned i=0;i<20;i++) {
+            portENTER_CRITICAL(&s_lock);
+            bool drained=(s_count==0 && !s_tx_pending);
+            portEXIT_CRITICAL(&s_lock);
+            if(drained) break;
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_active=false;
+    s_last_ack_us=0;
+    s_head=0;s_count=0;s_resync=false;
+    lx_mouse_queue_resync(&s_mouse);
+    lx_consumer_resync(&s_consumer);
+    portEXIT_CRITICAL(&s_lock);
+    if(s_task) xTaskNotifyGive(s_task);
 }
 void radio_keys_stats(void)
 {

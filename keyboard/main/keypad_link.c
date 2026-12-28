@@ -4,7 +4,9 @@
 #include <string.h>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "driver/i2c_master.h"
 #include "board.h"
 #include "power_policy.h"
@@ -278,7 +280,8 @@ esp_err_t keypad_link_start(keypad_link_submit_t submit)
     portEXIT_CRITICAL(&s_lock);
     printf("LX_KEYPAD init addr=0x%02X detected=%u\n", KEYPAD_I2C_ADDR, detected ? 1u : 0u);
 
-    if (xTaskCreatePinnedToCore(poll_task, "keypad_link", 3072, NULL, 5, NULL, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(poll_task, "keypad_link", 3072, NULL, 5, NULL, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

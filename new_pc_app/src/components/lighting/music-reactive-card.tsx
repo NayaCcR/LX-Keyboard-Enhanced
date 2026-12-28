@@ -8,6 +8,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  Input,
   SegmentedControl,
   SelectMenu,
   Switch,
@@ -41,7 +42,12 @@ const ROUTE_OPTIONS: ReadonlyArray<SelectMenuOption<MusicRouteChoice>> = [
   {
     value: "auto",
     label: "自动优选通道",
-    description: "按 USB 直连 → 蓝牙 BLE → 无线接收器 顺序自动连接",
+    description: "按 USB 直连 → 蓝牙 BLE → 无线接收器 → 局域网 Wi-Fi 顺序自动连接",
+  },
+  {
+    value: "lan",
+    label: "局域网 Wi-Fi 直连 (UDP)",
+    description: "纯无线直推 25Hz 音频频谱 + 1Hz 电脑 CPU/RAM 负载到旋钮（默认 lx-keyboard.local）",
   },
   {
     value: "usb",
@@ -405,6 +411,18 @@ export function MusicReactiveCard({
             />
           </div>
         </div>
+
+        {(params.route === "lan" || params.route === "auto") && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+            <span className="text-muted-foreground">局域网键盘地址（Wi-Fi 直连用）：</span>
+            <Input
+              value={params.lanHost ?? ""}
+              onChange={(e) => applyParams({ lanHost: e.target.value || null })}
+              placeholder="留空默认 lx-keyboard.local（或填如 192.168.1.206）"
+              className="h-8 max-w-xs text-xs"
+            />
+          </div>
+        )}
 
         {/* 律动动态参数调节网格 */}
         <div className="grid grid-cols-1 gap-4 rounded-xl border border-border/75 bg-background/50 p-3.5 md:grid-cols-3">

@@ -27,6 +27,15 @@ static volatile bool s_auto_retry,s_connecting,s_radio_seen;
 static volatile TickType_t s_last_radio;
 static volatile unsigned s_disconnect_reason,s_retry_count;
 void network_auto_retry(bool enable) { s_auto_retry=enable; }
+void network_set_join_enabled(bool enable)
+{
+    s_auto_retry=enable;
+    s_join_requested=enable;
+    if(enable) {
+        if(!s_started) { (void)network_start(true); }
+        else if(!s_ready && !s_connecting && network_profile_present()) { (void)network_retry(); }
+    }
+}
 void network_radio_activity(void) { s_last_radio=xTaskGetTickCount();s_radio_seen=true; }
 esp_err_t network_disconnect_test(void) { return esp_wifi_disconnect(); }
 
@@ -88,6 +97,35 @@ esp_err_t network_setting(const char *key,const char *value)
     if(result==ESP_OK) load_peers();
     return result;
 }
+esp_err_t network_set_credentials(const char *ssid,const char *password)
+{
+    if(device_setup_busy()) return ESP_ERR_INVALID_STATE;
+    if(!ssid || !password) return ESP_ERR_INVALID_ARG;
+    size_t slen=strlen(ssid), plen=strlen(password);
+    if(slen==0 || slen>32 || (plen!=0 && (plen<8 || plen>63))) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t rc=nvs_open("lx_net",NVS_READWRITE,&h);
+    if(rc!=ESP_OK) return rc;
+    rc=nvs_set_str(h,"ssid",ssid);
+    if(rc==ESP_OK) rc=nvs_set_str(h,"pass",password);
+    if(rc==ESP_OK) rc=nvs_commit(h);
+    nvs_close(h);
+    if(rc!=ESP_OK) return rc;
+    rc=device_setup_update_wifi(ssid,password);
+    if(rc!=ESP_OK) return rc;
+    s_auto_retry=true;
+    s_join_requested=true;
+    if(!s_started) {
+        return network_start(true);
+    }
+    if(s_ready || s_connecting) {
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(80));
+        s_ready=false;
+        s_connecting=false;
+    }
+    return network_retry();
+}
 static void network_event(void *arg,esp_event_base_t base,int32_t id,void *data)
 {
     (void)arg;
@@ -147,7 +185,7 @@ esp_err_t network_start(bool join_router)
         ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,network_event,NULL));
         ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,network_event,NULL));
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));ESP_ERROR_CHECK(esp_wifi_start());
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+        if(esp_wifi_set_ps(WIFI_PS_NONE)!=ESP_OK) (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         ESP_ERROR_CHECK(esp_wifi_set_channel(s_channel,WIFI_SECOND_CHAN_NONE));s_started=true;
         /* Keyboard builds execute flash code/rodata from PSRAM, including NVS
          * operations here. Keep this background stack out of audio's RAM budget.
@@ -199,6 +237,46 @@ bool network_power_save_enabled(void) { return s_power_save; }
 bool network_target_pc(void) { return false; }
 void network_set_discovered_receiver(uint32_t address) { s_discovered_receiver=address; }
 uint32_t network_peer_address(void) { return s_discovered_receiver?s_discovered_receiver:s_receiver; }
+void network_get_info(network_info_t *out)
+{
+    if(!out) return;
+    memset(out,0,sizeof(*out));
+    out->started=s_started;
+    out->ready=s_ready;
+    out->connecting=s_connecting;
+    out->power_save=s_power_save;
+    out->profile_present=network_profile_present();
+    out->channel=s_channel;
+    out->rssi=127;
+    out->disconnect_reason=(uint16_t)s_disconnect_reason;
+    out->peer_addr=network_peer_address();
+    if(s_netif && s_ready) {
+        esp_netif_ip_info_t info={0};
+        if(esp_netif_get_ip_info(s_netif,&info)==ESP_OK) out->ip_addr=info.ip.addr;
+    }
+    if(s_started && s_ready) {
+        wifi_ap_record_t ap={0};
+        if(esp_wifi_sta_get_ap_info(&ap)==ESP_OK) {
+            out->rssi=ap.rssi;
+            out->channel=ap.primary;
+            size_t slen=strnlen((const char*)ap.ssid,32);
+            memcpy(out->ssid,ap.ssid,slen);
+            out->ssid[slen]=0;
+        }
+    }
+    if(!out->ssid[0]) {
+        char pass[64]={0};
+        if(!device_setup_profile(out->ssid,pass)) {
+            nvs_handle_t h;
+            if(nvs_open("lx_net",NVS_READONLY,&h)==ESP_OK) {
+                size_t n=sizeof(out->ssid);
+                (void)nvs_get_str(h,"ssid",out->ssid,&n);
+                nvs_close(h);
+            }
+        }
+        memset(pass,0,sizeof(pass));
+    }
+}
 void network_print(void)
 {
     esp_netif_ip_info_t info={0};if(s_netif) esp_netif_get_ip_info(s_netif,&info);

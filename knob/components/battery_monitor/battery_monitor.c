@@ -289,3 +289,18 @@ uint32_t battery_monitor_voltage_mv(void)
 {
     return s_battery_mv;
 }
+
+uint8_t battery_monitor_percent(void)
+{
+    uint32_t mv = s_battery_mv;
+    if (mv < 2500U || mv > 4600U) {
+        return 0xFFu;
+    }
+    if (mv <= 3350U) {
+        return 0u;
+    }
+    if (mv >= 4150U) {
+        return 100u;
+    }
+    return (uint8_t)(((mv - 3350U) * 100U) / 800U);
+}

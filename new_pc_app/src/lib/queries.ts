@@ -7,6 +7,8 @@ import {
   readKeyboardLighting,
   readPowerSettings,
   readV3BleStatus,
+  readV3NotifyConfig,
+  readV3WifiStatus,
   type ConnectionTarget,
 } from "@/lib/tauri";
 
@@ -109,5 +111,29 @@ export function batteryPaletteQueryOptions(port?: string | null, enabled = true)
     queryKey: batteryPaletteQueryKey(port),
     queryFn: () => readBatteryPalette(port),
     enabled: Boolean(port) && enabled,
+  });
+}
+
+export function wifiStatusQueryKey(target?: ConnectionTarget | null) {
+  return ["lx", "wifi-status", targetKey(target)] as const;
+}
+
+export function wifiStatusQueryOptions(target?: ConnectionTarget | null, enabled = true) {
+  return queryOptions({
+    queryKey: wifiStatusQueryKey(target),
+    queryFn: () => readV3WifiStatus(target),
+    enabled: Boolean(target) && enabled,
+  });
+}
+
+export function notifyConfigQueryKey(target?: ConnectionTarget | null) {
+  return ["lx", "notify-config", targetKey(target)] as const;
+}
+
+export function notifyConfigQueryOptions(target?: ConnectionTarget | null, enabled = true) {
+  return queryOptions({
+    queryKey: notifyConfigQueryKey(target),
+    queryFn: () => readV3NotifyConfig(target),
+    enabled: Boolean(target) && enabled,
   });
 }

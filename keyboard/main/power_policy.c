@@ -166,6 +166,16 @@ void power_policy_set_wake_task(TaskHandle_t task)
     portEXIT_CRITICAL(&s_lock);
 }
 
+void power_policy_set_mode(uint8_t mode)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_mode=mode;
+    s_wifi_ps=-1;
+    s_ble_standby=-1;
+    portEXIT_CRITICAL(&s_lock);
+    power_policy_activity();
+}
+
 static bool settings_valid(const power_settings_t *v)
 {
     if(!v) return false;
@@ -333,6 +343,17 @@ bool power_policy_commit_shutdown(void)
     bool commit=!s_committed && (s_manual || state_at(now-s_last,busy || s_mouse_held)==POWER_TIER_SHUTDOWN);
     if(commit) s_committed=true;
     portEXIT_CRITICAL(&s_lock);return commit;
+}
+void power_policy_request_shutdown(void)
+{
+    esp_err_t (*req)(void)=NULL;
+    portENTER_CRITICAL(&s_lock);
+    if(!s_committed) {
+        s_manual=true;
+        req=s_request;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if(req) (void)req();
 }
 void power_policy_tick(void)
 {

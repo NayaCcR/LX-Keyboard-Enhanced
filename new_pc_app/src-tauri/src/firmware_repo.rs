@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 pub const DEFAULT_GITHUB_REPO: &str = "NayaCcR/LX-Keyboard-Enhanced";
-pub const DEFAULT_GITEE_REPO: &str = "";
-pub const DEFAULT_CNB_REPO: &str = "";
+pub const DEFAULT_GITEE_REPO: &str = "liu-xueyang/LX-Keyboard-Enhanced";
+pub const DEFAULT_CNB_REPO: &str = "NayaCcR/LX-Keyboard-Enhanced";
 
 const ESP_IMAGE_MAGIC: u8 = 0xE9;
 pub const ESP32S3_CHIP_ID: u16 = 0x0009;
@@ -132,6 +132,8 @@ pub struct ReleaseAssetInfo {
     pub size: u64,
     pub download_url: String,
     pub is_firmware_candidate: bool,
+    #[serde(default)]
+    pub target_boards: Vec<TargetBoard>,
     pub sha256_hint: Option<String>,
 }
 
@@ -269,23 +271,120 @@ pub fn parse_repo_slug(channel: ReleaseChannel, raw: Option<&str>) -> Result<Opt
 
 fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
-        .user_agent("LX-Keyboard-Desktop/1.0.5-patch1")
+        .user_agent(concat!("LX-Keyboard-Desktop/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
 }
 
-fn is_firmware_asset_name(name: &str) -> bool {
+fn is_firmware_asset_name(name: &str, download_url: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    let url_lower = download_url.to_ascii_lowercase();
+    // Exclude auto-generated tag source archives (e.g. Gitee `/archive/refs/tags/v1.0.5_patch1.zip`)
+    if url_lower.contains("/archive/refs/tags/") || url_lower.contains("/repository/archive/") {
+        return false;
+    }
     if lower.ends_with(".bin") {
+        // Exclude raw bootloader/partition/ota_data/srmodels fragments from top-level one-click list
+        if lower.starts_with("bootloader")
+            || lower.starts_with("partition")
+            || lower.starts_with("ota_data")
+            || lower.starts_with("srmodels")
+        {
+            return false;
+        }
         return true;
     }
     if lower.ends_with(".zip") {
-        // 排除源码压缩包，保留固件包
+        // Exclude source archives, keep firmware bundles
         return !lower.contains("source");
     }
     false
+}
+
+/// Infer which target hardware boards a remote Release firmware asset applies to,
+/// so the Firmware page can foolproof-filter assets by the currently selected board.
+pub fn infer_asset_target_boards(name: &str) -> Vec<TargetBoard> {
+    let lower = name.to_ascii_lowercase();
+    let has_tok = |tok: &str| {
+        lower.contains(&format!("-{tok}-"))
+            || lower.contains(&format!("_{tok}_"))
+            || lower.contains(&format!("-{tok}."))
+            || lower.contains(&format!("_{tok}."))
+            || lower.starts_with(&format!("{tok}-"))
+            || lower.starts_with(&format!("{tok}_"))
+    };
+
+    // 1. Keypad C6 slave coprocessor (ESP32-C6)
+    if lower.contains("keypad_c6")
+        || lower.contains("keypad-c6")
+        || lower.contains("network_adapter")
+        || has_tok("c6")
+    {
+        return vec![TargetBoard::KeypadC6];
+    }
+
+    // 2. Keypad P4 main controller only (ESP32-P4)
+    if lower.contains("keypad_p4")
+        || lower.contains("keypad-p4")
+        || lower.contains("lx_keypad")
+        || lower.contains("hub_keyboard")
+        || has_tok("p4")
+    {
+        return vec![TargetBoard::Keypad];
+    }
+
+    // 3. Combined Keypad bundle (e.g. `LX-Firmware-keypad-v1.0.5_patch1-9013fb7.zip` -> P4 + C6)
+    if lower.contains("keypad") {
+        return vec![TargetBoard::Keypad, TargetBoard::KeypadC6];
+    }
+
+    // 4. Dedicated Knob package / binary
+    if lower.contains("lx_knob") || lower.contains("firmware-knob") || has_tok("knob") {
+        return vec![TargetBoard::Knob];
+    }
+
+    // 5. Dedicated Receiver package / binary
+    if lower.contains("lx_receiver") || lower.contains("firmware-receiver") || has_tok("receiver") {
+        return vec![TargetBoard::Receiver];
+    }
+
+    // 6. Dedicated Keyboard package / binary
+    if lower.contains("lx_keyboard")
+        || lower.contains("cursor_keyboard")
+        || lower.contains("firmware-keyboard")
+        || has_tok("keyboard")
+    {
+        return vec![TargetBoard::Keyboard];
+    }
+
+    // 7. Keyboard-specific `no-voice` / `pure` multi-board bundle:
+    //    Only differs from the standard bundle on the main keyboard firmware, so bind it to `keyboard`
+    //    to avoid showing duplicate keyboard-variant archives when flashing knob or receiver.
+    if lower.contains("no-voice")
+        || lower.contains("no_voice")
+        || lower.contains("novoice")
+        || has_tok("pure")
+    {
+        return vec![TargetBoard::Keyboard];
+    }
+
+    // 8. Standard official ESP32-S3 multi-board bundle (`LX-Firmware-v...-modded-...zip`, `nova`, `origin`)
+    if lower.contains("firmware") || lower.contains("modded") || has_tok("nova") || has_tok("origin") {
+        return vec![
+            TargetBoard::Keyboard,
+            TargetBoard::Knob,
+            TargetBoard::Receiver,
+        ];
+    }
+
+    // Unknown custom archive: allow across all S3 boards rather than silently losing it
+    vec![
+        TargetBoard::Keyboard,
+        TargetBoard::Knob,
+        TargetBoard::Receiver,
+    ]
 }
 
 pub fn fetch_channel_releases(
@@ -311,14 +410,14 @@ pub fn fetch_channel_releases(
             format!("https://gitee.com/api/v5/repos/{repo}/releases?page=1&per_page=15&direction=desc")
         }
         ReleaseChannel::Cnb => {
-            format!("https://api.cnb.cool/{repo}/-/releases?page=1&page_size=15")
+            format!("https://cnb.cool/{repo}/-/releases?page=1&page_size=15")
         }
     };
 
     let mut req = client.get(&api_url);
     req = match channel {
         ReleaseChannel::Github => req.header("Accept", "application/vnd.github+json"),
-        ReleaseChannel::Cnb => req.header("Accept", "application/vnd.cnb.api+json, application/json"),
+        ReleaseChannel::Cnb => req.header("Accept", "application/vnd.cnb.web+json"),
         ReleaseChannel::Gitee => req.header("Accept", "application/json"),
     };
 
@@ -370,12 +469,22 @@ pub fn normalize_releases_json(
 
     let mut out = Vec::new();
     for item in arr {
-        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let is_draft = item
+            .get("draft")
+            .or_else(|| item.get("is_draft"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_draft {
             continue;
         }
         let tag_name = item
             .get("tag_name")
             .and_then(|v| v.as_str())
+            .or_else(|| {
+                item.get("tag_ref")
+                    .and_then(|v| v.as_str())
+                    .map(|r| r.strip_prefix("refs/tags/").unwrap_or(r))
+            })
             .unwrap_or_default()
             .to_string();
         if tag_name.is_empty() {
@@ -383,6 +492,7 @@ pub fn normalize_releases_json(
         }
         let name = item
             .get("name")
+            .or_else(|| item.get("title"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&tag_name)
@@ -394,6 +504,7 @@ pub fn normalize_releases_json(
             .to_string();
         let prerelease = item
             .get("prerelease")
+            .or_else(|| item.get("is_prerelease"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let published_at = item
@@ -414,10 +525,15 @@ pub fn normalize_releases_json(
                 if asset_name.is_empty() {
                     continue;
                 }
-                let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let size = a
+                    .get("size")
+                    .or_else(|| a.get("size_in_byte"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let mut dl = a
                     .get("browser_download_url")
                     .or_else(|| a.get("brower_download_url"))
+                    .or_else(|| a.get("path"))
                     .or_else(|| a.get("url"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
@@ -453,8 +569,16 @@ pub fn normalize_releases_json(
                         }
                     });
 
+                let is_fw = is_firmware_asset_name(&asset_name, &dl);
+                let target_boards = if is_fw {
+                    infer_asset_target_boards(&asset_name)
+                } else {
+                    Vec::new()
+                };
+
                 assets.push(ReleaseAssetInfo {
-                    is_firmware_candidate: is_firmware_asset_name(&asset_name),
+                    is_firmware_candidate: is_fw,
+                    target_boards,
                     name: asset_name,
                     size,
                     download_url: dl,
@@ -1013,6 +1137,23 @@ fn infer_board_from_filename(lower_name: &str) -> Option<TargetBoard> {
     }
 }
 
+fn infer_keyboard_variant(version: Option<&str>, lower_name: &str) -> Option<String> {
+    let ver_low = version.unwrap_or_default().to_ascii_lowercase();
+    if ver_low.contains("pure") || lower_name.contains("pure") {
+        Some("pure".to_string())
+    } else if ver_low.contains("no-voice")
+        || ver_low.contains("novoice")
+        || lower_name.contains("no-voice")
+        || lower_name.contains("novoice")
+    {
+        Some("no-voice".to_string())
+    } else if ver_low.contains("nova") || lower_name.contains("nova") {
+        Some("nova".to_string())
+    } else {
+        None
+    }
+}
+
 fn inspect_bin_files(
     bin_paths: &[PathBuf],
     source_override: Option<String>,
@@ -1055,12 +1196,17 @@ fn inspect_bin_files(
                 size: bytes.len() as u64,
                 sha256: sha,
             };
+            let kb_variant = if board == TargetBoard::Keyboard {
+                infer_keyboard_variant(Some(&app_meta.version), &lower_name)
+            } else {
+                None
+            };
             return Ok(ResolvedFirmwareBundle {
                 source_label: source_override.unwrap_or(file_name),
                 package_kind: "single_bin".to_string(),
                 version: Some(app_meta.version.clone()),
                 flavor: None,
-                keyboard_variant: None,
+                keyboard_variant: kb_variant,
                 git_revision: None,
                 boards: vec![BoardFirmwarePlan {
                     board,
@@ -1093,12 +1239,17 @@ fn inspect_bin_files(
                     size: bytes.len() as u64,
                     sha256: sha,
                 };
+                let kb_variant = if board == TargetBoard::Keyboard {
+                    infer_keyboard_variant(Some(&app_meta.version), &lower_name)
+                } else {
+                    None
+                };
                 return Ok(ResolvedFirmwareBundle {
                     source_label: source_override.unwrap_or(file_name),
                     package_kind: "single_bin".to_string(),
                     version: Some(app_meta.version.clone()),
                     flavor: None,
-                    keyboard_variant: None,
+                    keyboard_variant: kb_variant,
                     git_revision: None,
                     boards: vec![BoardFirmwarePlan {
                         board,
@@ -1246,6 +1397,11 @@ fn inspect_bin_files(
         && !upgrade_segments.is_empty();
 
     let version = detected_app.as_ref().map(|m| m.version.clone());
+    let kb_variant = if board == TargetBoard::Keyboard {
+        infer_keyboard_variant(version.as_deref(), source_override.as_deref().unwrap_or_default().to_ascii_lowercase().as_str())
+    } else {
+        None
+    };
     let plan = BoardFirmwarePlan {
         board,
         board_label: board.label().to_string(),
@@ -1265,7 +1421,7 @@ fn inspect_bin_files(
         package_kind: "split_bins".to_string(),
         version,
         flavor: None,
-        keyboard_variant: None,
+        keyboard_variant: kb_variant,
         git_revision: None,
         boards: vec![plan],
         warnings,
@@ -1292,7 +1448,11 @@ mod tests {
         );
         assert_eq!(
             parse_repo_slug(ReleaseChannel::Gitee, None).unwrap(),
-            None
+            Some("liu-xueyang/LX-Keyboard-Enhanced".to_string())
+        );
+        assert_eq!(
+            parse_repo_slug(ReleaseChannel::Cnb, None).unwrap(),
+            Some("NayaCcR/LX-Keyboard-Enhanced".to_string())
         );
         assert_eq!(
             parse_repo_slug(
@@ -1319,30 +1479,53 @@ mod tests {
 
     #[test]
     fn normalizes_cnb_and_github_release_payloads() {
-        let cnb_sample = serde_json::json!([
-            {
-                "tag_name": "v0.3.0",
-                "name": "LX v3 Release",
-                "body": "Changelog",
-                "draft": false,
-                "prerelease": false,
-                "published_at": "2026-12-08T00:00:00Z",
-                "assets": [
-                    {
-                        "name": "LX-Firmware-modded.zip",
-                        "size": 2048000,
-                        "browser_download_url": "/nayaccr/lx/-/releases/download/v0.3.0/LX-Firmware-modded.zip",
-                        "hash_algo": "sha256",
-                        "hash_value": "ABCDEF1234"
-                    }
-                ]
-            }
-        ]);
+        // Real CNB public web+json payload (`Accept: application/vnd.cnb.web+json`)
+        let cnb_web_sample = serde_json::json!({
+            "releases": [
+                {
+                    "tag_ref": "refs/tags/v1.1.0",
+                    "title": "LX v1.1.0 Phase B",
+                    "body": "Changelog",
+                    "is_draft": false,
+                    "is_prerelease": true,
+                    "published_at": "2026-12-28T00:00:00Z",
+                    "assets": [
+                        {
+                            "name": "LX-Firmware-modded.zip",
+                            "size_in_byte": 2048000,
+                            "path": "/NayaCcR/LX-Keyboard-Enhanced/-/releases/download/v1.1.0/LX-Firmware-modded.zip",
+                            "hash_algo": "sha256",
+                            "hash_value": "ABCDEF1234"
+                        }
+                    ]
+                },
+                {
+                    "tag_ref": "refs/tags/v1.1.0-draft",
+                    "title": "Draft",
+                    "is_draft": true,
+                    "is_prerelease": false,
+                    "assets": []
+                }
+            ],
+            "release_count": 1,
+            "tag_count": 4
+        });
 
-        let list =
-            normalize_releases_json(ReleaseChannel::Cnb, "nayaccr/lx", &cnb_sample).unwrap();
+        let list = normalize_releases_json(
+            ReleaseChannel::Cnb,
+            "NayaCcR/LX-Keyboard-Enhanced",
+            &cnb_web_sample,
+        )
+        .unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].assets[0].download_url, "https://cnb.cool/nayaccr/lx/-/releases/download/v0.3.0/LX-Firmware-modded.zip");
+        assert_eq!(list[0].tag_name, "v1.1.0");
+        assert_eq!(list[0].name, "LX v1.1.0 Phase B");
+        assert!(list[0].prerelease);
+        assert_eq!(list[0].assets[0].size, 2048000);
+        assert_eq!(
+            list[0].assets[0].download_url,
+            "https://cnb.cool/NayaCcR/LX-Keyboard-Enhanced/-/releases/download/v1.1.0/LX-Firmware-modded.zip"
+        );
         assert_eq!(list[0].assets[0].sha256_hint.as_deref(), Some("abcdef1234"));
         assert!(list[0].assets[0].is_firmware_candidate);
     }
@@ -1413,5 +1596,72 @@ mod tests {
         assert_eq!(meta.version, "1.0.2");
         assert_eq!(TargetBoard::Knob.default_app_offset(), 0x20000);
         assert_eq!(TargetBoard::Keyboard.default_app_offset(), 0x10000);
+    }
+
+    #[test]
+    fn filters_and_classifies_remote_assets_by_target_board() {
+        // Gitee auto-generated tag source archive must NOT be treated as firmware
+        assert!(!is_firmware_asset_name(
+            "v1.0.5_patch1.zip",
+            "https://gitee.com/liu-xueyang/LX-Keyboard-Enhanced/archive/refs/tags/v1.0.5_patch1.zip"
+        ));
+        assert!(!is_firmware_asset_name(
+            "LX-Keyboard-source-v1.0.5_patch1-9013fb7.zip",
+            "https://github.com/NayaCcR/LX-Keyboard-Enhanced/releases/download/v1.0.5_patch1/LX-Keyboard-source-v1.0.5_patch1-9013fb7.zip"
+        ));
+        assert!(!is_firmware_asset_name(
+            "bootloader_16mb_rollback_v1.1.0_0x0.bin",
+            "https://example.com/bootloader.bin"
+        ));
+
+        // Official bundles & per-board binaries map cleanly
+        assert_eq!(
+            infer_asset_target_boards("LX-Firmware-v1.0.5_patch1-modded-9013fb7.zip"),
+            vec![TargetBoard::Keyboard, TargetBoard::Knob, TargetBoard::Receiver]
+        );
+        assert_eq!(
+            infer_asset_target_boards("LX-Firmware-v1.0.5_patch1-modded-no-voice-9013fb7.zip"),
+            vec![TargetBoard::Keyboard]
+        );
+        assert_eq!(
+            infer_asset_target_boards("LX-Firmware-keypad-v1.0.5_patch1-9013fb7.zip"),
+            vec![TargetBoard::Keypad, TargetBoard::KeypadC6]
+        );
+        assert_eq!(
+            infer_asset_target_boards("lx_knob_v1.1.0_PhaseB_NayaCcR_261228_0x20000.bin"),
+            vec![TargetBoard::Knob]
+        );
+        assert_eq!(
+            infer_asset_target_boards("lx_keyboard_pure_v1.1.0_PhaseB_NayaCcR_261228_0x10000.bin"),
+            vec![TargetBoard::Keyboard]
+        );
+        assert_eq!(
+            infer_asset_target_boards("lx_receiver_v1.1.0_NayaCcR_261228_0x10000.bin"),
+            vec![TargetBoard::Receiver]
+        );
+        assert_eq!(
+            infer_asset_target_boards("network_adapter.bin"),
+            vec![TargetBoard::KeypadC6]
+        );
+        assert_eq!(
+            infer_asset_target_boards("lx_keypad.bin"),
+            vec![TargetBoard::Keypad]
+        );
+    }
+
+    #[test]
+    fn infers_pure_and_nova_keyboard_variants() {
+        assert_eq!(
+            infer_keyboard_variant(Some("v1.0.6_Pure_xiaoy_261225"), "lx_keyboard.bin").as_deref(),
+            Some("pure")
+        );
+        assert_eq!(
+            infer_keyboard_variant(Some("v1.0.6_Nova_xiaoy_261225"), "lx_keyboard.bin").as_deref(),
+            Some("nova")
+        );
+        assert_eq!(
+            infer_keyboard_variant(None, "lx-keyboard-no-voice-factory.bin").as_deref(),
+            Some("no-voice")
+        );
     }
 }

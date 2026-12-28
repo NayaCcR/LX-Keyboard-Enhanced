@@ -11,8 +11,10 @@
 
 #include "ui_screens.h"
 #include "ui_screens_internal.h"
+#include "ui_phase_b.h"
 #include "ui_assets.h"
 
+#include "board.h"
 #include "display.h"
 #include "esp_log.h"
 #include "event_bus.h"
@@ -28,6 +30,10 @@ static lv_obj_t *s_low_power_lbl;
 static lv_obj_t *s_boot_splash_panel;
 static lv_obj_t *s_boot_splash_lbl;
 static lv_timer_t *s_boot_splash_timer;
+static lv_obj_t *s_kvm_toast_panel;
+static lv_obj_t *s_kvm_toast_sub_lbl;
+static lv_obj_t *s_kvm_toast_main_lbl;
+static lv_timer_t *s_kvm_toast_timer;
 static bool s_boot_splash_pending;
 static bool s_boot_splash_active;
 static bool s_boot_splash_kicked;
@@ -45,7 +51,8 @@ static lv_obj_t *s_custom_name_lbl;
 static lv_obj_t *s_custom_val_lbl;
 static lv_obj_t *s_custom_hint_lbl;
 static lv_obj_t *s_title;
-static lv_obj_t *s_conn_btns[4];
+static lv_obj_t *s_conn_btns[7];
+static lv_obj_t *s_conn_caption;
 static ui_screen_t s_screen = UI_SCR_MENU;
 static bool s_surface_dial;
 static bool s_custom_mode;
@@ -111,6 +118,18 @@ static const char *const kMenuCaptions[] = {
     "拨盘",
     "Version",
     "校准",
+    "番茄钟",
+    "时钟",
+};
+
+static const char *const kConnCaptions[7] = {
+    "USB 有线",
+    "BLE #1",
+    "BLE #2",
+    "BLE #3",
+    "Wi-Fi",
+    "ESP-NOW",
+    "SLE 星闪",
 };
 
 static int32_t ui_menu_visual_size_for_distance(uint32_t dist)
@@ -773,6 +792,15 @@ static void ui_conn_apply_focus_idx(uint8_t idx, lv_anim_enable_t anim)
     for (size_t i = 0; i < sizeof(s_conn_btns) / sizeof(s_conn_btns[0]); i++) {
         ui_conn_set_focus_visual(s_conn_btns[i], i == idx, anim);
     }
+    if (idx < sizeof(s_conn_btns) / sizeof(s_conn_btns[0]) && s_conn_btns[idx] != NULL) {
+        lv_obj_update_layout(s_connection);
+        lv_obj_scroll_to_view(s_conn_btns[idx], anim);
+    }
+    if (s_conn_caption != NULL && idx < 7) {
+        lv_label_set_text(s_conn_caption, kConnCaptions[idx]);
+        lv_obj_clear_flag(s_conn_caption, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_conn_caption);
+    }
 }
 
 static void ui_screens_bind_connection_items(void)
@@ -878,6 +906,14 @@ static void ui_menu_btn_cb(lv_event_t *e)
         ui_screens_show(UI_SCR_VERSION);
     } else if (id == 7) {
         ui_screens_menu_cal_enter();
+    } else if (id == 10) {
+        s_menu_focus_idx = 8;
+        s_menu_return_idx = 8;
+        ui_screens_show(UI_SCR_POMODORO);
+    } else if (id == 11) {
+        s_menu_focus_idx = 9;
+        s_menu_return_idx = 9;
+        ui_screens_show(UI_SCR_CLOCK);
     }
 }
 
@@ -886,8 +922,13 @@ static void ui_remote_btn_cb(lv_event_t *e)
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) {
         return;
     }
-    remote_cmd_t cmd = (remote_cmd_t)(intptr_t)lv_event_get_user_data(e);
-    ui_post_remote_cmd(cmd, 0, 0, 0);
+    if (ui_screens_menu_input_guarded()) {
+        return;
+    }
+    uintptr_t tag = (uintptr_t)lv_event_get_user_data(e);
+    remote_cmd_t cmd = (remote_cmd_t)(tag & 0xFFu);
+    uint8_t arg0 = (uint8_t)((tag >> 8) & 0xFFu);
+    ui_post_remote_cmd(cmd, arg0, 0, 0);
     ui_screens_show_menu();
 }
 
@@ -897,16 +938,15 @@ static void ui_fit_icon(lv_obj_t *img, int size)
     lv_obj_center(img);
 }
 
-static lv_obj_t *ui_add_conn_icon_btn(lv_obj_t *parent, const lv_img_dsc_t *icon,
-                                      lv_align_t align, int16_t x_ofs, int16_t y_ofs,
-                                      remote_cmd_t cmd)
+static lv_obj_t *ui_add_conn_carousel_btn(lv_obj_t *parent, const lv_img_dsc_t *icon,
+                                          const char *slot_badge, remote_cmd_t cmd, uint8_t arg0)
 {
     lv_obj_t *btn = lv_btn_create(parent);
     lv_obj_set_size(btn, kConnBtnSlotSize, kConnBtnSlotSize);
     lv_obj_remove_style_all(btn);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(btn, align, x_ofs, y_ofs);
-    lv_obj_add_event_cb(btn, ui_remote_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)cmd);
+    uintptr_t tag = ((uintptr_t)arg0 << 8) | ((uintptr_t)cmd & 0xFFu);
+    lv_obj_add_event_cb(btn, ui_remote_btn_cb, LV_EVENT_CLICKED, (void *)tag);
     lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
@@ -918,6 +958,17 @@ static lv_obj_t *ui_add_conn_icon_btn(lv_obj_t *parent, const lv_img_dsc_t *icon
     lv_obj_t *img = lv_img_create(btn);
     lv_img_set_src(img, icon);
     lv_obj_center(img);
+    if (slot_badge != NULL && slot_badge[0] != '\0') {
+        lv_obj_t *tag_lbl = lv_label_create(btn);
+        lv_label_set_text(tag_lbl, slot_badge);
+        lv_obj_set_style_text_font(tag_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(tag_lbl, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(tag_lbl, lv_color_hex(0x0B1220), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(tag_lbl, LV_OPA_80, LV_PART_MAIN);
+        lv_obj_set_style_radius(tag_lbl, 6, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(tag_lbl, 4, LV_PART_MAIN);
+        lv_obj_align(tag_lbl, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+    }
     ui_conn_apply_visual_size(btn, kConnIconSize);
     return btn;
 }
@@ -999,10 +1050,14 @@ void ui_screens_hide_all(void)
         lv_anim_del(s_menu_caption, ui_menu_caption_opa_anim_cb);
     }
     lv_obj_add_flag(s_connection, LV_OBJ_FLAG_HIDDEN);
+    if (s_conn_caption != NULL) {
+        lv_obj_add_flag(s_conn_caption, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_add_flag(s_dial, LV_OBJ_FLAG_HIDDEN);
     if (s_custom_panel != NULL) {
         lv_obj_add_flag(s_custom_panel, LV_OBJ_FLAG_HIDDEN);
     }
+    ui_phase_b_hide_screens();
     ui_screen_sub_hide_all();
 }
 
@@ -1167,6 +1222,8 @@ void ui_screens_show(ui_screen_t screen)
         lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(s_title, "连接");
         lv_obj_clear_flag(s_connection, LV_OBJ_FLAG_HIDDEN);
+        ui_nav_reset_input();
+        ui_screens_arm_menu_input_guard(280);
         ui_screens_bind_connection_items();
         break;
     default:
@@ -1204,6 +1261,10 @@ void ui_screens_show(ui_screen_t screen)
             lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(s_title, "FW Version");
             break;
+        case UI_SCR_POMODORO:
+        case UI_SCR_CLOCK:
+            lv_obj_add_flag(s_title, LV_OBJ_FLAG_HIDDEN);
+            break;
         default:
             lv_obj_clear_flag(s_title, LV_OBJ_FLAG_HIDDEN);
             break;
@@ -1211,13 +1272,23 @@ void ui_screens_show(ui_screen_t screen)
         if (s_screen == UI_SCR_INSTRUMENT && screen != UI_SCR_INSTRUMENT) {
             ui_screen_sub_instrument_smooth_stop();
         }
-        lv_obj_t *panel = ui_screen_sub_get_panel(screen);
-        if (panel != NULL) {
-            lv_obj_clear_flag(panel, LV_OBJ_FLAG_HIDDEN);
-            ui_screen_sub_bind_nav(screen);
-        }
-        if (screen == UI_SCR_INSTRUMENT) {
-            ui_screen_sub_instrument_smooth_start();
+        if (screen == UI_SCR_POMODORO || screen == UI_SCR_CLOCK) {
+            lv_obj_t *pb_panel = ui_phase_b_get_panel((uint8_t)screen);
+            if (pb_panel != NULL) {
+                lv_obj_clear_flag(pb_panel, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(pb_panel);
+            }
+            if (screen == UI_SCR_POMODORO) ui_phase_b_enter_pomodoro();
+            else ui_phase_b_enter_clock();
+        } else {
+            lv_obj_t *panel = ui_screen_sub_get_panel(screen);
+            if (panel != NULL) {
+                lv_obj_clear_flag(panel, LV_OBJ_FLAG_HIDDEN);
+                ui_screen_sub_bind_nav(screen);
+            }
+            if (screen == UI_SCR_INSTRUMENT) {
+                ui_screen_sub_instrument_smooth_start();
+            }
         }
         break;
     }
@@ -1262,6 +1333,8 @@ void ui_screens_init(void)
     ui_add_menu_btn(s_menu, &alpha_menu_dial_pic_02, 6);
     ui_add_menu_btn(s_menu, &alpha_menu_ver_pic, 9);
     ui_add_menu_btn(s_menu, &alpha_menu_cal_pic, 7);
+    ui_add_menu_btn(s_menu, &alpha_stdby_power_pic, 10);
+    ui_add_menu_btn(s_menu, &alpha_stdby_astronaut_pic, 11);
 
     s_menu_caption = lv_label_create(scr);
     lv_label_set_text(s_menu_caption, kMenuCaptions[0]);
@@ -1273,16 +1346,33 @@ void ui_screens_init(void)
     lv_obj_add_flag(s_menu_caption, LV_OBJ_FLAG_HIDDEN);
 
     s_connection = ui_create_full_panel();
+    lv_obj_set_style_pad_column(s_connection, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_left(s_connection, (240 - kConnBtnSlotSize) / 2, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(s_connection, (240 - kConnBtnSlotSize) / 2, LV_PART_MAIN);
+    lv_obj_set_flex_flow(s_connection, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_connection, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scroll_dir(s_connection, LV_DIR_HOR);
+    lv_obj_add_flag(s_connection, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_snap_x(s_connection, LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_scrollbar_mode(s_connection, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_center(s_connection);
 
-    const int conn_inset = 18;
-    s_conn_btns[0] = ui_add_conn_icon_btn(s_connection, &alpha_con_usb_pic, LV_ALIGN_TOP_MID, 0, conn_inset,
-                                          REMOTE_LINK_USB);
-    s_conn_btns[1] = ui_add_conn_icon_btn(s_connection, &alpha_con_ble_pic, LV_ALIGN_RIGHT_MID, -conn_inset, 0,
-                                          REMOTE_LINK_BLE);
-    s_conn_btns[2] = ui_add_conn_icon_btn(s_connection, &alpha_con_wifi_pic, LV_ALIGN_BOTTOM_MID, 0, -conn_inset,
-                                          REMOTE_LINK_WIFI);
-    s_conn_btns[3] = ui_add_conn_icon_btn(s_connection, &alpha_con_espnow_pic, LV_ALIGN_LEFT_MID, conn_inset, 0,
-                                          REMOTE_LINK_ESPNOW);
+    s_conn_btns[0] = ui_add_conn_carousel_btn(s_connection, &alpha_con_usb_pic, NULL, REMOTE_LINK_USB, 0);
+    s_conn_btns[1] = ui_add_conn_carousel_btn(s_connection, &alpha_con_ble_pic, "#1", REMOTE_LINK_BLE_SLOT, 0);
+    s_conn_btns[2] = ui_add_conn_carousel_btn(s_connection, &alpha_con_ble_pic, "#2", REMOTE_LINK_BLE_SLOT, 1);
+    s_conn_btns[3] = ui_add_conn_carousel_btn(s_connection, &alpha_con_ble_pic, "#3", REMOTE_LINK_BLE_SLOT, 2);
+    s_conn_btns[4] = ui_add_conn_carousel_btn(s_connection, &alpha_con_wifi_pic, NULL, REMOTE_LINK_WIFI, 0);
+    s_conn_btns[5] = ui_add_conn_carousel_btn(s_connection, &alpha_con_espnow_pic, NULL, REMOTE_LINK_ESPNOW, 0);
+    s_conn_btns[6] = ui_add_conn_carousel_btn(s_connection, &alpha_con_espnow_pic, "SLE", REMOTE_LINK_SLE, 0);
+
+    s_conn_caption = lv_label_create(scr);
+    lv_label_set_text(s_conn_caption, kConnCaptions[0]);
+    lv_obj_set_width(s_conn_caption, 200);
+    lv_obj_set_style_text_color(s_conn_caption, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_conn_caption, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_conn_caption, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_align(s_conn_caption, LV_ALIGN_CENTER, 0, 74);
+    lv_obj_add_flag(s_conn_caption, LV_OBJ_FLAG_HIDDEN);
 
     s_dial = lv_obj_create(lv_scr_act());
     lv_obj_set_size(s_dial, 240, 240);
@@ -1365,6 +1455,33 @@ void ui_screens_init(void)
     lv_obj_center(s_boot_splash_lbl);
     lv_obj_add_flag(s_boot_splash_lbl, LV_OBJ_FLAG_HIDDEN);
 
+    /* 全局 KVM 切换 HUD 悬浮胶囊（任何屏幕下按 Fn+1..5 或 Fn+Q/W/E 即弹显 1.8 秒） */
+    s_kvm_toast_panel = lv_obj_create(scr);
+    lv_obj_set_size(s_kvm_toast_panel, 176, 66);
+    lv_obj_align(s_kvm_toast_panel, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(s_kvm_toast_panel, 20, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_kvm_toast_panel, lv_color_hex(0x0B1220), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_kvm_toast_panel, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_kvm_toast_panel, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_kvm_toast_panel, lv_color_hex(0x38BDF8), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_kvm_toast_panel, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(s_kvm_toast_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_kvm_toast_panel, LV_OBJ_FLAG_HIDDEN);
+
+    s_kvm_toast_sub_lbl = lv_label_create(s_kvm_toast_panel);
+    lv_label_set_text(s_kvm_toast_sub_lbl, "KVM SWITCH");
+    lv_obj_set_style_text_font(s_kvm_toast_sub_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_kvm_toast_sub_lbl, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+    lv_obj_align(s_kvm_toast_sub_lbl, LV_ALIGN_TOP_MID, 0, 4);
+
+    s_kvm_toast_main_lbl = lv_label_create(s_kvm_toast_panel);
+    lv_label_set_text(s_kvm_toast_main_lbl, "USB PC");
+    lv_obj_set_style_text_font(s_kvm_toast_main_lbl, UI_FONT_MENU_CAPTION, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_kvm_toast_main_lbl, lv_color_white(), LV_PART_MAIN);
+    lv_obj_align(s_kvm_toast_main_lbl, LV_ALIGN_BOTTOM_MID, 0, -4);
+
+    ui_phase_b_init();
+
     s_boot_splash_pending = false;
     s_boot_splash_active = false;
     s_boot_splash_kicked = false;
@@ -1423,6 +1540,8 @@ void ui_screens_back(void)
     case UI_SCR_AUDIO:
     case UI_SCR_STANDBY:
     case UI_SCR_VERSION:
+    case UI_SCR_POMODORO:
+    case UI_SCR_CLOCK:
         ui_screens_show(UI_SCR_MENU);
         break;
     case UI_SCR_LED_HSV:
@@ -1466,6 +1585,53 @@ void ui_screens_on_keyboard_audio(bool sound_on)
 void ui_screens_on_keyboard_fw(uint8_t hw_version, const char *version)
 {
     ui_screen_sub_on_keyboard_fw(hw_version, version);
+}
+
+static void ui_kvm_toast_hide_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_kvm_toast_panel != NULL) {
+        lv_obj_add_flag(s_kvm_toast_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_kvm_toast_timer != NULL) {
+        lv_timer_del(s_kvm_toast_timer);
+        s_kvm_toast_timer = NULL;
+    }
+}
+
+void ui_screens_on_typing_hud(uint16_t wpm, uint16_t peak_wpm, uint32_t strokes,
+                              uint8_t active_mode, uint8_t ble_slot, uint8_t flags,
+                              const char *kvm_label)
+{
+    ui_screen_sub_on_typing_hud(wpm, peak_wpm, strokes, active_mode, ble_slot, flags, kvm_label);
+    if ((flags & 0x02u) != 0 && s_kvm_toast_panel != NULL) {
+        static const uint32_t kModeColors[5] = {
+            0x38BDF8, /* USB */
+            0x34D399, /* BLE */
+            0x4ADE80, /* Wi-Fi */
+            0xC084FC, /* ESP-NOW */
+            0xFB923C, /* SLE */
+        };
+        uint32_t col = active_mode < 5 ? kModeColors[active_mode] : 0x38BDF8;
+        display_lock();
+        lv_obj_set_style_border_color(s_kvm_toast_panel, lv_color_hex(col), LV_PART_MAIN);
+        if (s_kvm_toast_sub_lbl != NULL) {
+            lv_label_set_text(s_kvm_toast_sub_lbl, (flags & 0x04u) ? "PURE HOT SWITCH" : "KVM SWITCH");
+            lv_obj_set_style_text_color(s_kvm_toast_sub_lbl, lv_color_hex(col), LV_PART_MAIN);
+        }
+        if (s_kvm_toast_main_lbl != NULL) {
+            lv_label_set_text(s_kvm_toast_main_lbl, (kvm_label && kvm_label[0]) ? kvm_label : "USB PC");
+        }
+        lv_obj_clear_flag(s_kvm_toast_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_kvm_toast_panel);
+        if (s_kvm_toast_timer != NULL) {
+            lv_timer_reset(s_kvm_toast_timer);
+        } else {
+            s_kvm_toast_timer = lv_timer_create(ui_kvm_toast_hide_cb, 1800, NULL);
+            lv_timer_set_repeat_count(s_kvm_toast_timer, 1);
+        }
+        display_unlock();
+    }
 }
 
 bool ui_screens_power_preview_active(void)
@@ -1535,4 +1701,109 @@ void ui_screens_on_mode(app_mode_t mode)
         }
     }
     display_unlock();
+}
+
+void ui_screens_get_mirror_state(uint8_t *screen_id, uint8_t *focus_idx,
+                                 uint8_t *sub_value, uint8_t *ui_flags,
+                                 uint16_t *pomo_rem_sec)
+{
+    uint8_t sid = (uint8_t)s_screen;
+    uint8_t fidx = s_menu_focus_idx;
+    uint8_t sub = 0;
+
+    if (s_custom_mode) {
+        sid = 13u;
+        fidx = 0;
+    } else if (s_surface_dial) {
+        sid = 14u;
+        fidx = 0;
+    } else {
+        switch (s_screen) {
+        case UI_SCR_MENU:
+            fidx = s_menu_focus_idx;
+            break;
+        case UI_SCR_CONNECTION:
+            fidx = s_conn_focus_idx;
+            break;
+        case UI_SCR_LED:
+            fidx = ui_screen_sub_get_led_focus();
+            break;
+        case UI_SCR_AUDIO:
+            fidx = 0;
+            sub = ui_screen_sub_is_audio_muted() ? 1u : 0u;
+            break;
+        case UI_SCR_STANDBY:
+            fidx = ui_screen_sub_get_standby_focus();
+            break;
+        case UI_SCR_INSTRUMENT:
+            fidx = ui_screen_sub_is_wpm_view() ? 1u : 0u;
+            break;
+        case UI_SCR_POMODORO:
+            fidx = ui_phase_b_pomo_minutes();
+            sub = ui_phase_b_pomo_state();
+            break;
+        case UI_SCR_CLOCK:
+            fidx = ui_phase_b_clock_view();
+            break;
+        default:
+            fidx = 0;
+            break;
+        }
+    }
+
+    uint8_t flags = 0;
+    if (board_power_is_standalone()) flags |= 1u << 0;
+    if (ui_phase_b_notify_active()) flags |= 1u << 1;
+    if (ui_phase_b_pomo_running()) flags |= 1u << 2;
+    if (ui_phase_b_is_dim()) flags |= 1u << 3;
+    if (display_is_sleeping()) flags |= 1u << 4;
+
+    if (screen_id) *screen_id = sid;
+    if (focus_idx) *focus_idx = fidx;
+    if (sub_value) *sub_value = sub;
+    if (ui_flags) *ui_flags = flags;
+    if (pomo_rem_sec) *pomo_rem_sec = ui_phase_b_pomo_rem_sec();
+}
+
+void ui_screens_remote_navigate(uint8_t screen_id, uint8_t focus_idx, uint8_t sub_value)
+{
+    (void)sub_value;
+    board_power_note_activity();
+    ui_phase_b_set_dim(false);
+    display_set_sleep(false);
+    if (screen_id == 13u) {
+        knob_event_t evt = {};
+        evt.type = KNOB_EVT_MODE_ENTER;
+        evt.data.mode_change.mode = APP_MODE_CUSTOM;
+        event_bus_publish(&evt, 0);
+        return;
+    }
+    if (screen_id == 14u) {
+        knob_event_t evt = {};
+        evt.type = KNOB_EVT_MODE_ENTER;
+        evt.data.mode_change.mode = APP_MODE_SURFACE_DIAL;
+        event_bus_publish(&evt, 0);
+        return;
+    }
+    if (s_surface_dial || s_custom_mode) {
+        knob_event_t exit_evt = { .type = KNOB_EVT_MODE_EXIT };
+        event_bus_publish(&exit_evt, 0);
+    }
+    if (screen_id == (uint8_t)UI_SCR_MENU) {
+        if (focus_idx < 10u) {
+            ui_screens_set_menu_return_idx(focus_idx);
+        }
+        ui_screens_show(UI_SCR_MENU);
+        return;
+    }
+    if (screen_id <= (uint8_t)UI_SCR_CLOCK) {
+        ui_screens_show((ui_screen_t)screen_id);
+        if (screen_id == (uint8_t)UI_SCR_CONNECTION && focus_idx < 7u) {
+            display_lock();
+            s_conn_focus_idx = focus_idx;
+            lv_group_focus_obj(s_conn_btns[focus_idx]);
+            ui_conn_apply_focus_idx(focus_idx, LV_ANIM_ON);
+            display_unlock();
+        }
+    }
 }

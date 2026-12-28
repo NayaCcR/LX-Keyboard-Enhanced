@@ -23,6 +23,8 @@ typedef enum {
     UI_SCR_POWER,       /**< Standby→Power 或键盘 0x83 预览；显示键盘电压/电流 */
     UI_SCR_STRAIN_CAL,
     UI_SCR_VERSION,     /**< 旋钮与键盘双端固件版本号可滚动详情页（按下退出） */
+    UI_SCR_POMODORO,    /**< Phase B: FOC 物理番茄钟 / 倒计时 */
+    UI_SCR_CLOCK,       /**< Phase B: SNTP 网络时钟与双电量桌面仪表屏保 */
 } ui_screen_t;
 
 void ui_screens_hide_all(void);
@@ -42,6 +44,12 @@ void ui_screen_sub_on_keyboard_power(uint16_t bus_mv, int16_t current_ma);
 void ui_screen_sub_on_keyboard_audio(bool sound_on);
 /** @brief 0x87：缓存键盘硬件版本与固件版本号字符串 */
 void ui_screen_sub_on_keyboard_fw(uint8_t hw_version, const char *version);
+/** @brief 0x88：更新实时 WPM 手速表数据与 KVM 主机标签 */
+void ui_screen_sub_on_typing_hud(uint16_t wpm, uint16_t peak_wpm, uint32_t strokes,
+                                 uint8_t active_mode, uint8_t ble_slot, uint8_t flags,
+                                 const char *kvm_label);
+/** @brief Instrument 屏旋转切换 PC 负载三环 <-> WPM 实时手速表 */
+void ui_screen_sub_instrument_on_encoder(int32_t delta);
 /** @brief Version 屏旋转上下滚动 */
 void ui_screen_sub_version_on_encoder(int32_t delta);
 /** @brief Version 屏按下旋钮退出返回主菜单 */
@@ -75,3 +83,7 @@ void ui_screen_sub_audio_on_press(void);
 void ui_screen_sub_audio_enter(void);
 void ui_screen_sub_standby_on_encoder(int32_t delta);
 void ui_screen_sub_standby_feature_on_press(void);
+uint8_t ui_screen_sub_get_led_focus(void);
+uint8_t ui_screen_sub_get_standby_focus(void);
+bool ui_screen_sub_is_audio_muted(void);
+bool ui_screen_sub_is_wpm_view(void);
